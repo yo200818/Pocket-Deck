@@ -1,0 +1,354 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0). Defaults to v<version> from tauri.conf.json."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-frontend:
+    name: Build Protocol & Web Client
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Typecheck shared protocol and frontends
+        run: |
+          npx tsc -p apps/client/tsconfig.json --noEmit
+          npx tsc -p apps/desktop/tsconfig.json --noEmit
+
+      - name: Build client web bundle (embedded in desktop) and studio UI
+        run: npm run build
+
+      - name: Build Tauri mobile frontend bundle
+        run: npm --workspace=apps/client run build:tauri
+
+      - name: Resolve release version and tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          VERSION=$(node -e "console.log(require('./apps/desktop/src-tauri/tauri.conf.json').version)")
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${VERSION}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload apps/client/dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-dist
+          path: apps/client/dist
+          retention-days: 1
+
+      - name: Upload apps/client/dist-tauri artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-dist-tauri
+          path: apps/client/dist-tauri
+          retention-days: 1
+
+  build-windows:
+    name: Build Windows Desktop Installers
+    needs: build-frontend
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Download built client bundle (for rust-embed)
+        uses: actions/download-artifact@v4
+        with:
+          name: client-dist
+          path: apps/client/dist
+
+      - name: Build desktop frontend bundle
+        run: npm run build:desktop
+
+      - name: Run Rust check and backend test suite
+        run: |
+          cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Build Windows NSIS (.exe) & MSI (.msi) installers
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+          RELEASE_TAG: ${{ needs.build-frontend.outputs.release_tag }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $hasSigningKey = -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)
+          $overridePath = Join-Path $env:RUNNER_TEMP "tauri.release.override.json"
+
+          $conf = Get-Content "apps/desktop/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $override = @{
+            bundle = @{
+              createUpdaterArtifacts = $hasSigningKey
+            }
+          }
+
+          $updaterOverride = @{}
+          $endpoints = @($conf.plugins.updater.endpoints)
+          if ($endpoints.Count -eq 0 -or ($endpoints[0] -match "OWNER/REPO")) {
+            $updaterOverride["endpoints"] = @("https://github.com/$($env:REPO_SLUG)/releases/latest/download/latest.json")
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PUBLIC_KEY)) {
+            $updaterOverride["pubkey"] = $env:TAURI_SIGNING_PUBLIC_KEY.Trim()
+          }
+          if ($updaterOverride.Count -gt 0) {
+            $override["plugins"] = @{ updater = $updaterOverride }
+          }
+
+          [System.IO.File]::WriteAllText($overridePath, ($override | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
+
+          npm --workspace=apps/desktop run tauri -- build --config $overridePath
+          if ($LASTEXITCODE -ne 0) {
+            throw "tauri build failed with exit code $LASTEXITCODE"
+          }
+
+          $outDir = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/release-windows"
+          $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
+          $msiDir = "apps/desktop/src-tauri/target/release/bundle/msi"
+
+          $exeFile = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          $msiFile = Get-ChildItem -Path $msiDir -Filter "*.msi" | Select-Object -First 1
+
+          if ($exeFile) { Copy-Item $exeFile.FullName -Destination $outDir.FullName }
+          if ($msiFile) { Copy-Item $msiFile.FullName -Destination $outDir.FullName }
+
+          if ($hasSigningKey) {
+            $exeSig = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe.sig" | Select-Object -First 1
+            $msiSig = Get-ChildItem -Path $msiDir -Filter "*.msi.sig" | Select-Object -First 1
+            if ($exeSig) { Copy-Item $exeSig.FullName -Destination $outDir.FullName }
+            if ($msiSig) { Copy-Item $msiSig.FullName -Destination $outDir.FullName }
+
+            $platforms = [ordered]@{}
+            $baseUrl = "https://github.com/$($env:REPO_SLUG)/releases/download/$($env:RELEASE_TAG)"
+
+            if ($exeFile -and $exeSig) {
+              $sigText = (Get-Content $exeSig.FullName -Raw).Trim()
+              $exeAssetUrl = "$baseUrl/$($exeFile.Name)"
+              $platforms["windows-x86_64-nsis"] = @{
+                signature = $sigText
+                url = $exeAssetUrl
+              }
+              $platforms["windows-x86_64"] = @{
+                signature = $sigText
+                url = $exeAssetUrl
+              }
+            }
+
+            if ($msiFile -and $msiSig) {
+              $msiSigText = (Get-Content $msiSig.FullName -Raw).Trim()
+              $platforms["windows-x86_64-msi"] = @{
+                signature = $msiSigText
+                url = "$baseUrl/$($msiFile.Name)"
+              }
+            }
+
+            if ($platforms.Count -gt 0) {
+              $manifest = [ordered]@{
+                version = $conf.version
+                notes = "PocketDeck Studio $($env:RELEASE_TAG)"
+                pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+                platforms = $platforms
+              }
+              $manifestJson = $manifest | ConvertTo-Json -Depth 5
+              [System.IO.File]::WriteAllText((Join-Path $outDir.FullName "latest.json"), $manifestJson, [System.Text.UTF8Encoding]::new($false))
+              Write-Host "Generated latest.json for $($env:RELEASE_TAG)."
+            }
+          } else {
+            Write-Host "::notice::TAURI_SIGNING_PRIVATE_KEY is not set; skipping updater signatures and latest.json."
+          }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: ${{ runner.temp }}/release-windows/*
+          retention-days: 1
+
+  build-android:
+    name: Build Android Companion APK
+    needs: build-frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0 ndk;28.0.12433566"
+
+      - name: Configure NDK environment
+        shell: bash
+        run: |
+          NDK_DIR="$(ls -d "${ANDROID_HOME}/ndk/"* | sort -V | tail -n 1)"
+          echo "NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust stable with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/client/src-tauri -> target"
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Download built client Tauri bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: client-dist-tauri
+          path: apps/client/dist-tauri
+
+      - name: Initialize Tauri Android project & apply manifest config
+        run: |
+          npm --workspace=apps/client run tauri -- android init --ci
+          npm --workspace=apps/client run android:prepare
+
+      - name: Configure optional Android release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            KEYSTORE_FILE="${GITHUB_WORKSPACE}/apps/client/src-tauri/gen/android/release.keystore"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=%s\n' \
+              "${ANDROID_KEYSTORE_PASSWORD}" \
+              "${ANDROID_KEY_PASSWORD}" \
+              "${ANDROID_KEY_ALIAS}" \
+              "${KEYSTORE_FILE}" > "${GITHUB_WORKSPACE}/apps/client/src-tauri/gen/android/keystore.properties"
+            echo "Configured Android release signing keystore."
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 is not set; building unsigned release APK."
+          fi
+
+      - name: Build Android release APK
+        run: npm --workspace=apps/client run tauri -- android build --apk
+
+      - name: Stage Android APK artifact
+        shell: bash
+        env:
+          VERSION: ${{ needs.build-frontend.outputs.version }}
+        run: |
+          OUT_DIR="${RUNNER_TEMP}/release-android"
+          mkdir -p "${OUT_DIR}"
+          APK_PATH="$(find apps/client/src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
+          if [[ -z "${APK_PATH}" ]]; then
+            echo "No APK generated!"
+            exit 1
+          fi
+          if [[ "${APK_PATH}" == *"-unsigned.apk" ]]; then
+            cp "${APK_PATH}" "${OUT_DIR}/PocketDeck-${VERSION}-android-universal-unsigned.apk"
+          else
+            cp "${APK_PATH}" "${OUT_DIR}/PocketDeck-${VERSION}-android-universal.apk"
+          fi
+
+      - name: Upload Android release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-assets
+          path: ${{ runner.temp }}/release-android/*.apk
+          retention-days: 1
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-frontend, build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-assets
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-assets
+          path: release-assets
+
+      - name: List staged release assets
+        run: ls -lh release-assets
+
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ needs.build-frontend.outputs.release_tag }}
+          name: PocketDeck ${{ needs.build-frontend.outputs.release_tag }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: release-assets/*

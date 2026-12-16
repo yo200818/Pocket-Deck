@@ -1,0 +1,420 @@
+export const PROTOCOL_VERSION = 2;
+export const CONFIG_SCHEMA_VERSION = 2;
+export const MAX_GRID_COLUMNS = 8;
+export const MAX_GRID_ROWS = 8;
+export const MAX_SEQUENCE_STEPS = 32;
+export const MAX_SEQUENCE_DELAY_MS = 10000;
+
+export { DeckIcon } from "./DeckIcon";
+
+export type ActionTarget = "windows_host" | "client_local";
+
+export type ActionType =
+  | "host_ping"
+  | "open_url"
+  | "system_control"
+  | "keyboard_shortcut"
+  | "launch_app"
+  | "type_text"
+  | "sequence"
+  | "folder"
+  | "obs_toggle_stream"
+  | "obs_toggle_record"
+  | "obs_set_scene"
+  | "obs_toggle_mute";
+
+export type LeafActionType = Exclude<ActionType, "sequence" | "folder">;
+
+export type SystemControlKind =
+  | "volume_up"
+  | "volume_down"
+  | "mute_toggle"
+  | "mic_mute"
+  | "media_play_pause"
+  | "media_next"
+  | "media_prev"
+  | "media_stop";
+
+export interface SequenceStepAction {
+  type: LeafActionType;
+  parameters: ActionParameters;
+}
+
+export interface SequenceStep {
+  action: SequenceStepAction;
+  delay_ms: number;
+}
+
+export interface ActionParameters {
+  url?: string;
+  control?: SystemControlKind;
+  shortcut?: string;
+  app_path?: string;
+  text?: string;
+  scene_name?: string;
+  input_name?: string;
+  steps?: SequenceStep[];
+  grid?: GridConfig;
+  buttons?: ButtonItem[];
+}
+
+export interface ActionConfig {
+  id: string;
+  name: string;
+  target: ActionTarget;
+  enabled: boolean;
+  type: ActionType;
+  parameters: ActionParameters;
+}
+
+export interface GridConfig {
+  columns: number;
+  rows: number;
+}
+
+export interface ButtonItem {
+  id: string;
+  label: string;
+  icon: string | null;
+  color: string | null;
+  row: number;
+  col: number;
+  action_id: string | null;
+}
+
+export interface Page {
+  id: string;
+  name: string;
+  grid: GridConfig;
+  buttons: ButtonItem[];
+}
+
+export interface Profile {
+  id: string;
+  name: string;
+  auto_switch_exe?: string | null;
+  pages: Page[];
+}
+
+export interface DeckConfig {
+  schema_version: number;
+  revision: number;
+  active_profile_id: string;
+  profiles: Profile[];
+  actions: ActionConfig[];
+}
+
+export type MessageType =
+  | "PAIR_REQUEST"
+  | "PAIR_RESULT"
+  | "CONFIG_SNAPSHOT"
+  | "CONFIG_PATCH"
+  | "SYNC_CHECK"
+  | "ACTION_REQUEST"
+  | "ACTION_RESULT"
+  | "PING"
+  | "PONG"
+  | "HOST_STATE"
+  | "BUTTON_STATE"
+  | "ERROR";
+
+export interface ProtocolEnvelope<T = unknown> {
+  protocol_version: number;
+  revision: number;
+  message_id: string;
+  type: MessageType;
+  in_reply_to?: string;
+  payload: T;
+}
+
+export interface ConfigSnapshotPayload {
+  config: DeckConfig;
+}
+
+export type PatchOperation =
+  | { op: "set_active_profile"; profile_id: string }
+  | { op: "upsert_profile"; profile: Profile; index: number }
+  | { op: "remove_profile"; profile_id: string }
+  | { op: "rename_profile"; profile_id: string; name: string }
+  | {
+      op: "set_profile_auto_switch";
+      profile_id: string;
+      auto_switch_exe: string | null;
+    }
+  | { op: "upsert_page"; profile_id: string; page: Page; index: number }
+  | { op: "remove_page"; profile_id: string; page_id: string }
+  | {
+      op: "update_page_meta";
+      profile_id: string;
+      page_id: string;
+      name: string;
+      grid: GridConfig;
+    }
+  | { op: "upsert_button"; profile_id: string; page_id: string; button: ButtonItem }
+  | {
+      op: "remove_button";
+      profile_id: string;
+      page_id: string;
+      button_id: string;
+    }
+  | { op: "upsert_action"; action: ActionConfig }
+  | { op: "remove_action"; action_id: string };
+
+export interface ConfigPatchPayload {
+  base_revision: number;
+  revision: number;
+  operations: PatchOperation[];
+}
+
+export interface SyncCheckRequestPayload {
+  last_revision: number;
+  force_snapshot?: boolean;
+}
+
+export interface SyncCheckResponsePayload {
+  up_to_date: boolean;
+  current_revision: number;
+}
+
+export interface PairRequestPayload {
+  pin?: string;
+  device_token?: string;
+  device_id?: string;
+  device_name?: string;
+}
+
+export interface PairResultPayload {
+  paired: boolean;
+  device_id?: string | null;
+  device_token?: string | null;
+  device_name?: string | null;
+  code?: string | null;
+  message: string;
+}
+
+export interface ActionRequestPayload {
+  button_id: string;
+  action_id: string;
+  source_revision: number;
+  device_token: string;
+}
+
+export type ActionStatus = "succeeded" | "failed" | "rejected";
+
+export interface ActionResultPayload {
+  request_message_id: string;
+  button_id: string;
+  action_id: string;
+  status: ActionStatus;
+  code?: string | null;
+  message: string;
+  deduplicated: boolean;
+}
+
+export interface ObsLiveState {
+  connected: boolean;
+  streaming: boolean;
+  recording: boolean;
+  current_scene?: string | null;
+  muted_inputs: Record<string, boolean>;
+}
+
+export type ButtonVisualState = "idle" | "active" | "live" | "muted";
+
+export interface ButtonStateEntry {
+  button_id: string;
+  state: ButtonVisualState;
+  detail?: string | null;
+}
+
+export interface ButtonStatePayload {
+  states: ButtonStateEntry[];
+  obs?: ObsLiveState | null;
+}
+
+export interface HostStatePayload {
+  mic_muted?: boolean | null;
+  obs?: ObsLiveState | null;
+}
+
+export interface ErrorPayload {
+  code: string;
+  message: string;
+}
+
+export interface DeckIconDefinition {
+  id: string;
+  label: string;
+}
+
+export const DECK_ICONS: readonly DeckIconDefinition[] = [
+  { id: "globe", label: "Web" },
+  { id: "app", label: "App" },
+  { id: "keyboard", label: "Shortcut" },
+  { id: "type", label: "Text" },
+  { id: "play", label: "Play" },
+  { id: "next", label: "Next" },
+  { id: "prev", label: "Previous" },
+  { id: "volume", label: "Volume" },
+  { id: "mute", label: "Mute" },
+  { id: "mic", label: "Mic" },
+  { id: "camera", label: "Camera" },
+  { id: "monitor", label: "Monitor" },
+  { id: "music", label: "Music" },
+  { id: "terminal", label: "Terminal" },
+  { id: "folder", label: "Folder" },
+  { id: "mail", label: "Mail" },
+  { id: "message", label: "Message" },
+  { id: "zap", label: "Zap" },
+  { id: "star", label: "Star" },
+  { id: "home", label: "Home" },
+  { id: "sliders", label: "Sliders" },
+  { id: "power", label: "Power" },
+  { id: "lock", label: "Lock" },
+  { id: "moon", label: "Moon" },
+  { id: "code", label: "Code" },
+  { id: "film", label: "Film" },
+  { id: "live", label: "Live" },
+  { id: "record", label: "Record" },
+  { id: "scissors", label: "Cut" },
+  { id: "coffee", label: "Break" },
+  { id: "layers", label: "Layers" },
+  { id: "file", label: "File" },
+] as const;
+
+export const DECK_COLORS: readonly string[] = [
+  "#FF453A",
+  "#FF9F0A",
+  "#FFD60A",
+  "#30D158",
+  "#64D2FF",
+  "#0A84FF",
+  "#5865F2",
+  "#AEAEB2",
+] as const;
+
+export const SYSTEM_CONTROL_OPTIONS: readonly {
+  value: SystemControlKind;
+  label: string;
+}[] = [
+  { value: "volume_up", label: "Volume Up" },
+  { value: "volume_down", label: "Volume Down" },
+  { value: "mute_toggle", label: "Speaker Mute" },
+  { value: "mic_mute", label: "Mic Mute / Unmute" },
+  { value: "media_play_pause", label: "Play / Pause Media" },
+  { value: "media_next", label: "Next Track" },
+  { value: "media_prev", label: "Previous Track" },
+  { value: "media_stop", label: "Stop Media" },
+] as const;
+
+/**
+ * Applies a validated CONFIG_PATCH onto a candidate copy of DeckConfig.
+ * Returns null if the base_revision does not match or a target parent is missing,
+ * signaling the client to request a full CONFIG_SNAPSHOT.
+ */
+export function applyConfigPatch(
+  current: DeckConfig,
+  patch: ConfigPatchPayload,
+): DeckConfig | null {
+  if (current.revision !== patch.base_revision) {
+    return null;
+  }
+  if (patch.revision !== patch.base_revision + 1) {
+    return null;
+  }
+
+  const next: DeckConfig = structuredClone(current);
+
+  for (const op of patch.operations) {
+    switch (op.op) {
+      case "set_active_profile":
+        next.active_profile_id = op.profile_id;
+        break;
+      case "upsert_profile": {
+        const idx = next.profiles.findIndex((p) => p.id === op.profile.id);
+        if (idx >= 0) {
+          next.profiles[idx] = op.profile;
+        } else {
+          const insertAt = Math.min(Math.max(0, op.index), next.profiles.length);
+          next.profiles.splice(insertAt, 0, op.profile);
+        }
+        break;
+      }
+      case "remove_profile":
+        next.profiles = next.profiles.filter((p) => p.id !== op.profile_id);
+        break;
+      case "rename_profile": {
+        const profile = next.profiles.find((p) => p.id === op.profile_id);
+        if (!profile) return null;
+        profile.name = op.name;
+        break;
+      }
+      case "set_profile_auto_switch": {
+        const profile = next.profiles.find((p) => p.id === op.profile_id);
+        if (!profile) return null;
+        profile.auto_switch_exe = op.auto_switch_exe;
+        break;
+      }
+      case "upsert_page": {
+        const profile = next.profiles.find((p) => p.id === op.profile_id);
+        if (!profile) return null;
+        const idx = profile.pages.findIndex((pg) => pg.id === op.page.id);
+        if (idx >= 0) {
+          profile.pages[idx] = op.page;
+        } else {
+          const insertAt = Math.min(Math.max(0, op.index), profile.pages.length);
+          profile.pages.splice(insertAt, 0, op.page);
+        }
+        break;
+      }
+      case "remove_page": {
+        const profile = next.profiles.find((p) => p.id === op.profile_id);
+        if (!profile) return null;
+        profile.pages = profile.pages.filter((pg) => pg.id !== op.page_id);
+        break;
+      }
+      case "update_page_meta": {
+        const profile = next.profiles.find((p) => p.id === op.profile_id);
+        const page = profile?.pages.find((pg) => pg.id === op.page_id);
+        if (!page) return null;
+        page.name = op.name;
+        page.grid = op.grid;
+        break;
+      }
+      case "upsert_button": {
+        const profile = next.profiles.find((p) => p.id === op.profile_id);
+        const page = profile?.pages.find((pg) => pg.id === op.page_id);
+        if (!page) return null;
+        const idx = page.buttons.findIndex((b) => b.id === op.button.id);
+        if (idx >= 0) {
+          page.buttons[idx] = op.button;
+        } else {
+          page.buttons.push(op.button);
+        }
+        break;
+      }
+      case "remove_button": {
+        const profile = next.profiles.find((p) => p.id === op.profile_id);
+        const page = profile?.pages.find((pg) => pg.id === op.page_id);
+        if (!page) return null;
+        page.buttons = page.buttons.filter((b) => b.id !== op.button_id);
+        break;
+      }
+      case "upsert_action": {
+        const idx = next.actions.findIndex((a) => a.id === op.action.id);
+        if (idx >= 0) {
+          next.actions[idx] = op.action;
+        } else {
+          next.actions.push(op.action);
+        }
+        break;
+      }
+      case "remove_action":
+        next.actions = next.actions.filter((a) => a.id !== op.action_id);
+        break;
+    }
+  }
+
+  next.revision = patch.revision;
+  return next;
+}

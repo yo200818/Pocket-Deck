@@ -1,1 +1,0 @@
-"""PocketDeck backend application package."""

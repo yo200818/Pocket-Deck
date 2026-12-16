@@ -1,0 +1,296 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::config::{ConfigPatchPayload, DeckConfig};
+
+pub const PROTOCOL_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MessageType {
+    PairRequest,
+    PairResult,
+    ConfigSnapshot,
+    ConfigPatch,
+    SyncCheck,
+    ActionRequest,
+    ActionResult,
+    Ping,
+    Pong,
+    HostState,
+    ButtonState,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProtocolEnvelope {
+    pub protocol_version: u32,
+    pub revision: u64,
+    pub message_id: String,
+    #[serde(rename = "type")]
+    pub message_type: MessageType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    pub payload: serde_json::Value,
+}
+
+impl ProtocolEnvelope {
+    pub fn new<T: Serialize>(
+        revision: u64,
+        message_type: MessageType,
+        in_reply_to: Option<String>,
+        payload: &T,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            protocol_version: PROTOCOL_VERSION,
+            revision,
+            message_id: Uuid::new_v4().to_string(),
+            message_type,
+            in_reply_to,
+            payload: serde_json::to_value(payload)?,
+        })
+    }
+
+    pub fn snapshot(config: &DeckConfig, in_reply_to: Option<String>) -> Self {
+        Self::new(
+            config.revision,
+            MessageType::ConfigSnapshot,
+            in_reply_to,
+            &ConfigSnapshotPayload {
+                config: config.clone(),
+            },
+        )
+        .expect("ConfigSnapshotPayload serialization cannot fail")
+    }
+
+    pub fn patch(patch: &ConfigPatchPayload) -> Self {
+        Self::new(patch.revision, MessageType::ConfigPatch, None, patch)
+            .expect("ConfigPatchPayload serialization cannot fail")
+    }
+
+    pub fn sync_ack(current_revision: u64, in_reply_to: Option<String>) -> Self {
+        Self::new(
+            current_revision,
+            MessageType::SyncCheck,
+            in_reply_to,
+            &SyncCheckResponsePayload {
+                up_to_date: true,
+                current_revision,
+            },
+        )
+        .expect("SyncCheckResponsePayload serialization cannot fail")
+    }
+
+    pub fn pair_result(
+        revision: u64,
+        in_reply_to: Option<String>,
+        result: &PairResultPayload,
+    ) -> Self {
+        Self::new(revision, MessageType::PairResult, in_reply_to, result)
+            .expect("PairResultPayload serialization cannot fail")
+    }
+
+    pub fn action_result(
+        revision: u64,
+        in_reply_to: Option<String>,
+        result: &ActionResultPayload,
+    ) -> Self {
+        Self::new(revision, MessageType::ActionResult, in_reply_to, result)
+            .expect("ActionResultPayload serialization cannot fail")
+    }
+
+    pub fn host_state(
+        revision: u64,
+        mic_muted: Option<bool>,
+        obs: Option<ObsLiveState>,
+    ) -> Self {
+        Self::new(
+            revision,
+            MessageType::HostState,
+            None,
+            &HostStatePayload { mic_muted, obs },
+        )
+        .expect("HostStatePayload serialization cannot fail")
+    }
+
+    pub fn button_state(revision: u64, payload: &ButtonStatePayload) -> Self {
+        Self::new(revision, MessageType::ButtonState, None, payload)
+            .expect("ButtonStatePayload serialization cannot fail")
+    }
+
+    pub fn error(
+        revision: u64,
+        in_reply_to: Option<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            revision,
+            MessageType::Error,
+            in_reply_to,
+            &ErrorPayload {
+                code: code.into(),
+                message: message.into(),
+            },
+        )
+        .expect("ErrorPayload serialization cannot fail")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigSnapshotPayload {
+    pub config: DeckConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SyncCheckRequestPayload {
+    #[serde(default)]
+    pub last_revision: u64,
+    #[serde(default)]
+    pub force_snapshot: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncCheckResponsePayload {
+    pub up_to_date: bool,
+    pub current_revision: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PairRequestPayload {
+    pub pin: Option<String>,
+    pub device_token: Option<String>,
+    pub device_id: Option<String>,
+    pub device_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairResultPayload {
+    pub paired: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    pub code: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ActionRequestPayload {
+    pub button_id: String,
+    pub action_id: String,
+    pub source_revision: u64,
+    #[serde(default)]
+    pub device_token: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionStatus {
+    Succeeded,
+    Failed,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionResultPayload {
+    pub request_message_id: String,
+    pub button_id: String,
+    pub action_id: String,
+    pub status: ActionStatus,
+    pub code: Option<String>,
+    pub message: String,
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ObsLiveState {
+    pub connected: bool,
+    pub streaming: bool,
+    pub recording: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_scene: Option<String>,
+    #[serde(default)]
+    pub muted_inputs: BTreeMap<String, bool>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonVisualState {
+    Idle,
+    Active,
+    Live,
+    Muted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ButtonStateEntry {
+    pub button_id: String,
+    pub state: ButtonVisualState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ButtonStatePayload {
+    pub states: Vec<ButtonStateEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obs: Option<ObsLiveState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostStatePayload {
+    pub mic_muted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obs: Option<ObsLiveState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorPayload {
+    pub code: String,
+    pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_and_action_envelopes_roundtrip() {
+        let pair_req_json = serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "revision": 1,
+            "message_id": "pair-1",
+            "type": "PAIR_REQUEST",
+            "payload": {
+                "pin": "123456",
+                "device_name": "iPhone 15"
+            }
+        });
+        let env: ProtocolEnvelope = serde_json::from_value(pair_req_json).expect("deserialize");
+        assert_eq!(env.message_type, MessageType::PairRequest);
+        let req: PairRequestPayload = serde_json::from_value(env.payload).expect("payload");
+        assert_eq!(req.pin.as_deref(), Some("123456"));
+        assert_eq!(req.device_name.as_deref(), Some("iPhone 15"));
+
+        let res_env = ProtocolEnvelope::pair_result(
+            1,
+            Some("pair-1".to_string()),
+            &PairResultPayload {
+                paired: true,
+                device_id: Some("dev-1".to_string()),
+                device_token: Some("tok-1".to_string()),
+                device_name: Some("iPhone 15".to_string()),
+                code: None,
+                message: "Paired".to_string(),
+            },
+        );
+        assert_eq!(res_env.message_type, MessageType::PairResult);
+        let serialized = serde_json::to_string(&res_env).expect("serialize");
+        assert!(serialized.contains("\"PAIR_RESULT\""));
+    }
+}

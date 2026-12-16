@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for PocketDeck mobile and client windows",
+  "windows": ["main"],
+  "platforms": ["iOS", "android", "windows", "macOS", "linux"],
+  "permissions": [
+    "core:default"
+  ]
+}

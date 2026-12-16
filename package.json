@@ -1,0 +1,19 @@
+{
+  "name": "pocketdeck-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/client",
+    "apps/desktop"
+  ],
+  "scripts": {
+    "dev:client": "npm --workspace=apps/client run dev",
+    "dev:desktop": "npm --workspace=apps/desktop run dev",
+    "build:client": "npm --workspace=apps/client run build",
+    "build:desktop": "npm --workspace=apps/desktop run build",
+    "build": "npm run build:client && npm run build:desktop",
+    "tauri:dev": "npm run build:client && npm --workspace=apps/desktop run tauri dev",
+    "tauri:build": "npm run build:client && npm --workspace=apps/desktop run tauri build",
+    "check:rust": "cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml"
+  }
+}

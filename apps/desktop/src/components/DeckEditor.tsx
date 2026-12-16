@@ -1,0 +1,3449 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type CSSProperties,
+  type DragEvent,
+  type ReactNode,
+} from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  DECK_COLORS,
+  DECK_ICONS,
+  DeckIcon,
+  MAX_GRID_COLUMNS,
+  MAX_GRID_ROWS,
+  MAX_SEQUENCE_DELAY_MS,
+  MAX_SEQUENCE_STEPS,
+  SYSTEM_CONTROL_OPTIONS,
+  type ActionConfig,
+  type ActionType,
+  type ButtonItem,
+  type DeckConfig,
+  type GridConfig,
+  type LeafActionType,
+  type Page,
+  type Profile,
+  type SequenceStep,
+  type SystemControlKind,
+} from "@pocketdeck/protocol";
+import {
+  ColorWheelPicker,
+  loadSavedSwatches,
+  persistSavedSwatches,
+} from "./ColorWheelPicker";
+
+export interface ImportProfileResult {
+  config: DeckConfig;
+  profile_id: string;
+  profile_name: string;
+}
+
+interface DeckEditorProps {
+  config: DeckConfig;
+  deviceCount: number;
+  onConfigUpdated: (next: DeckConfig, notice?: string) => void;
+  onExportProfile: (profileId: string, profileName: string) => Promise<void>;
+  onImportProfile: () => Promise<ImportProfileResult | null>;
+  onToast: (msg: string, ok?: boolean) => void;
+}
+
+interface SlotPos {
+  r: number;
+  c: number;
+}
+
+interface ButtonDraft {
+  label: string;
+  icon: string;
+  color: string;
+  action: ActionConfig;
+}
+
+type StudioKey = ButtonItem & {
+  isNew?: boolean;
+};
+
+const GRID_PRESETS: readonly [number, number][] = [
+  [3, 2],
+  [3, 3],
+  [4, 3],
+  [5, 3],
+];
+
+const DEFAULT_LABELS = new Set([
+  "",
+  "website",
+  "app",
+  "hotkey",
+  "snippet",
+  "play",
+  "sequence",
+  "folder",
+  "go live",
+  "obs stream",
+  "obs record",
+  "obs scene",
+  "obs mute",
+  "untitled",
+]);
+
+interface StarterPreset {
+  id:
+    | "website"
+    | "app"
+    | "hotkey"
+    | "snippet"
+    | "media"
+    | "sequence"
+    | "folder"
+    | "obs";
+  label: string;
+  icon: string;
+  targetType: ActionType;
+  make: (actionId: string) => {
+    label: string;
+    icon: string;
+    color: string;
+    action: ActionConfig;
+  };
+}
+
+const STARTER_PRESETS: readonly StarterPreset[] = [
+  {
+    id: "website",
+    label: "Website",
+    icon: "globe",
+    targetType: "open_url",
+    make: (actionId) => ({
+      label: "Website",
+      icon: "globe",
+      color: "#0A84FF",
+      action: {
+        id: actionId,
+        name: "Open Website",
+        target: "windows_host",
+        enabled: true,
+        type: "open_url",
+        parameters: { url: "https://" },
+      },
+    }),
+  },
+  {
+    id: "app",
+    label: "App (.exe)",
+    icon: "app",
+    targetType: "launch_app",
+    make: (actionId) => ({
+      label: "App",
+      icon: "app",
+      color: "#AEAEB2",
+      action: {
+        id: actionId,
+        name: "Launch App",
+        target: "windows_host",
+        enabled: true,
+        type: "launch_app",
+        parameters: { app_path: "" },
+      },
+    }),
+  },
+  {
+    id: "hotkey",
+    label: "Hotkey",
+    icon: "keyboard",
+    targetType: "keyboard_shortcut",
+    make: (actionId) => ({
+      label: "Hotkey",
+      icon: "keyboard",
+      color: "#64D2FF",
+      action: {
+        id: actionId,
+        name: "Keyboard Shortcut",
+        target: "windows_host",
+        enabled: true,
+        type: "keyboard_shortcut",
+        parameters: { shortcut: "" },
+      },
+    }),
+  },
+  {
+    id: "snippet",
+    label: "Snippet",
+    icon: "type",
+    targetType: "type_text",
+    make: (actionId) => ({
+      label: "Snippet",
+      icon: "type",
+      color: "#FFD60A",
+      action: {
+        id: actionId,
+        name: "Type Text",
+        target: "windows_host",
+        enabled: true,
+        type: "type_text",
+        parameters: { text: "" },
+      },
+    }),
+  },
+  {
+    id: "media",
+    label: "Media",
+    icon: "play",
+    targetType: "system_control",
+    make: (actionId) => ({
+      label: "Play",
+      icon: "play",
+      color: "#30D158",
+      action: {
+        id: actionId,
+        name: "Play / Pause Media",
+        target: "windows_host",
+        enabled: true,
+        type: "system_control",
+        parameters: { control: "media_play_pause" },
+      },
+    }),
+  },
+  {
+    id: "sequence",
+    label: "Sequence",
+    icon: "layers",
+    targetType: "sequence",
+    make: (actionId) => ({
+      label: "Sequence",
+      icon: "layers",
+      color: "#5865F2",
+      action: {
+        id: actionId,
+        name: "Multi-Action Sequence",
+        target: "windows_host",
+        enabled: true,
+        type: "sequence",
+        parameters: {
+          steps: [
+            {
+              action: { type: "host_ping", parameters: {} },
+              delay_ms: 0,
+            },
+          ],
+        },
+      },
+    }),
+  },
+  {
+    id: "folder",
+    label: "Folder",
+    icon: "folder",
+    targetType: "folder",
+    make: (actionId) => ({
+      label: "Folder",
+      icon: "folder",
+      color: "#FF9F0A",
+      action: {
+        id: actionId,
+        name: "Folder",
+        target: "client_local",
+        enabled: true,
+        type: "folder",
+        parameters: {
+          grid: { columns: 3, rows: 3 },
+          buttons: [],
+        },
+      },
+    }),
+  },
+  {
+    id: "obs",
+    label: "OBS",
+    icon: "live",
+    targetType: "obs_toggle_stream",
+    make: (actionId) => ({
+      label: "Go Live",
+      icon: "live",
+      color: "#FF453A",
+      action: {
+        id: actionId,
+        name: "OBS Toggle Stream",
+        target: "windows_host",
+        enabled: true,
+        type: "obs_toggle_stream",
+        parameters: {},
+      },
+    }),
+  },
+];
+
+type InspectorActionTab =
+  | "open_url"
+  | "launch_app"
+  | "keyboard_shortcut"
+  | "type_text"
+  | "system_control"
+  | "obs"
+  | "sequence"
+  | "folder";
+
+const ACTION_TABS: readonly {
+  id: InspectorActionTab;
+  short: string;
+  name: string;
+  icon: string;
+}[] = [
+  { id: "open_url", short: "URL", name: "Open URL", icon: "globe" },
+  { id: "launch_app", short: "App", name: "Launch App", icon: "app" },
+  {
+    id: "keyboard_shortcut",
+    short: "Shortcut",
+    name: "Keyboard Shortcut",
+    icon: "keyboard",
+  },
+  { id: "type_text", short: "Text", name: "Type Text", icon: "type" },
+  {
+    id: "system_control",
+    short: "System",
+    name: "System & Media Control",
+    icon: "sliders",
+  },
+  {
+    id: "obs",
+    short: "OBS",
+    name: "OBS Studio Control",
+    icon: "live",
+  },
+  {
+    id: "sequence",
+    short: "Sequence",
+    name: "Multi-Action Sequence",
+    icon: "layers",
+  },
+  {
+    id: "folder",
+    short: "Folder",
+    name: "Nested Folder",
+    icon: "folder",
+  },
+];
+
+const OBS_CONTROLS: readonly {
+  id: "obs_toggle_stream" | "obs_toggle_record" | "obs_set_scene" | "obs_toggle_mute";
+  label: string;
+  icon: string;
+}[] = [
+  { id: "obs_toggle_stream", label: "Stream", icon: "live" },
+  { id: "obs_toggle_record", label: "Record", icon: "record" },
+  { id: "obs_set_scene", label: "Scene", icon: "monitor" },
+  { id: "obs_toggle_mute", label: "Audio Mute", icon: "mic" },
+];
+
+const SEQUENCE_STEP_TYPES: readonly {
+  type: LeafActionType;
+  label: string;
+}[] = [
+  { type: "open_url", label: "Open URL" },
+  { type: "launch_app", label: "Launch App" },
+  { type: "keyboard_shortcut", label: "Keyboard Shortcut" },
+  { type: "type_text", label: "Type Text" },
+  { type: "system_control", label: "System & Media" },
+  { type: "obs_toggle_stream", label: "OBS: Toggle Stream" },
+  { type: "obs_toggle_record", label: "OBS: Toggle Record" },
+  { type: "obs_set_scene", label: "OBS: Set Scene" },
+  { type: "obs_toggle_mute", label: "OBS: Toggle Mute" },
+  { type: "host_ping", label: "Host Ping" },
+];
+
+const MEDIA_CONTROLS: readonly {
+  id: SystemControlKind | "host_ping";
+  label: string;
+  icon: string;
+}[] = [
+  { id: "media_play_pause", label: "Play/Pause", icon: "play" },
+  { id: "media_prev", label: "Previous", icon: "prev" },
+  { id: "media_next", label: "Next", icon: "next" },
+  { id: "volume_down", label: "Vol Down", icon: "voldown" },
+  { id: "volume_up", label: "Vol Up", icon: "volume" },
+  { id: "mute_toggle", label: "Mute", icon: "mute" },
+  { id: "mic_mute", label: "Mic Mute", icon: "mic" },
+  { id: "media_stop", label: "Stop", icon: "power" },
+  { id: "host_ping", label: "Host Ping", icon: "zap" },
+];
+
+const STANDALONE_KEYS = new Set([
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "F6",
+  "F7",
+  "F8",
+  "F9",
+  "F10",
+  "F11",
+  "F12",
+  "F13",
+  "F14",
+  "F15",
+  "F16",
+  "F17",
+  "F18",
+  "F19",
+  "F20",
+  "F21",
+  "F22",
+  "F23",
+  "F24",
+  "PrintScreen",
+  "Pause",
+  "Insert",
+  "Delete",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+]);
+
+const SPECIAL_CODE_MAP: Record<string, string> = {
+  Enter: "Enter",
+  NumpadEnter: "Enter",
+  Tab: "Tab",
+  Space: "Space",
+  Escape: "Esc",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  PrintScreen: "PrintScreen",
+  Pause: "Pause",
+  Minus: "Minus",
+  Equal: "Equal",
+  BracketLeft: "LBracket",
+  BracketRight: "RBracket",
+  Semicolon: "Semicolon",
+  Quote: "Quote",
+  Comma: "Comma",
+  Period: "Period",
+  Slash: "Slash",
+  Backquote: "Backquote",
+  Backslash: "Backslash",
+};
+
+const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
+
+function makeUniqueId(prefix: string): string {
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(16).slice(2, 10);
+  return `${prefix}-${rand}`;
+}
+
+function surfaceSig(
+  grid: GridConfig,
+  buttons: ButtonItem[],
+  newIds: ReadonlySet<string>,
+): string {
+  const keys = buttons
+    .filter((b) => !newIds.has(b.id))
+    .map((b) => `${b.id}@${b.row},${b.col}`)
+    .sort()
+    .join(";");
+  return `${grid.columns}x${grid.rows}|${keys}`;
+}
+
+function collectReachableButtons(
+  profiles: Profile[],
+  actionsById: Map<string, ActionConfig>,
+): ButtonItem[] {
+  const out: ButtonItem[] = [];
+  const visitedFolders = new Set<string>();
+  const queue: ButtonItem[] = profiles.flatMap((p) =>
+    p.pages.flatMap((g) => g.buttons),
+  );
+
+  while (queue.length > 0) {
+    const btn = queue.shift()!;
+    out.push(btn);
+    if (!btn.action_id) continue;
+    const action = actionsById.get(btn.action_id);
+    if (
+      action?.type === "folder" &&
+      !visitedFolders.has(action.id) &&
+      Array.isArray(action.parameters.buttons)
+    ) {
+      visitedFolders.add(action.id);
+      queue.push(...action.parameters.buttons);
+    }
+  }
+  return out;
+}
+
+function defaultParametersForLeafType(type: LeafActionType) {
+  switch (type) {
+    case "open_url":
+      return { url: "https://" };
+    case "launch_app":
+      return { app_path: "" };
+    case "keyboard_shortcut":
+      return { shortcut: "" };
+    case "type_text":
+      return { text: "" };
+    case "system_control":
+      return { control: "media_play_pause" as SystemControlKind };
+    case "obs_set_scene":
+      return { scene_name: "" };
+    case "obs_toggle_mute":
+      return { input_name: "Mic/Aux" };
+    case "obs_toggle_stream":
+    case "obs_toggle_record":
+    case "host_ping":
+      return {};
+  }
+}
+
+function serializeDraftSnapshot(d: ButtonDraft): string {
+  return JSON.stringify({
+    label: d.label,
+    icon: d.icon,
+    color: d.color.toUpperCase(),
+    action: {
+      type: d.action.type,
+      enabled: d.action.enabled,
+      parameters: d.action.parameters,
+    },
+  });
+}
+
+function buildActionForButton(
+  button: ButtonItem,
+  action: ActionConfig | undefined,
+): ActionConfig {
+  if (action) return structuredClone(action);
+  return {
+    id: button.action_id ?? makeUniqueId("act"),
+    name: button.label || "Host Ping",
+    target: "windows_host",
+    enabled: true,
+    type: "host_ping",
+    parameters: {},
+  };
+}
+
+function fmtShortcutTokens(s: string): string[] {
+  return s
+    .split("+")
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+async function resizeCustomIconToPngDataUrl(file: File): Promise<string> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () =>
+        reject(new Error("Could not decode uploaded icon image."));
+      el.src = objectUrl;
+    });
+
+    const targetSize = Math.min(
+      64,
+      Math.max(48, Math.max(img.width, img.height)),
+    );
+    const canvas = document.createElement("canvas");
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("2D canvas unavailable for icon resizing.");
+
+    ctx.clearRect(0, 0, targetSize, targetSize);
+    const scale = Math.min(targetSize / img.width, targetSize / img.height);
+    const drawW = Math.max(1, Math.round(img.width * scale));
+    const drawH = Math.max(1, Math.round(img.height * scale));
+    const dx = Math.floor((targetSize - drawW) / 2);
+    const dy = Math.floor((targetSize - drawH) / 2);
+    ctx.drawImage(img, dx, dy, drawW, drawH);
+
+    const dataUrl = canvas.toDataURL("image/png");
+    if (dataUrl.length > 131_072) {
+      throw new Error("Resized icon exceeds 128 KB limit.");
+    }
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+/* ---------- Sidebar EditableRow ---------- */
+function EditableRow({
+  item,
+  active,
+  lead,
+  tag,
+  kind,
+  canDelete,
+  onSelect,
+  onRename,
+  onDelete,
+}: {
+  item: { id: string; name: string };
+  active: boolean;
+  lead: ReactNode;
+  tag: number | string;
+  kind: string;
+  canDelete: boolean;
+  onSelect: (id: string) => void;
+  onRename: (id: string, name: string) => void;
+  onDelete: (id: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+
+  const start = () => {
+    setDraft(item.name);
+    setEditing(true);
+  };
+  const commit = () => {
+    const trimmed = draft.trim();
+    if (trimmed && trimmed !== item.name) {
+      onRename(item.id, trimmed);
+    }
+    setEditing(false);
+  };
+
+  if (editing) {
+    return (
+      <div className="row active">
+        {lead}
+        <input
+          className="rename"
+          autoFocus
+          value={draft}
+          maxLength={24}
+          aria-label={`${kind} name`}
+          onFocus={(e) => e.target.select()}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") commit();
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              setEditing(false);
+            }
+          }}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`row${active ? " active" : ""}`}
+      role="button"
+      tabIndex={0}
+      aria-current={active ? "true" : undefined}
+      onClick={() => onSelect(item.id)}
+      onDoubleClick={start}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter") onSelect(item.id);
+        if (e.key === "F2") start();
+      }}
+    >
+      {lead}
+      <span className="lbl">{item.name}</span>
+      <span className="tag">{tag}</span>
+      <span className="row-tools">
+        <button
+          type="button"
+          className="icon-btn sm"
+          aria-label={`Rename ${item.name}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            start();
+          }}
+        >
+          <DeckIcon name="pencil" size={13} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn sm"
+          aria-label={`Delete ${item.name}`}
+          disabled={!canDelete}
+          style={{ opacity: canDelete ? 1 : 0.3 }}
+          onClick={(e) => {
+            e.stopPropagation();
+            onDelete(item.id);
+          }}
+        >
+          <DeckIcon name="trash" size={13} />
+        </button>
+      </span>
+    </div>
+  );
+}
+
+/* ---------- Hardware Deck Keycap & Tray ---------- */
+function Keycap({
+  k,
+  size,
+  selected,
+  dragging,
+  onClick,
+  onDragStart,
+  onDragEnd,
+  capRef,
+}: {
+  k: ButtonDraft & { id: string };
+  size: number;
+  selected: boolean;
+  dragging: boolean;
+  onClick: () => void;
+  onDragStart: (e: DragEvent<HTMLButtonElement>) => void;
+  onDragEnd: () => void;
+  capRef: (el: HTMLButtonElement | null) => void;
+}) {
+  const glyph = Math.round(size * 0.34);
+  const fs = clamp(size * 0.12, 10, 13);
+  return (
+    <button
+      ref={capRef}
+      type="button"
+      className={`cap${selected ? " sel-ring" : ""}${dragging ? " dragging" : ""}`}
+      style={{ "--c": k.color } as CSSProperties}
+      draggable
+      onClick={onClick}
+      onDragStart={onDragStart}
+      onDragEnd={onDragEnd}
+      aria-pressed={selected}
+      aria-label={k.label || "Unnamed key"}
+    >
+      <span className="glyph">
+        <DeckIcon name={k.icon} size={glyph} />
+      </span>
+      {k.label && (
+        <span className="lbl" style={{ fontSize: fs }}>
+          {k.label}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function DeckStage({
+  surface,
+  isFolder,
+  effective,
+  selected,
+  setSelected,
+  onSwap,
+  onFolderBack,
+}: {
+  surface: { name: string; grid: GridConfig; buttons: ButtonItem[] };
+  isFolder: boolean;
+  effective: (b: ButtonItem) => ButtonDraft & { id: string };
+  selected: SlotPos | null;
+  setSelected: (pos: SlotPos | null) => void;
+  onSwap: (from: SlotPos, to: SlotPos) => void;
+  onFolderBack?: () => void;
+}) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const [box, setBox] = useState({ w: 560, h: 520 });
+  const [dragFrom, setDragFrom] = useState<SlotPos | null>(null);
+  const [over, setOver] = useState<SlotPos | null>(null);
+  const els = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const prevRects = useRef<Map<string, DOMRect> | null>(null);
+
+  useLayoutEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => setBox({ w: el.clientWidth, h: el.clientHeight });
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    const prev = prevRects.current;
+    if (!prev) return;
+    prevRects.current = null;
+    els.current.forEach((el, id) => {
+      const a = prev.get(id);
+      if (!a || !el) return;
+      const b = el.getBoundingClientRect();
+      const dx = a.left - b.left;
+      const dy = a.top - b.top;
+      if (dx || dy) {
+        el.animate(
+          [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }],
+          { duration: 280, easing: "cubic-bezier(.2,.8,.2,1)" },
+        );
+      }
+    });
+  }, [surface.buttons]);
+
+  const { columns: cols, rows } = surface.grid;
+  const gap = 12;
+  const pad = 18;
+  const size = Math.floor(
+    Math.max(
+      44,
+      Math.min(
+        128,
+        (box.w - 48 - pad * 2 - gap * (cols - 1)) / cols,
+        (box.h - 60 - pad * 2 - gap * (rows - 1)) / rows,
+      ),
+    ),
+  );
+  const at = (r: number, c: number) =>
+    surface.buttons.find((k) => k.row === r && k.col === c);
+  const hidden = surface.buttons.filter(
+    (k) => k.row >= rows || k.col >= cols || (isFolder && k.row === 0 && k.col === 0),
+  ).length;
+
+  const drop = (r: number, c: number) => {
+    setOver(null);
+    if (isFolder && r === 0 && c === 0) return;
+    if (!dragFrom || (dragFrom.r === r && dragFrom.c === c)) return;
+    const snap = new Map<string, DOMRect>();
+    els.current.forEach((el, id) => {
+      snap.set(id, el.getBoundingClientRect());
+    });
+    prevRects.current = snap;
+    onSwap(dragFrom, { r, c });
+    setDragFrom(null);
+  };
+
+  const slots = [];
+  for (let r = 0; r < rows; r += 1) {
+    for (let c = 0; c < cols; c += 1) {
+      const isReservedBack = isFolder && r === 0 && c === 0;
+      const k = isReservedBack ? undefined : at(r, c);
+      const isSel = selected !== null && selected.r === r && selected.c === c;
+      const glyphSize = Math.round(size * 0.34);
+      const fs = clamp(size * 0.12, 10, 13);
+      slots.push(
+        <div
+          key={`${r}-${c}`}
+          className={`slot${over && over.r === r && over.c === c && dragFrom ? " over" : ""}`}
+          style={{ width: size, height: size }}
+          onDragOver={(e) => {
+            if (dragFrom && !isReservedBack) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "move";
+              if (!over || over.r !== r || over.c !== c) {
+                setOver({ r, c });
+              }
+            }
+          }}
+          onDragLeave={() =>
+            setOver((o) => (o && o.r === r && o.c === c ? null : o))
+          }
+          onDrop={(e) => {
+            e.preventDefault();
+            drop(r, c);
+          }}
+        >
+          {isReservedBack ? (
+            <button
+              type="button"
+              className="cap folder-back-cap"
+              style={{ "--c": "#8E8E93" } as CSSProperties}
+              onClick={onFolderBack}
+              title="Reserved Back key (returns to parent grid)"
+              aria-label="Back to parent grid"
+            >
+              <span className="glyph">
+                <DeckIcon name="arrow-left" size={glyphSize} />
+              </span>
+              <span className="lbl" style={{ fontSize: fs }}>
+                Back
+              </span>
+            </button>
+          ) : k ? (
+            <Keycap
+              k={effective(k)}
+              size={size}
+              selected={isSel}
+              dragging={dragFrom !== null && dragFrom.r === r && dragFrom.c === c}
+              capRef={(el) => {
+                if (el) els.current.set(k.id, el);
+                else els.current.delete(k.id);
+              }}
+              onClick={() => setSelected({ r, c })}
+              onDragStart={(e) => {
+                e.dataTransfer.effectAllowed = "move";
+                e.dataTransfer.setData("text/plain", k.id);
+                setDragFrom({ r, c });
+                setSelected({ r, c });
+              }}
+              onDragEnd={() => {
+                setDragFrom(null);
+                setOver(null);
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              className={`slot-empty${isSel ? " sel sel-ring" : ""}`}
+              onClick={() => setSelected({ r, c })}
+              aria-label={`Empty slot row ${r + 1} column ${c + 1}`}
+            >
+              <DeckIcon name="plus" size={Math.round(size * 0.22)} />
+            </button>
+          )}
+        </div>,
+      );
+    }
+  }
+
+  return (
+    <div className="stage" ref={stageRef}>
+      <div
+        className="tray"
+        style={{ gridTemplateColumns: `repeat(${cols}, ${size}px)` }}
+        role="grid"
+        aria-label={`${surface.name} deck, ${cols} by ${rows}`}
+      >
+        {slots}
+      </div>
+      <div className="stage-foot">
+        <span>Click a key to edit</span>
+        <span aria-hidden="true">·</span>
+        <span>Drag to rearrange</span>
+        {isFolder && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span>Slot (1,1) reserved for Back</span>
+          </>
+        )}
+        {hidden > 0 && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span className="hidden-note">
+              {hidden} key{hidden > 1 ? "s" : ""} outside grid
+            </span>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- Shortcut Recorder + Manual Input ---------- */
+function ShortcutField({
+  value,
+  onChange,
+  onError,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  onError: (msg: string) => void;
+}) {
+  const [rec, setRec] = useState(false);
+  const [usingNativeHook, setUsingNativeHook] = useState(false);
+  const [modsHint, setModsHint] = useState("");
+  const unlistenRef = useRef<Array<() => void>>([]);
+
+  const cleanupListeners = useCallback(() => {
+    for (const fn of unlistenRef.current) {
+      fn();
+    }
+    unlistenRef.current = [];
+  }, []);
+
+  const stopRecording = useCallback(() => {
+    cleanupListeners();
+    setRec(false);
+    setUsingNativeHook(false);
+    setModsHint("");
+    void invoke("stop_shortcut_recording").catch(() => {});
+  }, [cleanupListeners]);
+
+  useEffect(() => {
+    return () => {
+      cleanupListeners();
+      void invoke("stop_shortcut_recording").catch(() => {});
+    };
+  }, [cleanupListeners]);
+
+  useEffect(() => {
+    if (!rec || usingNativeHook) return;
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === "Escape" && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+        stopRecording();
+        return;
+      }
+      if (["Control", "Shift", "Alt", "Meta", "OS"].includes(e.key)) {
+        const m: string[] = [];
+        if (e.ctrlKey) m.push("Ctrl");
+        if (e.shiftKey) m.push("Shift");
+        if (e.altKey) m.push("Alt");
+        if (e.metaKey) m.push("Win");
+        setModsHint(m.length ? `${m.join("+")}+…` : "");
+        return;
+      }
+
+      const mods: string[] = [];
+      if (e.ctrlKey) mods.push("Ctrl");
+      if (e.shiftKey) mods.push("Shift");
+      if (e.altKey) mods.push("Alt");
+      if (e.metaKey) mods.push("Win");
+
+      let primary: string | null = null;
+      if (/^Key[A-Z]$/.test(e.code)) primary = e.code.slice(3);
+      else if (/^Digit[0-9]$/.test(e.code)) primary = e.code.slice(5);
+      else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.code)) primary = e.code;
+      else if (SPECIAL_CODE_MAP[e.code]) primary = SPECIAL_CODE_MAP[e.code];
+      else if (/^[a-zA-Z0-9]$/.test(e.key)) primary = e.key.toUpperCase();
+
+      if (!primary) {
+        onError(`Unsupported key "${e.key}"`);
+        return;
+      }
+      if (mods.length === 0 && !STANDALONE_KEYS.has(primary)) {
+        onError("Add Ctrl/Shift/Alt/Win for letters, or use F1–F24");
+        return;
+      }
+
+      onChange(mods.length ? `${mods.join("+")}+${primary}` : primary);
+      stopRecording();
+    };
+
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onChange, onError, rec, stopRecording, usingNativeHook]);
+
+  const toggleRecord = async () => {
+    if (rec) {
+      stopRecording();
+      return;
+    }
+    cleanupListeners();
+    setModsHint("");
+    setRec(true);
+    try {
+      const u1 = await listen<string>("shortcut-recording-mods", (ev) => {
+        setModsHint(ev.payload ? `${ev.payload}+…` : "");
+      });
+      const u2 = await listen<string>("shortcut-recorded", (ev) => {
+        cleanupListeners();
+        setRec(false);
+        setUsingNativeHook(false);
+        setModsHint("");
+        if (ev.payload) onChange(ev.payload);
+      });
+      const u3 = await listen("shortcut-recording-cancelled", () => {
+        cleanupListeners();
+        setRec(false);
+        setUsingNativeHook(false);
+        setModsHint("");
+      });
+      unlistenRef.current = [u1, u2, u3];
+      await invoke("start_shortcut_recording");
+      setUsingNativeHook(true);
+    } catch {
+      cleanupListeners();
+      setUsingNativeHook(false);
+    }
+  };
+
+  const parts = fmtShortcutTokens(value);
+
+  return (
+    <div className="field">
+      <span className="flabel">Shortcut</span>
+      <button
+        type="button"
+        className={`record${rec ? " on" : ""}`}
+        onClick={() => void toggleRecord()}
+        aria-live="polite"
+      >
+        {rec ? (
+          modsHint || "Press keys… (Esc to cancel)"
+        ) : parts.length ? (
+          parts.map((p, i) => <kbd key={i}>{p}</kbd>)
+        ) : (
+          <>
+            <DeckIcon name="keyboard" size={14} /> Record Shortcut
+          </>
+        )}
+      </button>
+      <input
+        className="input mono"
+        aria-label="Shortcut text"
+        placeholder="Ctrl+Shift+M or F5"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </div>
+  );
+}
+
+/* ---------- Main Studio Component ---------- */
+export function DeckEditor({
+  config,
+  deviceCount,
+  onConfigUpdated,
+  onExportProfile,
+  onImportProfile,
+  onToast,
+}: DeckEditorProps) {
+  const [workingConfig, setWorkingConfig] = useState<DeckConfig>(() =>
+    structuredClone(config),
+  );
+  const [pid, setPidRaw] = useState<string>(config.active_profile_id);
+  const [pgByProfile, setPgByProfile] = useState<Record<string, string>>(() =>
+    Object.fromEntries(
+      config.profiles.map((p) => [p.id, p.pages[0]?.id ?? ""]),
+    ),
+  );
+  const [folderPath, setFolderPath] = useState<string[]>([]);
+  const [selected, setSelected] = useState<SlotPos | null>({ r: 0, c: 0 });
+  const [drafts, setDrafts] = useState<Record<string, ButtonDraft>>({});
+  const [newKeyIds, setNewKeyIds] = useState<Set<string>>(() => new Set());
+  const [swatches, setSwatches] = useState<string[]>(loadSavedSwatches);
+  const [busyAction, setBusyAction] = useState<
+    "site" | "app" | "save" | "io" | null
+  >(null);
+  const [autoSwitchInput, setAutoSwitchInput] = useState<string>("");
+  const [testStatus, setTestStatus] = useState<{
+    ok: boolean;
+    msg: string;
+  } | null>(null);
+
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const testTimerRef = useRef<number | null>(null);
+  const lastRevisionRef = useRef<number>(config.revision);
+
+  // Sync incoming external revisions when no local edits are pending, or after Save & Sync.
+  useEffect(() => {
+    if (config.revision !== lastRevisionRef.current) {
+      lastRevisionRef.current = config.revision;
+      setWorkingConfig(structuredClone(config));
+      setDrafts({});
+      setNewKeyIds(new Set());
+      setPgByProfile((prev) => {
+        const next: Record<string, string> = {};
+        for (const p of config.profiles) {
+          const cur = prev[p.id];
+          next[p.id] = p.pages.some((pg) => pg.id === cur)
+            ? cur
+            : (p.pages[0]?.id ?? "");
+        }
+        return next;
+      });
+    }
+  }, [config]);
+
+  useEffect(() => {
+    return () => {
+      if (testTimerRef.current !== null) {
+        window.clearTimeout(testTimerRef.current);
+      }
+    };
+  }, []);
+
+  const savedActionsById = useMemo(() => {
+    const map = new Map<string, ActionConfig>();
+    for (const a of config.actions) map.set(a.id, a);
+    return map;
+  }, [config.actions]);
+
+  const workingActionsById = useMemo(() => {
+    const map = new Map<string, ActionConfig>();
+    for (const a of workingConfig.actions) map.set(a.id, a);
+    for (const d of Object.values(drafts)) {
+      map.set(d.action.id, d.action);
+    }
+    return map;
+  }, [drafts, workingConfig.actions]);
+
+  const profile = useMemo(
+    () =>
+      workingConfig.profiles.find((p) => p.id === pid) ??
+      workingConfig.profiles.find(
+        (p) => p.id === workingConfig.active_profile_id,
+      ) ??
+      workingConfig.profiles[0],
+    [pid, workingConfig],
+  );
+
+  const pg = useMemo(() => {
+    if (!profile) return undefined;
+    return (
+      profile.pages.find((g) => g.id === pgByProfile[profile.id]) ??
+      profile.pages[0]
+    );
+  }, [pgByProfile, profile]);
+
+  useEffect(() => {
+    setAutoSwitchInput(profile?.auto_switch_exe ?? "");
+  }, [profile?.auto_switch_exe, profile?.id]);
+
+  const folderChain = useMemo(() => {
+    const crumbs: { action: ActionConfig; label: string }[] = [];
+    if (!pg) return crumbs;
+    let parentButtons = pg.buttons;
+    for (const folderActionId of folderPath) {
+      const action = workingActionsById.get(folderActionId);
+      if (!action || action.type !== "folder") break;
+      const parentBtn = parentButtons.find((b) => b.action_id === folderActionId);
+      const label =
+        (parentBtn ? drafts[parentBtn.id]?.label ?? parentBtn.label : undefined) ??
+        action.name ??
+        "Folder";
+      crumbs.push({ action, label });
+      parentButtons = action.parameters.buttons ?? [];
+    }
+    return crumbs;
+  }, [drafts, folderPath, pg, workingActionsById]);
+
+  const activeFolder =
+    folderChain.length > 0 ? folderChain[folderChain.length - 1] : null;
+
+  const activeSurface = useMemo(() => {
+    if (activeFolder) {
+      return {
+        kind: "folder" as const,
+        id: activeFolder.action.id,
+        name: activeFolder.label,
+        grid: activeFolder.action.parameters.grid ?? { columns: 3, rows: 3 },
+        buttons: activeFolder.action.parameters.buttons ?? [],
+      };
+    }
+    if (!pg) return null;
+    return {
+      kind: "page" as const,
+      id: pg.id,
+      name: pg.name,
+      grid: pg.grid,
+      buttons: pg.buttons,
+    };
+  }, [activeFolder, pg]);
+
+  const savedButtonsById = useMemo(() => {
+    const map = new Map<string, ButtonItem>();
+    for (const b of collectReachableButtons(config.profiles, savedActionsById)) {
+      map.set(b.id, b);
+    }
+    return map;
+  }, [config.profiles, savedActionsById]);
+
+  const savedDraftOf = useCallback(
+    (b: ButtonItem): ButtonDraft => ({
+      label: b.label,
+      icon: b.icon ?? "zap",
+      color: (b.color ?? "#0A84FF").toUpperCase(),
+      action: buildActionForButton(b, b.action_id ? savedActionsById.get(b.action_id) : undefined),
+    }),
+    [savedActionsById],
+  );
+
+  const effective = useCallback(
+    (b: ButtonItem): ButtonDraft & { id: string } => {
+      const d = drafts[b.id];
+      if (d) return { id: b.id, ...d };
+      return {
+        id: b.id,
+        label: b.label,
+        icon: b.icon ?? "zap",
+        color: (b.color ?? "#0A84FF").toUpperCase(),
+        action: buildActionForButton(
+          b,
+          b.action_id ? workingActionsById.get(b.action_id) : undefined,
+        ),
+      };
+    },
+    [drafts, workingActionsById],
+  );
+
+  const isKeyDirty = useCallback(
+    (b: ButtonItem): boolean => {
+      if (newKeyIds.has(b.id)) return true;
+      const d = drafts[b.id];
+      if (!d) return false;
+      const savedBtn = savedButtonsById.get(b.id);
+      if (!savedBtn) return true;
+      return serializeDraftSnapshot(d) !== serializeDraftSnapshot(savedDraftOf(savedBtn));
+    },
+    [drafts, newKeyIds, savedButtonsById, savedDraftOf],
+  );
+
+  const allWorkingButtons = useMemo(
+    () => collectReachableButtons(workingConfig.profiles, workingActionsById),
+    [workingActionsById, workingConfig.profiles],
+  );
+
+  const keyDirtyCount = useMemo(
+    () => allWorkingButtons.filter(isKeyDirty).length,
+    [allWorkingButtons, isKeyDirty],
+  );
+
+  const savedSurfaceSigs = useMemo(() => {
+    const emptySet = new Set<string>();
+    const map = new Map<string, string>();
+    for (const p of config.profiles) {
+      for (const g of p.pages) {
+        map.set(`page:${g.id}`, surfaceSig(g.grid, g.buttons, emptySet));
+      }
+    }
+    for (const a of config.actions) {
+      if (a.type === "folder") {
+        map.set(
+          `folder:${a.id}`,
+          surfaceSig(
+            a.parameters.grid ?? { columns: 3, rows: 3 },
+            a.parameters.buttons ?? [],
+            emptySet,
+          ),
+        );
+      }
+    }
+    return map;
+  }, [config.actions, config.profiles]);
+
+  const layoutDirtyCount = useMemo(() => {
+    let count = 0;
+    for (const p of workingConfig.profiles) {
+      for (const g of p.pages) {
+        if (
+          savedSurfaceSigs.get(`page:${g.id}`) !==
+          surfaceSig(g.grid, g.buttons, newKeyIds)
+        ) {
+          count += 1;
+        }
+      }
+    }
+    const seenFolders = new Set<string>();
+    for (const b of allWorkingButtons) {
+      if (!b.action_id) continue;
+      const a = workingActionsById.get(b.action_id);
+      if (a?.type === "folder" && !seenFolders.has(a.id)) {
+        seenFolders.add(a.id);
+        const curSig = surfaceSig(
+          a.parameters.grid ?? { columns: 3, rows: 3 },
+          a.parameters.buttons ?? [],
+          newKeyIds,
+        );
+        const prevSig = savedSurfaceSigs.get(`folder:${a.id}`);
+        if (prevSig !== undefined && prevSig !== curSig) {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  }, [
+    allWorkingButtons,
+    newKeyIds,
+    savedSurfaceSigs,
+    workingActionsById,
+    workingConfig.profiles,
+  ]);
+
+  const dirtyCount = keyDirtyCount + layoutDirtyCount;
+
+  const selKey: StudioKey | null = useMemo(() => {
+    if (!activeSurface || !selected) return null;
+    if (activeSurface.kind === "folder" && selected.r === 0 && selected.c === 0) {
+      return null;
+    }
+    const found = activeSurface.buttons.find(
+      (b) =>
+        b.row === selected.r &&
+        b.col === selected.c &&
+        b.row < activeSurface.grid.rows &&
+        b.col < activeSurface.grid.columns,
+    );
+    if (!found) return null;
+    return { ...found, isNew: newKeyIds.has(found.id) };
+  }, [activeSurface, newKeyIds, selected]);
+
+  const eff = selKey ? effective(selKey) : null;
+
+  useEffect(() => {
+    setTestStatus(null);
+  }, [selKey?.id]);
+
+  const updateActiveSurface = (
+    fn: (surface: { grid: GridConfig; buttons: ButtonItem[] }) => {
+      grid: GridConfig;
+      buttons: ButtonItem[];
+    },
+  ) => {
+    if (!profile || !pg) return;
+    if (activeFolder) {
+      const fid = activeFolder.action.id;
+      const currentGrid = activeFolder.action.parameters.grid ?? {
+        columns: 3,
+        rows: 3,
+      };
+      const currentButtons = activeFolder.action.parameters.buttons ?? [];
+      const nextSurface = fn({ grid: currentGrid, buttons: currentButtons });
+      setWorkingConfig((prev) => ({
+        ...prev,
+        actions: prev.actions.map((a) =>
+          a.id !== fid
+            ? a
+            : {
+                ...a,
+                parameters: {
+                  ...a.parameters,
+                  grid: nextSurface.grid,
+                  buttons: nextSurface.buttons,
+                },
+              },
+        ),
+      }));
+      setDrafts((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [btnId, draft] of Object.entries(prev)) {
+          if (draft.action.id === fid) {
+            changed = true;
+            next[btnId] = {
+              ...draft,
+              action: {
+                ...draft.action,
+                parameters: {
+                  ...draft.action.parameters,
+                  grid: nextSurface.grid,
+                  buttons: nextSurface.buttons,
+                },
+              },
+            };
+          }
+        }
+        return changed ? next : prev;
+      });
+      return;
+    }
+
+    setWorkingConfig((prev) => ({
+      ...prev,
+      profiles: prev.profiles.map((p) =>
+        p.id !== profile.id
+          ? p
+          : {
+              ...p,
+              pages: p.pages.map((g) => {
+                if (g.id !== pg.id) return g;
+                const nextSurface = fn({ grid: g.grid, buttons: g.buttons });
+                return {
+                  ...g,
+                  grid: nextSurface.grid,
+                  buttons: nextSurface.buttons,
+                };
+              }),
+            },
+      ),
+    }));
+  };
+
+  const commitMetaConfig = async (
+    nextConfig: DeckConfig,
+    notice: string,
+    afterCommit?: (updated: DeckConfig) => void,
+  ) => {
+    setBusyAction("save");
+    try {
+      const updated = await invoke<DeckConfig>("save_config", {
+        config: nextConfig,
+        expectedRevision: config.revision,
+      });
+      lastRevisionRef.current = updated.revision;
+      setWorkingConfig(structuredClone(updated));
+      onConfigUpdated(updated, notice);
+      afterCommit?.(updated);
+    } catch (err) {
+      onToast(String(err), false);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSelectProfile = async (nextPid: string) => {
+    setPidRaw(nextPid);
+    setFolderPath([]);
+    setSelected(null);
+    if (config.active_profile_id !== nextPid) {
+      const target = config.profiles.find((p) => p.id === nextPid);
+      if (target) {
+        await commitMetaConfig(
+          { ...config, active_profile_id: nextPid },
+          `Switched to "${target.name}" · synced`,
+        );
+      }
+    }
+  };
+
+  const handleAddProfile = async () => {
+    const newId = makeUniqueId("pf");
+    const newPgId = makeUniqueId("pg");
+    const nextProfile: Profile = {
+      id: newId,
+      name: `Profile ${config.profiles.length + 1}`,
+      pages: [
+        {
+          id: newPgId,
+          name: "Main",
+          grid: { columns: 3, rows: 3 },
+          buttons: [],
+        },
+      ],
+    };
+    await commitMetaConfig(
+      {
+        ...config,
+        active_profile_id: newId,
+        profiles: [...config.profiles, nextProfile],
+      },
+      `Added "${nextProfile.name}" · synced to devices`,
+      () => {
+        setPgByProfile((m) => ({ ...m, [newId]: newPgId }));
+        setPidRaw(newId);
+        setFolderPath([]);
+        setSelected(null);
+      },
+    );
+  };
+
+  const handleRenameProfile = async (targetId: string, name: string) => {
+    await commitMetaConfig(
+      {
+        ...config,
+        profiles: config.profiles.map((p) =>
+          p.id === targetId ? { ...p, name } : p,
+        ),
+      },
+      `Renamed profile to "${name}"`,
+    );
+  };
+
+  const handleDeleteProfile = async (targetId: string) => {
+    if (config.profiles.length < 2) return;
+    const gone = config.profiles.find((p) => p.id === targetId);
+    const remaining = config.profiles.filter((p) => p.id !== targetId);
+    const nextActive =
+      config.active_profile_id === targetId
+        ? remaining[0].id
+        : config.active_profile_id;
+
+    // Clean orphan actions (including nested folder actions)
+    const referenced = new Set(
+      collectReachableButtons(remaining, savedActionsById)
+        .map((b) => b.action_id)
+        .filter((x): x is string => Boolean(x)),
+    );
+    await commitMetaConfig(
+      {
+        ...config,
+        active_profile_id: nextActive,
+        profiles: remaining,
+        actions: config.actions.filter((a) => referenced.has(a.id)),
+      },
+      `Deleted profile "${gone?.name ?? ""}" · synced to devices`,
+      () => {
+        if (pid === targetId) {
+          setPidRaw(remaining[0].id);
+          setFolderPath([]);
+          setSelected(null);
+        }
+      },
+    );
+  };
+
+  const handleAddPage = async () => {
+    if (!profile) return;
+    const newPgId = makeUniqueId("pg");
+    const newPage: Page = {
+      id: newPgId,
+      name: `Page ${profile.pages.length + 1}`,
+      grid: { columns: 3, rows: 3 },
+      buttons: [],
+    };
+    await commitMetaConfig(
+      {
+        ...config,
+        profiles: config.profiles.map((p) =>
+          p.id !== profile.id ? p : { ...p, pages: [...p.pages, newPage] },
+        ),
+      },
+      `Added ${newPage.name} · synced to devices`,
+      () => {
+        setPgByProfile((m) => ({ ...m, [profile.id]: newPgId }));
+        setFolderPath([]);
+        setSelected(null);
+      },
+    );
+  };
+
+  const handleRenamePage = async (pageId: string, name: string) => {
+    if (!profile) return;
+    await commitMetaConfig(
+      {
+        ...config,
+        profiles: config.profiles.map((p) =>
+          p.id !== profile.id
+            ? p
+            : {
+                ...p,
+                pages: p.pages.map((g) =>
+                  g.id === pageId ? { ...g, name } : g,
+                ),
+              },
+        ),
+      },
+      `Renamed page to "${name}"`,
+    );
+  };
+
+  const handleDeletePage = async (pageId: string) => {
+    if (!profile || profile.pages.length < 2) return;
+    const gone = profile.pages.find((g) => g.id === pageId);
+    const rest = profile.pages.filter((g) => g.id !== pageId);
+    const nextProfiles = config.profiles.map((p) =>
+      p.id !== profile.id ? p : { ...p, pages: rest },
+    );
+    const referenced = new Set(
+      collectReachableButtons(nextProfiles, savedActionsById)
+        .map((b) => b.action_id)
+        .filter((x): x is string => Boolean(x)),
+    );
+    await commitMetaConfig(
+      {
+        ...config,
+        profiles: nextProfiles,
+        actions: config.actions.filter((a) => referenced.has(a.id)),
+      },
+      `Deleted page "${gone?.name ?? ""}" · synced to devices`,
+      () => {
+        if (pg?.id === pageId) {
+          setPgByProfile((m) => ({ ...m, [profile.id]: rest[0].id }));
+          setFolderPath([]);
+          setSelected(null);
+        }
+      },
+    );
+  };
+
+  const setGrid = (cols: number, rows: number) => {
+    const nextCols = clamp(cols, 1, MAX_GRID_COLUMNS);
+    const nextRows = clamp(rows, 1, MAX_GRID_ROWS);
+    updateActiveSurface((s) => ({
+      ...s,
+      grid: { columns: nextCols, rows: nextRows },
+    }));
+    if (selected && (selected.r >= nextRows || selected.c >= nextCols)) {
+      setSelected(null);
+    }
+  };
+
+  const patchSelected = (partial: Partial<ButtonDraft>) => {
+    if (!selKey || !eff) return;
+    setDrafts((prev) => ({
+      ...prev,
+      [selKey.id]: {
+        label: eff.label,
+        icon: eff.icon,
+        color: eff.color,
+        action: eff.action,
+        ...partial,
+      },
+    }));
+  };
+
+  const patchSelectedAction = (partial: Partial<ActionConfig>) => {
+    if (!eff) return;
+    patchSelected({
+      action: {
+        ...eff.action,
+        ...partial,
+        parameters: partial.parameters
+          ? partial.parameters
+          : eff.action.parameters,
+      },
+    });
+  };
+
+  const onPreset = (preset: StarterPreset) => {
+    if (!selected) return;
+    if (activeFolder && selected.r === 0 && selected.c === 0) {
+      return;
+    }
+    if (!selKey) {
+      const btnId = makeUniqueId("btn");
+      const actId = makeUniqueId("act");
+      const tpl = preset.make(actId);
+      const newBtn: ButtonItem = {
+        id: btnId,
+        label: tpl.label,
+        icon: tpl.icon,
+        color: tpl.color,
+        row: selected.r,
+        col: selected.c,
+        action_id: actId,
+      };
+      setWorkingConfig((prev) => ({
+        ...prev,
+        actions: [...prev.actions, tpl.action],
+      }));
+      updateActiveSurface((s) => ({
+        ...s,
+        buttons: [...s.buttons, newBtn],
+      }));
+      setNewKeyIds((prev) => new Set(prev).add(btnId));
+      setDrafts((prev) => ({
+        ...prev,
+        [btnId]: {
+          label: tpl.label,
+          icon: tpl.icon,
+          color: tpl.color,
+          action: tpl.action,
+        },
+      }));
+      return;
+    }
+
+    if (!eff) return;
+    const tpl = preset.make(eff.action.id);
+    const isDefaultLabel = DEFAULT_LABELS.has(
+      (eff.label || "").trim().toLowerCase(),
+    );
+    const mergedParams =
+      preset.targetType === "open_url"
+        ? { url: eff.action.parameters.url || tpl.action.parameters.url || "https://" }
+        : preset.targetType === "folder" && eff.action.type === "folder"
+          ? {
+              grid: eff.action.parameters.grid ?? { columns: 3, rows: 3 },
+              buttons: eff.action.parameters.buttons ?? [],
+            }
+          : tpl.action.parameters;
+    patchSelected({
+      icon: tpl.icon,
+      action: {
+        ...eff.action,
+        name: tpl.action.name,
+        target: tpl.action.target,
+        type: tpl.action.type,
+        parameters: mergedParams,
+      },
+      ...(isDefaultLabel ? { label: tpl.label, color: tpl.color } : {}),
+    });
+  };
+
+  const onSwap = (a: SlotPos, b: SlotPos) => {
+    if (activeFolder && ((a.r === 0 && a.c === 0) || (b.r === 0 && b.c === 0))) {
+      return;
+    }
+    updateActiveSurface((s) => ({
+      ...s,
+      buttons: s.buttons.map((k) =>
+        k.row === a.r && k.col === a.c
+          ? { ...k, row: b.r, col: b.c }
+          : k.row === b.r && k.col === b.c
+            ? { ...k, row: a.r, col: a.c }
+            : k,
+      ),
+    }));
+    setSelected(b);
+  };
+
+  const onRemoveKey = () => {
+    if (!selKey || !eff) return;
+    updateActiveSurface((s) => ({
+      ...s,
+      buttons: s.buttons.filter((k) => k.id !== selKey.id),
+    }));
+    setDrafts((d) => {
+      const next = { ...d };
+      delete next[selKey.id];
+      return next;
+    });
+    setNewKeyIds((prev) => {
+      const next = new Set(prev);
+      next.delete(selKey.id);
+      return next;
+    });
+    onToast(`Removed “${eff.label || "key"}”`);
+  };
+
+  const onDiscard = useCallback(() => {
+    setWorkingConfig(structuredClone(config));
+    setDrafts({});
+    setNewKeyIds(new Set());
+    if (selected && profile && pg && folderChain.length === 0) {
+      const savedPg = config.profiles
+        .find((p) => p.id === profile.id)
+        ?.pages.find((g) => g.id === pg.id);
+      if (
+        savedPg &&
+        (selected.r >= savedPg.grid.rows || selected.c >= savedPg.grid.columns)
+      ) {
+        setSelected(null);
+      }
+    }
+    onToast(`Discarded ${dirtyCount} change${dirtyCount === 1 ? "" : "s"}`);
+  }, [config, dirtyCount, folderChain.length, onToast, pg, profile, selected]);
+
+  const onSave = useCallback(async () => {
+    if (!dirtyCount) return;
+
+    // Guard against buttons clipped outside shrunk grids before hitting Rust validate_config.
+    for (const p of workingConfig.profiles) {
+      for (const g of p.pages) {
+        const outside = g.buttons.filter(
+          (b) => b.row >= g.grid.rows || b.col >= g.grid.columns,
+        ).length;
+        if (outside > 0) {
+          onToast(
+            `${outside} key${outside > 1 ? "s" : ""} outside ${g.name} grid — move or resize before saving`,
+            false,
+          );
+          return;
+        }
+      }
+    }
+
+    const actionMap = new Map<string, ActionConfig>();
+    for (const a of workingConfig.actions) {
+      actionMap.set(a.id, structuredClone(a));
+    }
+
+    const applyButtonDraft = (b: ButtonItem): ButtonItem => {
+      const d = drafts[b.id];
+      if (!d) return b;
+      const cleanLabel = d.label.trim() || "Key";
+      const nextAction: ActionConfig = {
+        ...structuredClone(d.action),
+        name: d.action.name.trim() || cleanLabel,
+      };
+      actionMap.set(nextAction.id, nextAction);
+      return {
+        ...b,
+        label: cleanLabel,
+        icon: d.icon || "zap",
+        color: /^#[0-9A-Fa-f]{6}$/.test(d.color)
+          ? d.color.toUpperCase()
+          : "#0A84FF",
+        action_id: nextAction.id,
+      };
+    };
+
+    const nextProfiles: Profile[] = workingConfig.profiles.map((p) => ({
+      ...p,
+      pages: p.pages.map((g) => ({
+        ...g,
+        buttons: g.buttons.map(applyButtonDraft),
+      })),
+    }));
+
+    // Traverse reachable folders via BFS so nested folder child drafts & action references are committed.
+    const referencedActionIds = new Set<string>();
+    const queue: string[] = nextProfiles
+      .flatMap((p) => p.pages)
+      .flatMap((g) => g.buttons)
+      .map((b) => b.action_id)
+      .filter((x): x is string => Boolean(x));
+
+    while (queue.length > 0) {
+      const actionId = queue.shift()!;
+      if (referencedActionIds.has(actionId)) continue;
+      referencedActionIds.add(actionId);
+
+      const action = actionMap.get(actionId);
+      if (!action || action.type !== "folder") continue;
+
+      const folderGrid = action.parameters.grid ?? { columns: 3, rows: 3 };
+      const folderButtons = (action.parameters.buttons ?? []).map(applyButtonDraft);
+      const outside = folderButtons.filter(
+        (b) => b.row >= folderGrid.rows || b.col >= folderGrid.columns,
+      ).length;
+      if (outside > 0) {
+        onToast(
+          `${outside} key${outside > 1 ? "s" : ""} outside folder "${action.name}" grid — move or resize before saving`,
+          false,
+        );
+        return;
+      }
+
+      action.parameters = {
+        ...action.parameters,
+        grid: folderGrid,
+        buttons: folderButtons,
+      };
+
+      for (const childBtn of folderButtons) {
+        if (childBtn.action_id && !referencedActionIds.has(childBtn.action_id)) {
+          queue.push(childBtn.action_id);
+        }
+      }
+    }
+
+    const committed: DeckConfig = {
+      ...workingConfig,
+      profiles: nextProfiles,
+      actions: Array.from(actionMap.values()).filter((a) =>
+        referencedActionIds.has(a.id),
+      ),
+    };
+
+    const countToReport = dirtyCount;
+    setBusyAction("save");
+    try {
+      const updated = await invoke<DeckConfig>("save_config", {
+        config: committed,
+        expectedRevision: config.revision,
+      });
+      lastRevisionRef.current = updated.revision;
+      setWorkingConfig(structuredClone(updated));
+      setDrafts({});
+      setNewKeyIds(new Set());
+      onConfigUpdated(
+        updated,
+        `Saved ${countToReport} change${countToReport === 1 ? "" : "s"} · synced to ${deviceCount} device${deviceCount === 1 ? "" : "s"}`,
+      );
+    } catch (err) {
+      onToast(String(err), false);
+    } finally {
+      setBusyAction(null);
+    }
+  }, [
+    config.revision,
+    deviceCount,
+    dirtyCount,
+    drafts,
+    onConfigUpdated,
+    onToast,
+    workingConfig,
+  ]);
+
+  // Global keyboard shortcuts: Ctrl+S / Cmd+S to save, Esc to deselect / blur.
+  const latestRef = useRef({ onSave });
+  latestRef.current = { onSave };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        e.key.toLowerCase() === "s"
+      ) {
+        e.preventDefault();
+        void latestRef.current.onSave();
+        return;
+      }
+      if (e.key === "Escape") {
+        const target = e.target as HTMLElement | null;
+        if (target && /^(INPUT|TEXTAREA)$/.test(target.tagName)) {
+          target.blur();
+          return;
+        }
+        setSelected(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const fetchSiteLogo = async (urlRaw: string, silentIfMissing = false) => {
+    const trimmed = urlRaw.trim();
+    if (!/^https?:\/\/\S+/i.test(trimmed)) {
+      if (!silentIfMissing) onToast("Enter a valid URL first", false);
+      return;
+    }
+    setBusyAction("site");
+    try {
+      const dataUrl = await invoke<string>("fetch_site_favicon", {
+        url: trimmed,
+      });
+      patchSelected({ icon: dataUrl });
+      const host = new URL(trimmed).hostname.replace(/^www\./, "");
+      onToast(`Fetched logo for ${host}`);
+    } catch (err) {
+      if (!silentIfMissing) {
+        onToast(String(err), false);
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const extractExeIcon = async (pathRaw: string, silent = false) => {
+    const trimmed = pathRaw.trim();
+    if (!trimmed) {
+      if (!silent) onToast("Choose an .exe first", false);
+      return;
+    }
+    setBusyAction("app");
+    try {
+      const dataUrl = await invoke<string>("extract_app_icon", {
+        appPath: trimmed,
+      });
+      patchSelected({ icon: dataUrl });
+      const base = trimmed.split(/[/\\]/).pop() || "app.exe";
+      onToast(`Extracted icon from ${base}`);
+    } catch (err) {
+      if (!silent) onToast(String(err), false);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleBrowseExe = async () => {
+    try {
+      const picked = await invoke<string | null>("pick_executable");
+      if (!picked || !eff) return;
+      const baseName =
+        picked.split(/[/\\]/).pop()?.replace(/\.exe$/i, "") ?? "";
+      const isDefaultLabel = DEFAULT_LABELS.has(
+        (eff.label || "").trim().toLowerCase(),
+      );
+      let nextIcon = eff.icon;
+      setBusyAction("app");
+      try {
+        nextIcon = await invoke<string>("extract_app_icon", {
+          appPath: picked,
+        });
+      } catch {
+        // Keep current icon if extraction fails.
+      } finally {
+        setBusyAction(null);
+      }
+      patchSelected({
+        icon: nextIcon,
+        ...(isDefaultLabel && baseName ? { label: baseName } : {}),
+        action: {
+          ...eff.action,
+          type: "launch_app",
+          name: baseName ? `Launch ${baseName}` : eff.action.name,
+          parameters: { app_path: picked },
+        },
+      });
+    } catch (err) {
+      onToast(String(err), false);
+    }
+  };
+
+  const handleUploadCustomIcon = async (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    try {
+      const dataUrl = await resizeCustomIconToPngDataUrl(f);
+      patchSelected({ icon: dataUrl });
+      onToast(`Uploaded icon ${f.name}`);
+    } catch (err) {
+      onToast(String(err), false);
+    }
+  };
+
+  const handleTestAction = async () => {
+    if (!eff) return;
+    setTestStatus(null);
+    try {
+      const msg = await invoke<string>("test_action", { action: eff.action });
+      setTestStatus({ ok: true, msg: msg || "Succeeded" });
+    } catch (err) {
+      setTestStatus({ ok: false, msg: `Failed · ${String(err)}` });
+    }
+    if (testTimerRef.current !== null) {
+      window.clearTimeout(testTimerRef.current);
+    }
+    testTimerRef.current = window.setTimeout(() => setTestStatus(null), 2600);
+  };
+
+  const handleSaveSwatch = (hex: string) => {
+    const upper = hex.toUpperCase();
+    if (swatches.some((c) => c.toUpperCase() === upper)) {
+      onToast("Swatch already saved", false);
+      return;
+    }
+    const next = [...swatches, upper].slice(-12);
+    setSwatches(next);
+    persistSavedSwatches(next);
+    onToast(`Saved swatch ${upper}`);
+  };
+
+  if (!profile || !pg || !activeSurface) return null;
+
+  const handleSaveAutoSwitchExe = async (rawValue: string) => {
+    if (!profile) return;
+    if (dirtyCount > 0) {
+      onToast("Save or discard pending edits before updating auto-switch", false);
+      return;
+    }
+    const trimmed = rawValue.trim();
+    const nextValue = trimmed ? trimmed : null;
+    if (nextValue === (profile.auto_switch_exe ?? null)) return;
+    await commitMetaConfig(
+      {
+        ...config,
+        profiles: config.profiles.map((p) =>
+          p.id === profile.id ? { ...p, auto_switch_exe: nextValue } : p,
+        ),
+      },
+      nextValue
+        ? `Auto-switch "${profile.name}" on ${nextValue}`
+        : `Cleared auto-switch for "${profile.name}"`,
+    );
+  };
+
+  const handleBrowseAutoSwitchExe = async () => {
+    try {
+      const picked = await invoke<string | null>("pick_executable");
+      if (!picked) return;
+      const baseName = picked.split(/[/\\]/).pop() ?? "";
+      if (!baseName) return;
+      setAutoSwitchInput(baseName);
+      await handleSaveAutoSwitchExe(baseName);
+    } catch (err) {
+      onToast(String(err), false);
+    }
+  };
+
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+  const saveHint = isMac ? "⌘S" : "Ctrl+S";
+
+  const activeTabId: InspectorActionTab =
+    eff?.action.type === "host_ping"
+      ? "system_control"
+      : eff?.action.type === "obs_toggle_stream" ||
+          eff?.action.type === "obs_toggle_record" ||
+          eff?.action.type === "obs_set_scene" ||
+          eff?.action.type === "obs_toggle_mute"
+        ? "obs"
+        : (eff?.action.type ?? "open_url");
+  const activeTabMeta =
+    ACTION_TABS.find((t) => t.id === activeTabId) ?? ACTION_TABS[0];
+
+  const activePreset = eff
+    ? STARTER_PRESETS.find((p) =>
+        p.id === "obs"
+          ? eff.action.type.startsWith("obs_")
+          : p.targetType === eff.action.type,
+      )?.id
+    : undefined;
+
+  const isCustomIcon = eff ? eff.icon.startsWith("data:image/") : false;
+
+  const switchActionType = (nextType: InspectorActionTab) => {
+    if (!eff) return;
+    const prevParams = eff.action.parameters;
+    if (nextType === "obs") {
+      const keepObsType = eff.action.type.startsWith("obs_")
+        ? eff.action.type
+        : "obs_toggle_stream";
+      patchSelectedAction({
+        type: keepObsType,
+        target: "windows_host",
+        parameters:
+          keepObsType === "obs_set_scene"
+            ? { scene_name: prevParams.scene_name || "" }
+            : keepObsType === "obs_toggle_mute"
+              ? { input_name: prevParams.input_name || "Mic/Aux" }
+              : {},
+      });
+      return;
+    }
+    if (nextType === "sequence") {
+      const existingSteps = prevParams.steps;
+      patchSelectedAction({
+        type: "sequence",
+        target: "windows_host",
+        parameters: {
+          steps:
+            existingSteps && existingSteps.length > 0
+              ? existingSteps
+              : [{ action: { type: "host_ping", parameters: {} }, delay_ms: 0 }],
+        },
+      });
+      return;
+    }
+    if (nextType === "folder") {
+      patchSelectedAction({
+        type: "folder",
+        target: "client_local",
+        parameters: {
+          grid: prevParams.grid ?? { columns: 3, rows: 3 },
+          buttons: prevParams.buttons ?? [],
+        },
+      });
+      return;
+    }
+
+    const nextParams =
+      nextType === "open_url"
+        ? { url: prevParams.url || "https://" }
+        : nextType === "launch_app"
+          ? { app_path: prevParams.app_path || "" }
+          : nextType === "keyboard_shortcut"
+            ? { shortcut: prevParams.shortcut || "" }
+            : nextType === "type_text"
+              ? { text: prevParams.text || "" }
+              : { control: prevParams.control || "media_play_pause" };
+    patchSelectedAction({
+      type: nextType,
+      target: "windows_host",
+      parameters: nextParams,
+    });
+  };
+
+  const updateSequenceSteps = (updater: (steps: SequenceStep[]) => SequenceStep[]) => {
+    if (!eff) return;
+    const current = eff.action.parameters.steps ?? [];
+    patchSelectedAction({
+      parameters: {
+        ...eff.action.parameters,
+        steps: updater(current),
+      },
+    });
+  };
+
+  const handleBrowseStepExe = async (stepIndex: number) => {
+    try {
+      const picked = await invoke<string | null>("pick_executable");
+      if (!picked) return;
+      updateSequenceSteps((steps) =>
+        steps.map((s, i) =>
+          i === stepIndex
+            ? {
+                ...s,
+                action: { type: "launch_app", parameters: { app_path: picked } },
+              }
+            : s,
+        ),
+      );
+    } catch (err) {
+      onToast(String(err), false);
+    }
+  };
+
+  const handleOpenFolder = () => {
+    if (!eff || eff.action.type !== "folder") return;
+    setFolderPath((prev) => [...prev, eff.action.id]);
+    setSelected(null);
+  };
+
+  const handleExportClick = async () => {
+    if (dirtyCount > 0) {
+      onToast("Save or discard pending edits before exporting", false);
+      return;
+    }
+    setBusyAction("io");
+    try {
+      await onExportProfile(profile.id, profile.name);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleImportClick = async () => {
+    if (dirtyCount > 0) {
+      onToast("Save or discard pending edits before importing", false);
+      return;
+    }
+    setBusyAction("io");
+    try {
+      const res = await onImportProfile();
+      if (res) {
+        lastRevisionRef.current = res.config.revision;
+        setWorkingConfig(structuredClone(res.config));
+        setDrafts({});
+        setNewKeyIds(new Set());
+        setFolderPath([]);
+        setPidRaw(res.profile_id);
+        setSelected(null);
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const footer = (
+    <div className="footer">
+      <button
+        type="button"
+        className="btn ghost"
+        onClick={() => void handleTestAction()}
+        disabled={!eff || eff.action.type === "folder"}
+        title={
+          eff?.action.type === "folder"
+            ? "Folders open locally on the mobile client"
+            : "Test this action on host"
+        }
+      >
+        <DeckIcon name="play" size={12} /> Test Action
+      </button>
+      <span className="spacer">
+        {testStatus && (
+          <span
+            className={`status ${testStatus.ok ? "ok" : "fail"}`}
+            role="status"
+          >
+            <DeckIcon name={testStatus.ok ? "check" : "alert"} size={13} />
+            {testStatus.msg}
+          </span>
+        )}
+      </span>
+      <button
+        type="button"
+        className="btn ghost"
+        onClick={onDiscard}
+        disabled={dirtyCount === 0}
+      >
+        Discard
+      </button>
+      <button
+        type="button"
+        className="btn primary"
+        onClick={() => void onSave()}
+        disabled={dirtyCount === 0 || busyAction === "save"}
+        title={`Save & Sync (${saveHint})`}
+        aria-keyshortcuts={saveHint === "⌘S" ? "Meta+S" : "Control+S"}
+      >
+        {busyAction === "save" ? "Saving…" : "Save & Sync"}
+      </button>
+    </div>
+  );
+
+  const presetsRow = (
+    <div className="presets" role="group" aria-label="Quick starter presets">
+      {STARTER_PRESETS.map((p) => (
+        <button
+          key={p.id}
+          type="button"
+          className="preset"
+          aria-pressed={eff ? activePreset === p.id : false}
+          onClick={() => onPreset(p)}
+        >
+          <DeckIcon name={p.icon} size={16} />
+          {p.label}
+        </button>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className="workspace">
+      {/* LEFT SIDEBAR */}
+      <aside className="sidebar" aria-label="Profiles and pages">
+        <section>
+          <div className="sec-head">
+            <h3>Profiles</h3>
+            <button
+              type="button"
+              className="icon-btn sm"
+              onClick={() => void handleAddProfile()}
+              aria-label="Add profile"
+            >
+              <DeckIcon name="plus" size={13} />
+            </button>
+          </div>
+          <div className="list">
+            {workingConfig.profiles.map((p, idx) => {
+              const dotColor =
+                p.pages[0]?.buttons[0]?.color ??
+                DECK_COLORS[idx % DECK_COLORS.length];
+              return (
+                <EditableRow
+                  key={p.id}
+                  item={p}
+                  kind="Profile"
+                  active={p.id === profile.id}
+                  lead={
+                    <span
+                      className="swatch-dot"
+                      style={{ background: dotColor }}
+                    />
+                  }
+                  tag={p.pages.length}
+                  canDelete={workingConfig.profiles.length > 1}
+                  onSelect={(id) => void handleSelectProfile(id)}
+                  onRename={(id, name) => void handleRenameProfile(id, name)}
+                  onDelete={(id) => void handleDeleteProfile(id)}
+                />
+              );
+            })}
+          </div>
+          <div className="auto-switch-box">
+            <label htmlFor="auto-switch-exe">Auto-switch app (.exe)</label>
+            <div className="auto-switch-row">
+              <input
+                id="auto-switch-exe"
+                className="input mono"
+                placeholder="e.g. obs64.exe"
+                spellCheck={false}
+                value={autoSwitchInput}
+                onChange={(e) => setAutoSwitchInput(e.target.value)}
+                onBlur={() => void handleSaveAutoSwitchExe(autoSwitchInput)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="icon-btn sm"
+                title="Pick .exe filename"
+                aria-label="Pick executable for auto-switch"
+                onClick={() => void handleBrowseAutoSwitchExe()}
+              >
+                <DeckIcon name="folder" size={13} />
+              </button>
+              {profile.auto_switch_exe && (
+                <button
+                  type="button"
+                  className="icon-btn sm"
+                  title="Clear auto-switch"
+                  aria-label="Clear auto-switch app"
+                  onClick={() => {
+                    setAutoSwitchInput("");
+                    void handleSaveAutoSwitchExe("");
+                  }}
+                >
+                  <DeckIcon name="x" size={13} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="profile-io">
+            <button
+              type="button"
+              className="chip-btn"
+              onClick={() => void handleExportClick()}
+              disabled={busyAction === "io"}
+              title="Export active profile to JSON"
+            >
+              <DeckIcon name="download" size={12} />
+              Export Profile
+            </button>
+            <button
+              type="button"
+              className="chip-btn"
+              onClick={() => void handleImportClick()}
+              disabled={busyAction === "io"}
+              title="Import profile from JSON"
+            >
+              <DeckIcon name="upload" size={12} />
+              Import Profile
+            </button>
+          </div>
+        </section>
+
+        <section>
+          <div className="sec-head">
+            <h3>Pages</h3>
+            <button
+              type="button"
+              className="icon-btn sm"
+              onClick={() => void handleAddPage()}
+              aria-label="Add page"
+            >
+              <DeckIcon name="plus" size={13} />
+            </button>
+          </div>
+          <div className="list">
+            {profile.pages.map((p, i) => (
+              <EditableRow
+                key={p.id}
+                item={p}
+                kind="Page"
+                active={p.id === pg.id}
+                lead={<DeckIcon name="file" size={14} />}
+                tag={i + 1}
+                canDelete={profile.pages.length > 1}
+                onSelect={(id) => {
+                  setPgByProfile((m) => ({ ...m, [profile.id]: id }));
+                  setFolderPath([]);
+                  setSelected(null);
+                }}
+                onRename={(id, name) => void handleRenamePage(id, name)}
+                onDelete={(id) => void handleDeletePage(id)}
+              />
+            ))}
+          </div>
+        </section>
+
+        <section>
+          <div className="sec-head">
+            <h3>{activeFolder ? "Folder Grid" : "Grid Size"}</h3>
+          </div>
+          <div className="seg" role="group" aria-label="Grid size presets">
+            {GRID_PRESETS.map(([c, r]) => (
+              <button
+                key={`${c}x${r}`}
+                type="button"
+                aria-pressed={
+                  c === activeSurface.grid.columns &&
+                  r === activeSurface.grid.rows
+                }
+                onClick={() => setGrid(c, r)}
+              >
+                {c}×{r}
+              </button>
+            ))}
+          </div>
+          <div className="steppers">
+            {(
+              [
+                [
+                  "Cols",
+                  activeSurface.grid.columns,
+                  (v: number) => setGrid(v, activeSurface.grid.rows),
+                  1,
+                  MAX_GRID_COLUMNS,
+                ],
+                [
+                  "Rows",
+                  activeSurface.grid.rows,
+                  (v: number) => setGrid(activeSurface.grid.columns, v),
+                  1,
+                  6,
+                ],
+              ] as const
+            ).map(([k, v, setter, mn, mx]) => (
+              <div className="stepper" key={k}>
+                <span className="k">{k}</span>
+                <span className="ctl">
+                  <button
+                    type="button"
+                    className="icon-btn sm"
+                    aria-label={`Decrease ${k}`}
+                    onClick={() => setter(clamp(v - 1, mn, mx))}
+                  >
+                    <DeckIcon name="minus" size={13} />
+                  </button>
+                  <span className="v" aria-live="polite">
+                    {v}
+                  </span>
+                  <button
+                    type="button"
+                    className="icon-btn sm"
+                    aria-label={`Increase ${k}`}
+                    onClick={() => setter(clamp(v + 1, mn, mx))}
+                  >
+                    <DeckIcon name="plus" size={13} />
+                  </button>
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      </aside>
+
+      {/* CENTER STAGE */}
+      <main className="center">
+        <div className="center-head">
+          <div className="crumbs">
+            {folderChain.length > 0 && (
+              <button
+                type="button"
+                className="crumb-back"
+                onClick={() => {
+                  setFolderPath((prev) => prev.slice(0, -1));
+                  setSelected(null);
+                }}
+                title="Back to parent grid"
+              >
+                <DeckIcon name="arrow-left" size={12} /> Back
+              </button>
+            )}
+            <span>{profile.name}</span>
+            <span aria-hidden="true">/</span>
+            {folderChain.length === 0 ? (
+              <b>{pg.name}</b>
+            ) : (
+              <button
+                type="button"
+                className="crumb-link"
+                onClick={() => {
+                  setFolderPath([]);
+                  setSelected(null);
+                }}
+              >
+                {pg.name}
+              </button>
+            )}
+            {folderChain.map((crumb, idx) => {
+              const isLast = idx === folderChain.length - 1;
+              return (
+                <span key={crumb.action.id} className="crumb-seg">
+                  <span aria-hidden="true">/</span>
+                  {isLast ? (
+                    <b>{crumb.label}</b>
+                  ) : (
+                    <button
+                      type="button"
+                      className="crumb-link"
+                      onClick={() => {
+                        setFolderPath((prev) => prev.slice(0, idx + 1));
+                        setSelected(null);
+                      }}
+                    >
+                      {crumb.label}
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+            <code>
+              {activeSurface.grid.columns}×{activeSurface.grid.rows}
+            </code>
+          </div>
+          {dirtyCount > 0 ? (
+            <span
+              className="unsaved"
+              role="status"
+              title={`${saveHint} to save & sync`}
+            >
+              Unsaved changes{dirtyCount > 1 ? ` (${dirtyCount})` : ""}
+            </span>
+          ) : (
+            <span className="synced" role="status">
+              <DeckIcon name="check" size={12} /> Synced to {deviceCount} device
+              {deviceCount === 1 ? "" : "s"}
+            </span>
+          )}
+        </div>
+
+        <DeckStage
+          key={activeSurface.id}
+          surface={activeSurface}
+          isFolder={Boolean(activeFolder)}
+          effective={effective}
+          selected={selected}
+          setSelected={setSelected}
+          onSwap={onSwap}
+          onFolderBack={() => {
+            setFolderPath((prev) => prev.slice(0, -1));
+            setSelected(null);
+          }}
+        />
+      </main>
+
+      {/* RIGHT INSPECTOR */}
+      {!selected ? (
+        <aside className="inspector" aria-label="Inspector">
+          <div className="insp-empty">
+            <div className="glyph-box">
+              <DeckIcon name="pointer" size={20} />
+            </div>
+            <b>No key selected</b>
+            Select a key on the deck to edit its appearance and action.
+          </div>
+          {footer}
+        </aside>
+      ) : !eff || !selKey ? (
+        <aside className="inspector" aria-label="Inspector">
+          <div className="insp-body">
+            <div className="group">
+              <p className="group-title">Quick Starter Presets</p>
+              {presetsRow}
+            </div>
+            <div className="insp-empty">
+              <div className="glyph-box">
+                <DeckIcon name="plus" size={20} />
+              </div>
+              <b>Empty slot</b>
+              Row {selected.r + 1} · Col {selected.c + 1}. Pick a preset above
+              to create a key here.
+            </div>
+          </div>
+          {footer}
+        </aside>
+      ) : (
+        <aside className="inspector" aria-label="Inspector">
+          <div className="insp-body">
+            <div className="key-head">
+              <div className="mini">
+                <div
+                  className="cap"
+                  style={{ "--c": eff.color } as CSSProperties}
+                >
+                  <span className="glyph">
+                    <DeckIcon name={eff.icon} size={17} />
+                  </span>
+                </div>
+              </div>
+              <div className="t">
+                <div>
+                  {eff.label || "Untitled key"}
+                  {selKey.isNew ? " · New" : ""}
+                </div>
+                <div>
+                  R{selected.r + 1} · C{selected.c + 1} · {activeTabMeta.name}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onRemoveKey}
+                aria-label="Remove key"
+                title="Remove key"
+              >
+                <DeckIcon name="trash" size={15} />
+              </button>
+            </div>
+
+            <div className="group">
+              <p className="group-title">Quick Starter Presets</p>
+              {presetsRow}
+            </div>
+
+            <div className="group">
+              <p className="group-title">Appearance</p>
+              <div className="field">
+                <label htmlFor="lbl">Label</label>
+                <input
+                  id="lbl"
+                  className="input"
+                  maxLength={24}
+                  value={eff.label}
+                  placeholder="Key label"
+                  onChange={(e) => patchSelected({ label: e.target.value })}
+                />
+              </div>
+
+              <div className="field">
+                <span className="flabel">Icon</span>
+                <div
+                  className="icon-grid"
+                  role="group"
+                  aria-label="Built-in icons"
+                >
+                  {DECK_ICONS.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      title={item.label}
+                      aria-label={item.label}
+                      aria-pressed={eff.icon === item.id}
+                      onClick={() => patchSelected({ icon: item.id })}
+                    >
+                      <DeckIcon name={item.id} size={15} />
+                    </button>
+                  ))}
+                </div>
+
+                <div className="chips">
+                  {isCustomIcon && (
+                    <span className="icon-preview">
+                      <span className="ph">
+                        <DeckIcon name={eff.icon} size={14} />
+                      </span>
+                      Custom Logo
+                      <button
+                        type="button"
+                        className="icon-btn sm"
+                        aria-label="Remove custom icon"
+                        onClick={() =>
+                          patchSelected({
+                            icon:
+                              STARTER_PRESETS.find(
+                                (p) => p.targetType === eff.action.type,
+                              )?.icon ?? "zap",
+                          })
+                        }
+                      >
+                        <DeckIcon name="x" size={13} />
+                      </button>
+                    </span>
+                  )}
+
+                  <button
+                    type="button"
+                    className="chip-btn"
+                    onClick={() =>
+                      void extractExeIcon(eff.action.parameters.app_path ?? "")
+                    }
+                    disabled={
+                      eff.action.type !== "launch_app" || busyAction === "app"
+                    }
+                    title={
+                      eff.action.type !== "launch_app"
+                        ? "Available for Launch App actions"
+                        : "Extract icon from .exe"
+                    }
+                  >
+                    <DeckIcon name="app" size={13} />
+                    {busyAction === "app" ? "Extracting…" : "Extract App Icon"}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="chip-btn"
+                    onClick={() => fileRef.current?.click()}
+                  >
+                    <DeckIcon name="upload" size={13} /> Upload Custom Icon
+                  </button>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept="image/png,image/svg+xml,image/webp,image/jpeg"
+                    hidden
+                    onChange={(e) => void handleUploadCustomIcon(e)}
+                  />
+                </div>
+              </div>
+
+              <div className="field">
+                <span className="flabel">Color</span>
+                <ColorWheelPicker
+                  value={eff.color}
+                  swatches={swatches}
+                  onChange={(c) => patchSelected({ color: c })}
+                  onSaveSwatch={handleSaveSwatch}
+                />
+              </div>
+            </div>
+
+            <div className="group">
+              <p className="group-title">Action</p>
+              <div className="types" role="group" aria-label="Action type">
+                {ACTION_TABS.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    aria-pressed={activeTabId === t.id}
+                    title={t.name}
+                    onClick={() => switchActionType(t.id)}
+                  >
+                    <DeckIcon name={t.icon} size={15} />
+                    {t.short}
+                  </button>
+                ))}
+              </div>
+              <div className="type-name">{activeTabMeta.name}</div>
+
+              {eff.action.type === "open_url" && (
+                <div className="field">
+                  <label htmlFor="url">URL</label>
+                  <input
+                    id="url"
+                    className="input mono"
+                    value={eff.action.parameters.url ?? ""}
+                    placeholder="https://example.com"
+                    spellCheck={false}
+                    onChange={(e) =>
+                      patchSelectedAction({
+                        parameters: { url: e.target.value },
+                      })
+                    }
+                    onBlur={() => {
+                      const u = eff.action.parameters.url ?? "";
+                      if (
+                        /^https?:\/\/\S+/i.test(u.trim()) &&
+                        !eff.icon.startsWith("data:image/") &&
+                        (eff.icon === "globe" || eff.icon === "zap")
+                      ) {
+                        void fetchSiteLogo(u, true);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn2"
+                    style={{ alignSelf: "flex-start" }}
+                    onClick={() =>
+                      void fetchSiteLogo(eff.action.parameters.url ?? "", false)
+                    }
+                    disabled={busyAction === "site"}
+                  >
+                    <DeckIcon name="globe" size={13} />
+                    {busyAction === "site" ? "Fetching…" : "Fetch Site Logo"}
+                  </button>
+                </div>
+              )}
+
+              {eff.action.type === "launch_app" && (
+                <div className="field">
+                  <label htmlFor="exe">Executable path</label>
+                  <div className="input-row">
+                    <input
+                      id="exe"
+                      className="input mono"
+                      value={eff.action.parameters.app_path ?? ""}
+                      placeholder="C:\Program Files\App\app.exe"
+                      spellCheck={false}
+                      onChange={(e) =>
+                        patchSelectedAction({
+                          parameters: { app_path: e.target.value },
+                        })
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn2"
+                      onClick={() => void handleBrowseExe()}
+                    >
+                      <DeckIcon name="folder" size={13} /> Browse .exe…
+                    </button>
+                  </div>
+                  <p className="hint">
+                    Auto-extracts icon on browse, or click Extract App Icon.
+                  </p>
+                </div>
+              )}
+
+              {eff.action.type === "keyboard_shortcut" && (
+                <ShortcutField
+                  value={eff.action.parameters.shortcut ?? ""}
+                  onChange={(next) =>
+                    patchSelectedAction({
+                      parameters: { shortcut: next },
+                    })
+                  }
+                  onError={(msg) => onToast(msg, false)}
+                />
+              )}
+
+              {eff.action.type === "type_text" && (
+                <div className="field">
+                  <label htmlFor="snip">Text to type</label>
+                  <textarea
+                    id="snip"
+                    className="input"
+                    maxLength={1000}
+                    value={eff.action.parameters.text ?? ""}
+                    placeholder="Typed into the focused window…"
+                    onChange={(e) =>
+                      patchSelectedAction({
+                        parameters: { text: e.target.value },
+                      })
+                    }
+                  />
+                </div>
+              )}
+
+              {(eff.action.type === "system_control" ||
+                eff.action.type === "host_ping") && (
+                <div
+                  className="media-grid"
+                  role="group"
+                  aria-label="System and media controls"
+                >
+                  {MEDIA_CONTROLS.map((m) => {
+                    const pressed =
+                      m.id === "host_ping"
+                        ? eff.action.type === "host_ping"
+                        : eff.action.type === "system_control" &&
+                          eff.action.parameters.control === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        aria-pressed={pressed}
+                        onClick={() => {
+                          if (m.id === "host_ping") {
+                            patchSelectedAction({
+                              type: "host_ping",
+                              name: "Host Ping",
+                              parameters: {},
+                            });
+                          } else {
+                            patchSelectedAction({
+                              type: "system_control",
+                              name: m.label,
+                              parameters: { control: m.id },
+                            });
+                          }
+                        }}
+                      >
+                        <DeckIcon name={m.icon} size={13} />
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(eff.action.type === "obs_toggle_stream" ||
+                eff.action.type === "obs_toggle_record" ||
+                eff.action.type === "obs_set_scene" ||
+                eff.action.type === "obs_toggle_mute") && (
+                <div className="field">
+                  <div
+                    className="media-grid obs-grid"
+                    role="group"
+                    aria-label="OBS Studio controls"
+                  >
+                    {OBS_CONTROLS.map((ctrl) => (
+                      <button
+                        key={ctrl.id}
+                        type="button"
+                        aria-pressed={eff.action.type === ctrl.id}
+                        onClick={() => {
+                          patchSelectedAction({
+                            type: ctrl.id,
+                            name: `OBS ${ctrl.label}`,
+                            target: "windows_host",
+                            parameters:
+                              ctrl.id === "obs_set_scene"
+                                ? {
+                                    scene_name:
+                                      eff.action.parameters.scene_name || "",
+                                  }
+                                : ctrl.id === "obs_toggle_mute"
+                                  ? {
+                                      input_name:
+                                        eff.action.parameters.input_name ||
+                                        "Mic/Aux",
+                                    }
+                                  : {},
+                          });
+                        }}
+                      >
+                        <DeckIcon name={ctrl.icon} size={13} />
+                        {ctrl.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {eff.action.type === "obs_set_scene" && (
+                    <div className="field">
+                      <label htmlFor="obs-scene">Scene name</label>
+                      <input
+                        id="obs-scene"
+                        className="input"
+                        placeholder="e.g. Main Gaming"
+                        maxLength={128}
+                        value={eff.action.parameters.scene_name ?? ""}
+                        onChange={(e) =>
+                          patchSelectedAction({
+                            parameters: { scene_name: e.target.value },
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+
+                  {eff.action.type === "obs_toggle_mute" && (
+                    <div className="field">
+                      <label htmlFor="obs-input">Audio input name</label>
+                      <input
+                        id="obs-input"
+                        className="input"
+                        placeholder="e.g. Mic/Aux or Desktop Audio"
+                        maxLength={128}
+                        value={eff.action.parameters.input_name ?? ""}
+                        onChange={(e) =>
+                          patchSelectedAction({
+                            parameters: { input_name: e.target.value },
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+
+                  <p className="hint">
+                    Connects to OBS WebSocket v5 on 127.0.0.1:4455 (configure password in the OBS topbar menu).
+                  </p>
+                </div>
+              )}
+
+              {eff.action.type === "sequence" && (
+                <div className="seq-editor">
+                  <div className="seq-list">
+                    {(eff.action.parameters.steps ?? []).map((step, idx, all) => (
+                      <div key={idx} className="seq-step">
+                        <div className="seq-step-head">
+                          <span className="seq-badge">Step {idx + 1}</span>
+                          <select
+                            className="seq-select"
+                            aria-label={`Step ${idx + 1} action type`}
+                            value={step.action.type}
+                            onChange={(e) => {
+                              const nextType = e.target.value as LeafActionType;
+                              updateSequenceSteps((steps) =>
+                                steps.map((s, i) =>
+                                  i === idx
+                                    ? {
+                                        ...s,
+                                        action: {
+                                          type: nextType,
+                                          parameters: defaultParametersForLeafType(nextType),
+                                        },
+                                      }
+                                    : s,
+                                ),
+                              );
+                            }}
+                          >
+                            {SEQUENCE_STEP_TYPES.map((opt) => (
+                              <option key={opt.type} value={opt.type}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                          <div className="seq-tools">
+                            <button
+                              type="button"
+                              className="icon-btn sm"
+                              aria-label={`Move step ${idx + 1} up`}
+                              disabled={idx === 0}
+                              onClick={() =>
+                                updateSequenceSteps((steps) => {
+                                  const next = [...steps];
+                                  [next[idx - 1], next[idx]] = [
+                                    next[idx],
+                                    next[idx - 1],
+                                  ];
+                                  return next;
+                                })
+                              }
+                            >
+                              <DeckIcon name="arrow-up" size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn sm"
+                              aria-label={`Move step ${idx + 1} down`}
+                              disabled={idx === all.length - 1}
+                              onClick={() =>
+                                updateSequenceSteps((steps) => {
+                                  const next = [...steps];
+                                  [next[idx], next[idx + 1]] = [
+                                    next[idx + 1],
+                                    next[idx],
+                                  ];
+                                  return next;
+                                })
+                              }
+                            >
+                              <DeckIcon name="arrow-down" size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn sm"
+                              aria-label={`Delete step ${idx + 1}`}
+                              disabled={all.length <= 1}
+                              onClick={() =>
+                                updateSequenceSteps((steps) =>
+                                  steps.filter((_, i) => i !== idx),
+                                )
+                              }
+                            >
+                              <DeckIcon name="trash" size={12} />
+                            </button>
+                          </div>
+                        </div>
+
+                        {step.action.type === "open_url" && (
+                          <input
+                            className="input mono"
+                            placeholder="https://example.com"
+                            aria-label={`Step ${idx + 1} URL`}
+                            spellCheck={false}
+                            value={step.action.parameters.url ?? ""}
+                            onChange={(e) => {
+                              const url = e.target.value;
+                              updateSequenceSteps((steps) =>
+                                steps.map((s, i) =>
+                                  i === idx
+                                    ? {
+                                        ...s,
+                                        action: {
+                                          ...s.action,
+                                          parameters: { url },
+                                        },
+                                      }
+                                    : s,
+                                ),
+                              );
+                            }}
+                          />
+                        )}
+
+                        {step.action.type === "launch_app" && (
+                          <div className="input-row">
+                            <input
+                              className="input mono"
+                              placeholder="C:\Program Files\App\app.exe"
+                              aria-label={`Step ${idx + 1} executable path`}
+                              spellCheck={false}
+                              value={step.action.parameters.app_path ?? ""}
+                              onChange={(e) => {
+                                const app_path = e.target.value;
+                                updateSequenceSteps((steps) =>
+                                  steps.map((s, i) =>
+                                    i === idx
+                                      ? {
+                                          ...s,
+                                          action: {
+                                            ...s.action,
+                                            parameters: { app_path },
+                                          },
+                                        }
+                                      : s,
+                                  ),
+                                );
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="btn2"
+                              onClick={() => void handleBrowseStepExe(idx)}
+                            >
+                              <DeckIcon name="folder" size={12} /> Browse
+                            </button>
+                          </div>
+                        )}
+
+                        {step.action.type === "keyboard_shortcut" && (
+                          <ShortcutField
+                            value={step.action.parameters.shortcut ?? ""}
+                            onChange={(shortcut) =>
+                              updateSequenceSteps((steps) =>
+                                steps.map((s, i) =>
+                                  i === idx
+                                    ? {
+                                        ...s,
+                                        action: {
+                                          ...s.action,
+                                          parameters: { shortcut },
+                                        },
+                                      }
+                                    : s,
+                                ),
+                              )
+                            }
+                            onError={(msg) => onToast(msg, false)}
+                          />
+                        )}
+
+                        {step.action.type === "type_text" && (
+                          <textarea
+                            className="input"
+                            maxLength={1000}
+                            aria-label={`Step ${idx + 1} text`}
+                            placeholder="Text to type…"
+                            value={step.action.parameters.text ?? ""}
+                            onChange={(e) => {
+                              const text = e.target.value;
+                              updateSequenceSteps((steps) =>
+                                steps.map((s, i) =>
+                                  i === idx
+                                    ? {
+                                        ...s,
+                                        action: {
+                                          ...s.action,
+                                          parameters: { text },
+                                        },
+                                      }
+                                    : s,
+                                ),
+                              );
+                            }}
+                          />
+                        )}
+
+                        {step.action.type === "system_control" && (
+                          <select
+                            className="input"
+                            aria-label={`Step ${idx + 1} system control`}
+                            value={
+                              step.action.parameters.control ?? "media_play_pause"
+                            }
+                            onChange={(e) => {
+                              const control = e.target.value as SystemControlKind;
+                              updateSequenceSteps((steps) =>
+                                steps.map((s, i) =>
+                                  i === idx
+                                    ? {
+                                        ...s,
+                                        action: {
+                                          ...s.action,
+                                          parameters: { control },
+                                        },
+                                      }
+                                    : s,
+                                ),
+                              );
+                            }}
+                          >
+                            {SYSTEM_CONTROL_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        {step.action.type === "obs_set_scene" && (
+                          <input
+                            className="input"
+                            placeholder="OBS Scene name"
+                            aria-label={`Step ${idx + 1} OBS scene name`}
+                            maxLength={128}
+                            value={step.action.parameters.scene_name ?? ""}
+                            onChange={(e) => {
+                              const scene_name = e.target.value;
+                              updateSequenceSteps((steps) =>
+                                steps.map((s, i) =>
+                                  i === idx
+                                    ? {
+                                        ...s,
+                                        action: {
+                                          ...s.action,
+                                          parameters: { scene_name },
+                                        },
+                                      }
+                                    : s,
+                                ),
+                              );
+                            }}
+                          />
+                        )}
+
+                        {step.action.type === "obs_toggle_mute" && (
+                          <input
+                            className="input"
+                            placeholder="OBS Audio input (e.g. Mic/Aux)"
+                            aria-label={`Step ${idx + 1} OBS audio input name`}
+                            maxLength={128}
+                            value={step.action.parameters.input_name ?? ""}
+                            onChange={(e) => {
+                              const input_name = e.target.value;
+                              updateSequenceSteps((steps) =>
+                                steps.map((s, i) =>
+                                  i === idx
+                                    ? {
+                                        ...s,
+                                        action: {
+                                          ...s.action,
+                                          parameters: { input_name },
+                                        },
+                                      }
+                                    : s,
+                                ),
+                              );
+                            }}
+                          />
+                        )}
+
+                        {(step.action.type === "obs_toggle_stream" ||
+                          step.action.type === "obs_toggle_record") && (
+                          <p className="hint">
+                            Triggers OBS Studio WebSocket v5 command.
+                          </p>
+                        )}
+
+                        {step.action.type === "host_ping" && (
+                          <p className="hint">
+                            Verifies host connection before continuing.
+                          </p>
+                        )}
+
+                        <div className="seq-delay-row">
+                          <label htmlFor={`seq-delay-${idx}`}>
+                            Delay after step (ms)
+                          </label>
+                          <input
+                            id={`seq-delay-${idx}`}
+                            type="number"
+                            className="input mono seq-delay-input"
+                            min={0}
+                            max={MAX_SEQUENCE_DELAY_MS}
+                            step={50}
+                            value={step.delay_ms}
+                            onChange={(e) => {
+                              const raw = Number(e.target.value);
+                              const delay_ms = Number.isFinite(raw)
+                                ? clamp(Math.round(raw), 0, MAX_SEQUENCE_DELAY_MS)
+                                : 0;
+                              updateSequenceSteps((steps) =>
+                                steps.map((s, i) =>
+                                  i === idx ? { ...s, delay_ms } : s,
+                                ),
+                              );
+                            }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn2"
+                    style={{ alignSelf: "flex-start" }}
+                    disabled={
+                      (eff.action.parameters.steps?.length ?? 0) >=
+                      MAX_SEQUENCE_STEPS
+                    }
+                    onClick={() =>
+                      updateSequenceSteps((steps) => [
+                        ...steps,
+                        {
+                          action: {
+                            type: "keyboard_shortcut",
+                            parameters: { shortcut: "" },
+                          },
+                          delay_ms: 0,
+                        },
+                      ])
+                    }
+                  >
+                    <DeckIcon name="plus" size={13} /> Add Step
+                  </button>
+                </div>
+              )}
+
+              {eff.action.type === "folder" && (
+                <div className="folder-box">
+                  <div className="folder-meta">
+                    <span>
+                      {(eff.action.parameters.buttons ?? []).length} key
+                      {(eff.action.parameters.buttons ?? []).length === 1
+                        ? ""
+                        : "s"}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <code>
+                      {(eff.action.parameters.grid ?? { columns: 3, rows: 3 }).columns}
+                      ×
+                      {(eff.action.parameters.grid ?? { columns: 3, rows: 3 }).rows}
+                    </code>
+                  </div>
+                  <p className="hint">
+                    Slot (1, 1) inside the folder is automatically reserved as a Back keycap on connected decks.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    style={{ alignSelf: "flex-start" }}
+                    onClick={handleOpenFolder}
+                  >
+                    <DeckIcon name="folder" size={13} /> Open Folder
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+          {footer}
+        </aside>
+      )}
+    </div>
+  );
+}

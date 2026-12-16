@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "paths": {
+      "@pocketdeck/protocol": ["../../packages/protocol/src/index.ts"]
+    }
+  },
+  "include": ["src", "vite.config.ts", "../../packages/protocol/src"],
+  "exclude": ["node_modules", "dist", "src-tauri", "../../legacy"]
+}

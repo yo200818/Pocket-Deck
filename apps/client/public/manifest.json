@@ -1,0 +1,26 @@
+{
+  "id": "/deck/",
+  "name": "PocketDeck",
+  "short_name": "PocketDeck",
+  "description": "PocketDeck wireless and USB control deck",
+  "start_url": "/deck/",
+  "scope": "/deck/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090b10",
+  "theme_color": "#090b10",
+  "icons": [
+    {
+      "src": "/deck/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/deck/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

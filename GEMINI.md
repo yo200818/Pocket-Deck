@@ -1,0 +1,8 @@
+# PocketDeck Architectural Constraints (Strict)
+
+1. **Zero Python / Zero External Daemons:** Never introduce Python, FastAPI, Uvicorn, Node backend servers, or separate background processes. Everything must compile into a single Tauri v2 Rust + React/Vite Windows executable (<20 MB).
+2. **Resource & Lifecycle Budget:** Idle RAM usage when minimized to the Windows System Tray must remain under 20 MB with ~0% CPU. Quitting from the tray must cleanly terminate all threads and ports.
+3. **Single Source of Truth Protocol:** PocketDeck Desktop, Web, iOS, Android, and PocketDeck OS must share one versioned JSON schema (`protocol_version`, monotonic `revision` integer, `message_id`) over WebSockets (`axum`) or USB CDC ACM serial.
+4. **iOS-First Mobile Compatibility:** The `apps/client` frontend must work seamlessly both as an installable iOS Safari PWA (`manifest.json`, safe-area insets, Screen Wake Lock, `visibilitychange` instant reconnect) and inside a Tauri v2 mobile shell (`NSLocalNetworkUsageDescription` and `_pocketdeck._tcp` Bonjour permissions).
+5. **Security by Default:** Never expose unrestricted shell/CLI execution to clients. Every incoming action request must be validated against an explicit Rust allowlist and authenticated via a paired device token.
+6. **Atomic State & Sync:** Never overwrite configuration files directly; write atomically and increment `revision` so disconnected or sleeping mobile clients recover via incremental patch or full snapshot.

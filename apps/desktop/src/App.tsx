@@ -1,0 +1,710 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { DeckIcon, type DeckConfig } from "@pocketdeck/protocol";
+import { DeckEditor, type ImportProfileResult } from "./components/DeckEditor";
+import {
+  PairingPanel,
+  type PairedDeviceInfo,
+  type PairingInfo,
+} from "./components/PairingPanel";
+
+interface ServerStatus {
+  status: "starting" | "running" | "stopped" | "error";
+  bind_address: string;
+  lan_ip: string;
+  lan_url: string;
+  active_clients: number;
+  protocol_version: number;
+  revision: number;
+  error: string | null;
+}
+
+interface ObsStatusSnapshot {
+  connected: boolean;
+  url: string;
+  port: number;
+  has_password: boolean;
+  password: string;
+  enabled: boolean;
+  last_error: string | null;
+  streaming: boolean;
+  recording: boolean;
+  current_scene: string | null;
+}
+
+const INITIAL_OBS_STATUS: ObsStatusSnapshot = {
+  connected: false,
+  url: "ws://127.0.0.1:4455",
+  port: 4455,
+  has_password: false,
+  password: "",
+  enabled: true,
+  last_error: null,
+  streaming: false,
+  recording: false,
+  current_scene: null,
+};
+
+const INITIAL_STATUS: ServerStatus = {
+  status: "starting",
+  bind_address: "0.0.0.0:9420",
+  lan_ip: "127.0.0.1",
+  lan_url: "http://127.0.0.1:9420/deck",
+  active_clients: 0,
+  protocol_version: 2,
+  revision: 1,
+  error: null,
+};
+
+export function App() {
+  const [serverStatus, setServerStatus] =
+    useState<ServerStatus>(INITIAL_STATUS);
+  const [config, setConfig] = useState<DeckConfig | null>(null);
+  const [pairingInfo, setPairingInfo] = useState<PairingInfo | null>(null);
+  const [pairedDevices, setPairedDevices] = useState<PairedDeviceInfo[]>([]);
+  const [busyPin, setBusyPin] = useState(false);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [pairOpen, setPairOpen] = useState(false);
+  const [obsOpen, setObsOpen] = useState(false);
+  const [obsStatus, setObsStatus] = useState<ObsStatusSnapshot>(INITIAL_OBS_STATUS);
+  const [obsPortInput, setObsPortInput] = useState<string>("4455");
+  const [obsPasswordInput, setObsPasswordInput] = useState<string>("");
+  const [obsEnabledInput, setObsEnabledInput] = useState<boolean>(true);
+  const [savingObs, setSavingObs] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [toastMsg, setToastMsg] = useState<{
+    msg: string;
+    tone: "ok" | "error" | "progress";
+    t: number;
+    sticky?: boolean;
+    actionLabel?: string;
+    onAction?: () => void;
+    dismissible?: boolean;
+  } | null>(null);
+
+  const toastTimerRef = useRef<number | null>(null);
+  const pendingUpdateRef = useRef<Update | null>(null);
+
+  const clearToastTimer = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+  }, []);
+
+  const dismissToast = useCallback(() => {
+    clearToastTimer();
+    setToastMsg(null);
+  }, [clearToastTimer]);
+
+  const toast = useCallback(
+    (
+      msg: string,
+      okOrOptions:
+        | boolean
+        | {
+            tone?: "ok" | "error" | "progress";
+            sticky?: boolean;
+            durationMs?: number;
+            actionLabel?: string;
+            onAction?: () => void;
+            dismissible?: boolean;
+          } = true,
+    ) => {
+      clearToastTimer();
+      const opts =
+        typeof okOrOptions === "boolean"
+          ? { tone: okOrOptions ? ("ok" as const) : ("error" as const) }
+          : okOrOptions;
+      setToastMsg({
+        msg,
+        tone: opts.tone ?? "ok",
+        t: Date.now(),
+        sticky: opts.sticky,
+        actionLabel: opts.actionLabel,
+        onAction: opts.onAction,
+        dismissible: opts.dismissible,
+      });
+      if (!opts.sticky) {
+        toastTimerRef.current = window.setTimeout(() => {
+          setToastMsg(null);
+        }, opts.durationMs ?? 2600);
+      }
+    },
+    [clearToastTimer],
+  );
+
+  const refreshState = useCallback(async () => {
+    try {
+      const [nextStatus, nextConfig, nextPairing, nextDevices, nextObs] =
+        await Promise.all([
+          invoke<ServerStatus>("get_server_status"),
+          invoke<DeckConfig>("get_config"),
+          invoke<PairingInfo>("get_pairing_info"),
+          invoke<PairedDeviceInfo[]>("list_paired_devices"),
+          invoke<ObsStatusSnapshot>("get_obs_status"),
+        ]);
+      setServerStatus(nextStatus);
+      setConfig(nextConfig);
+      setPairingInfo(nextPairing);
+      setPairedDevices(nextDevices);
+      setObsStatus(nextObs);
+      setObsPortInput(String(nextObs.port));
+      setObsPasswordInput(nextObs.password);
+      setObsEnabledInput(nextObs.enabled);
+    } catch {
+      // Browser preview without Tauri runtime falls back cleanly.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshState();
+
+    const unlistenStatus = listen<ServerStatus>(
+      "server-status-changed",
+      (event) => {
+        setServerStatus(event.payload);
+      },
+    );
+    const unlistenConfig = listen<DeckConfig>("config-changed", (event) => {
+      setConfig(event.payload);
+    });
+    const unlistenPairing = listen<PairingInfo>(
+      "pairing-info-changed",
+      (event) => {
+        setPairingInfo(event.payload);
+      },
+    );
+    const unlistenDevices = listen<PairedDeviceInfo[]>(
+      "paired-devices-changed",
+      (event) => {
+        setPairedDevices(event.payload);
+      },
+    );
+    const unlistenObs = listen<ObsStatusSnapshot>(
+      "obs-status-changed",
+      (event) => {
+        setObsStatus(event.payload);
+      },
+    );
+
+    const intervalId = window.setInterval(() => {
+      void invoke<ServerStatus>("get_server_status")
+        .then(setServerStatus)
+        .catch(() => {});
+    }, 2000);
+
+    return () => {
+      window.clearInterval(intervalId);
+      clearToastTimer();
+      if (pendingUpdateRef.current) {
+        void pendingUpdateRef.current.close().catch(() => {});
+        pendingUpdateRef.current = null;
+      }
+      void unlistenStatus.then((unlisten) => unlisten());
+      void unlistenConfig.then((unlisten) => unlisten());
+      void unlistenPairing.then((unlisten) => unlisten());
+      void unlistenDevices.then((unlisten) => unlisten());
+      void unlistenObs.then((unlisten) => unlisten());
+    };
+  }, [clearToastTimer, refreshState]);
+
+  useEffect(() => {
+    if (!pairOpen && !obsOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPairOpen(false);
+        setObsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [obsOpen, pairOpen]);
+
+  const handleRegeneratePin = async () => {
+    setBusyPin(true);
+    try {
+      const next = await invoke<PairingInfo>("regenerate_pairing_pin");
+      setPairingInfo(next);
+      toast("Generated new 6-digit pairing PIN");
+    } catch (err) {
+      toast(`PIN rotation failed: ${String(err)}`, false);
+    } finally {
+      setBusyPin(false);
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    const dev = pairedDevices.find((d) => d.device_id === deviceId);
+    setRevokingId(deviceId);
+    try {
+      await invoke<boolean>("revoke_paired_device", { deviceId });
+      const updated = await invoke<PairedDeviceInfo[]>("list_paired_devices");
+      setPairedDevices(updated);
+      toast(`Revoked ${dev?.device_name ?? "device"}`);
+    } catch (err) {
+      toast(`Revoke failed: ${String(err)}`, false);
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
+  const handleConfigUpdated = useCallback(
+    (next: DeckConfig, notice?: string) => {
+      setConfig(next);
+      setServerStatus((prev) => ({ ...prev, revision: next.revision }));
+      if (notice) toast(notice, true);
+    },
+    [toast],
+  );
+
+  const handleExportProfile = useCallback(
+    async (profileId: string, profileName: string) => {
+      try {
+        const exportedPath = await invoke<string | null>("export_profile", {
+          profileId,
+        });
+        if (exportedPath) {
+          toast(`Exported "${profileName}"`);
+        }
+      } catch (err) {
+        toast(`Export failed: ${String(err)}`, false);
+      }
+    },
+    [toast],
+  );
+
+  const handleImportProfile = useCallback(async (): Promise<ImportProfileResult | null> => {
+    try {
+      const res = await invoke<ImportProfileResult | null>("import_profile");
+      if (res) {
+        handleConfigUpdated(
+          res.config,
+          `Imported "${res.profile_name}" · synced to devices`,
+        );
+      }
+      return res;
+    } catch (err) {
+      toast(`Import failed: ${String(err)}`, false);
+      return null;
+    }
+  }, [handleConfigUpdated, toast]);
+
+  const handleInstallUpdate = useCallback(
+    async (update: Update) => {
+      if (installingUpdate) return;
+      setInstallingUpdate(true);
+      let downloaded = 0;
+      let contentLength = 0;
+
+      toast(`Downloading v${update.version}…`, {
+        tone: "progress",
+        sticky: true,
+      });
+
+      try {
+        await update.downloadAndInstall((event) => {
+          if (event.event === "Started") {
+            contentLength = event.data.contentLength ?? 0;
+            downloaded = 0;
+          } else if (event.event === "Progress") {
+            downloaded += event.data.chunkLength;
+            if (contentLength > 0) {
+              const pct = Math.min(
+                100,
+                Math.round((downloaded / contentLength) * 100),
+              );
+              toast(`Downloading v${update.version}… ${pct}%`, {
+                tone: "progress",
+                sticky: true,
+              });
+            }
+          } else if (event.event === "Finished") {
+            toast(`Installing v${update.version} & restarting…`, {
+              tone: "progress",
+              sticky: true,
+            });
+          }
+        });
+        if (pendingUpdateRef.current === update) {
+          pendingUpdateRef.current = null;
+        }
+        await relaunch();
+      } catch (err) {
+        toast(`Update failed: ${String(err)}`, {
+          tone: "error",
+          durationMs: 4500,
+        });
+      } finally {
+        setInstallingUpdate(false);
+      }
+    },
+    [installingUpdate, toast],
+  );
+
+  const handleCheckUpdates = async () => {
+    if (checking || installingUpdate) return;
+    setChecking(true);
+
+    if (pendingUpdateRef.current) {
+      const previous = pendingUpdateRef.current;
+      pendingUpdateRef.current = null;
+      void previous.close().catch(() => {});
+    }
+
+    toast("Checking for updates…", {
+      tone: "progress",
+      sticky: true,
+    });
+
+    try {
+      const update = await check({ timeout: 15000 });
+      if (update) {
+        pendingUpdateRef.current = update;
+        toast(`Update v${update.version} available —`, {
+          tone: "ok",
+          sticky: true,
+          actionLabel: "Install & Restart",
+          onAction: () => {
+            void handleInstallUpdate(update);
+          },
+          dismissible: true,
+        });
+      } else {
+        toast("PocketDeck Studio is up to date", {
+          tone: "ok",
+          durationMs: 3000,
+        });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      toast(`Update check failed: ${message}`, {
+        tone: "error",
+        durationMs: 4500,
+      });
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const handleSaveObsSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedPort = Number(obsPortInput);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      toast("OBS port must be between 1 and 65535", false);
+      return;
+    }
+    setSavingObs(true);
+    try {
+      const next = await invoke<ObsStatusSnapshot>("save_obs_settings", {
+        port: parsedPort,
+        password: obsPasswordInput,
+        enabled: obsEnabledInput,
+      });
+      setObsStatus(next);
+      toast(
+        obsEnabledInput
+          ? `Saved OBS WebSocket settings (${next.url})`
+          : "Disabled OBS WebSocket connection",
+      );
+    } catch (err) {
+      toast(`OBS settings failed: ${String(err)}`, false);
+    } finally {
+      setSavingObs(false);
+    }
+  };
+
+  const hostEndpoint = `${serverStatus.lan_ip}:9420`;
+  const serverLabel =
+    serverStatus.status === "running"
+      ? "Server Running"
+      : serverStatus.status === "starting"
+        ? "Starting Server"
+        : serverStatus.status === "error"
+          ? "Server Error"
+          : "Server Stopped";
+  const hasConnected = serverStatus.active_clients > 0;
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <div className="app-icon" aria-hidden="true">
+            {[0, 1, 2, 3, 4, 5].map((i) => (
+              <span key={i} />
+            ))}
+          </div>
+          <span className="brand-title">PocketDeck Studio</span>
+          <span className="divider" />
+          <span className="server">
+            <span
+              className="live-dot"
+              data-status={serverStatus.status}
+              aria-hidden="true"
+            />
+            {serverLabel} <span aria-hidden="true">·</span>{" "}
+            <code>{hostEndpoint}</code>
+          </span>
+        </div>
+
+        <div className="top-actions">
+          <button
+            type="button"
+            className="pill-btn"
+            aria-expanded={obsOpen}
+            aria-haspopup="dialog"
+            onClick={() => {
+              setPairOpen(false);
+              setObsOpen((open) => !open);
+            }}
+            title={
+              obsStatus.connected
+                ? `Connected to ${obsStatus.url}`
+                : obsStatus.last_error || "Configure OBS Studio WebSocket v5"
+            }
+          >
+            <span
+              className="obs-dot"
+              data-state={
+                !obsStatus.enabled
+                  ? "off"
+                  : obsStatus.streaming || obsStatus.recording
+                    ? "live"
+                    : obsStatus.connected
+                      ? "connected"
+                      : "waiting"
+              }
+              aria-hidden="true"
+            />
+            OBS
+            {obsStatus.connected && (obsStatus.streaming || obsStatus.recording) && (
+              <span className="count">
+                {obsStatus.streaming ? "LIVE" : "REC"}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="pill-btn"
+            aria-expanded={pairOpen}
+            aria-haspopup="dialog"
+            onClick={() => {
+              setObsOpen(false);
+              setPairOpen((open) => !open);
+            }}
+          >
+            <span className="ph-wrap">
+              <DeckIcon name="phone" size={14} />
+              {hasConnected && <span className="conn" aria-hidden="true" />}
+            </span>
+            Pair &amp; Devices{" "}
+            <span className="count">({pairedDevices.length})</span>
+            {hasConnected && (
+              <span className="sr-only">, a device is connected</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={`icon-btn${checking || installingUpdate ? " spin" : ""}`}
+            onClick={() => void handleCheckUpdates()}
+            disabled={checking || installingUpdate}
+            aria-label="Check for updates"
+            title="Check Updates"
+          >
+            <DeckIcon
+              name={checking || installingUpdate ? "refresh" : "download"}
+              size={16}
+            />
+          </button>
+        </div>
+      </header>
+
+      {serverStatus.error && (
+        <div className="error-banner" role="alert">
+          Server error: {serverStatus.error}
+        </div>
+      )}
+
+      {obsOpen && (
+        <>
+          <div className="scrim" onClick={() => setObsOpen(false)} />
+          <div
+            className="popover obs-popover"
+            role="dialog"
+            aria-label="OBS Studio WebSocket Settings"
+          >
+            <div className="pop-head">
+              <h2>OBS Studio WebSocket v5</h2>
+              <button
+                type="button"
+                className="icon-btn sm"
+                onClick={() => setObsOpen(false)}
+                aria-label="Close OBS settings"
+              >
+                <DeckIcon name="x" size={14} />
+              </button>
+            </div>
+            <div className="obs-status-row">
+              <span
+                className="obs-dot"
+                data-state={
+                  !obsStatus.enabled
+                    ? "off"
+                    : obsStatus.streaming || obsStatus.recording
+                      ? "live"
+                      : obsStatus.connected
+                        ? "connected"
+                        : "waiting"
+                }
+                aria-hidden="true"
+              />
+              <span className="obs-status-text">
+                {!obsStatus.enabled
+                  ? "OBS integration disabled"
+                  : obsStatus.connected
+                    ? `Connected · ${obsStatus.current_scene ?? "Ready"}`
+                    : obsStatus.last_error || `Waiting for OBS on ${obsStatus.url}`}
+              </span>
+            </div>
+
+            <form className="obs-form" onSubmit={(e) => void handleSaveObsSettings(e)}>
+              <label className="obs-toggle">
+                <input
+                  type="checkbox"
+                  checked={obsEnabledInput}
+                  onChange={(e) => setObsEnabledInput(e.target.checked)}
+                />
+                <span>Connect automatically to OBS Studio</span>
+              </label>
+
+              <div className="field">
+                <label htmlFor="obs-port">WebSocket Port (127.0.0.1)</label>
+                <input
+                  id="obs-port"
+                  type="number"
+                  className="input mono"
+                  min={1}
+                  max={65535}
+                  value={obsPortInput}
+                  onChange={(e) => setObsPortInput(e.target.value)}
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="obs-pass">WebSocket Password (optional)</label>
+                <input
+                  id="obs-pass"
+                  type="password"
+                  className="input mono"
+                  placeholder="Leave blank if auth disabled in OBS"
+                  value={obsPasswordInput}
+                  onChange={(e) => setObsPasswordInput(e.target.value)}
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="btn primary"
+                disabled={savingObs}
+                style={{ alignSelf: "flex-end" }}
+              >
+                {savingObs ? "Saving…" : "Save & Reconnect"}
+              </button>
+            </form>
+          </div>
+        </>
+      )}
+
+      {pairOpen && (
+        <PairingPanel
+          pairingInfo={pairingInfo}
+          lanUrl={serverStatus.lan_url}
+          activeClients={serverStatus.active_clients}
+          pairedDevices={pairedDevices}
+          busyPin={busyPin}
+          revokingId={revokingId}
+          onRegeneratePin={handleRegeneratePin}
+          onRevokeDevice={handleRevokeDevice}
+          onClose={() => setPairOpen(false)}
+        />
+      )}
+
+      {config ? (
+        <DeckEditor
+          config={config}
+          deviceCount={pairedDevices.length}
+          onConfigUpdated={handleConfigUpdated}
+          onExportProfile={handleExportProfile}
+          onImportProfile={handleImportProfile}
+          onToast={toast}
+        />
+      ) : (
+        <div className="insp-empty">
+          <div className="glyph-box">
+            <DeckIcon name="layers" size={20} />
+          </div>
+          <b>Loading PocketDeck Studio…</b>
+          Waiting for Tauri host runtime to load configuration.
+        </div>
+      )}
+
+      {toastMsg && (
+        <div className="toast" role="status" key={toastMsg.t}>
+          <span className={toastMsg.tone === "progress" ? "spin" : undefined}>
+            <DeckIcon
+              name={
+                toastMsg.tone === "ok"
+                  ? "check"
+                  : toastMsg.tone === "error"
+                    ? "alert"
+                    : "refresh"
+              }
+              size={14}
+              style={{
+                color:
+                  toastMsg.tone === "ok"
+                    ? "#30d158"
+                    : toastMsg.tone === "error"
+                      ? "#ff8a82"
+                      : "#0a84ff",
+              }}
+            />
+          </span>
+          <span>{toastMsg.msg}</span>
+          {toastMsg.actionLabel && toastMsg.onAction && (
+            <button
+              type="button"
+              className="toast-action"
+              onClick={toastMsg.onAction}
+              disabled={installingUpdate}
+            >
+              {toastMsg.actionLabel}
+            </button>
+          )}
+          {toastMsg.dismissible && (
+            <button
+              type="button"
+              className="icon-btn sm toast-dismiss"
+              onClick={() => {
+                if (pendingUpdateRef.current) {
+                  void pendingUpdateRef.current.close().catch(() => {});
+                  pendingUpdateRef.current = null;
+                }
+                dismissToast();
+              }}
+              aria-label="Dismiss update notification"
+            >
+              <DeckIcon name="x" size={12} />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

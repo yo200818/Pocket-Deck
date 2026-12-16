@@ -1,0 +1,1431 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+  type TouchEvent as ReactTouchEvent,
+} from "react";
+import {
+  DeckIcon,
+  SYSTEM_CONTROL_OPTIONS,
+  type ActionConfig,
+  type ButtonItem,
+  type ButtonVisualState,
+  type ObsLiveState,
+} from "@pocketdeck/protocol";
+import {
+  detectDefaultDeviceName,
+  parseHostInput,
+  useDeckSocket,
+} from "./hooks/useDeckSocket";
+import { useWakeLock } from "./hooks/useWakeLock";
+
+function isStandaloneDisplay(): boolean {
+  if (typeof window === "undefined") return false;
+  const nav = window.navigator as Navigator & { standalone?: boolean };
+  return (
+    nav.standalone === true ||
+    window.matchMedia?.("(display-mode: standalone)")?.matches === true
+  );
+}
+
+function getIsPortrait(): boolean {
+  if (typeof window === "undefined") return true;
+  if (window.matchMedia) {
+    return window.matchMedia("(orientation: portrait)").matches;
+  }
+  return window.innerHeight > window.innerWidth;
+}
+
+function canUseFullscreen(): boolean {
+  if (typeof document === "undefined") return false;
+  const docEl = document.documentElement as HTMLElement & {
+    webkitRequestFullscreen?: () => Promise<void> | void;
+  };
+  return Boolean(
+    document.fullscreenEnabled ||
+      typeof docEl.requestFullscreen === "function" ||
+      typeof docEl.webkitRequestFullscreen === "function",
+  );
+}
+
+const FOLDER_BACK_BUTTON_ID = "__pocketdeck_folder_back__";
+
+function formatActionTypeLabel(action?: ActionConfig): string {
+  if (!action) return "Unassigned";
+  switch (action.type) {
+    case "host_ping":
+      return "Host Ping";
+    case "open_url":
+      return "Open Website";
+    case "launch_app":
+      return "Launch Application";
+    case "keyboard_shortcut":
+      return "Keyboard Shortcut";
+    case "system_control":
+      return "System / Media";
+    case "type_text":
+      return "Text Snippet";
+    case "sequence":
+      return "Multi-Action Sequence";
+    case "folder":
+      return "Folder";
+    case "obs_toggle_stream":
+      return "OBS Stream";
+    case "obs_toggle_record":
+      return "OBS Recording";
+    case "obs_set_scene":
+      return "OBS Scene";
+    case "obs_toggle_mute":
+      return "OBS Audio Mute";
+  }
+}
+
+function formatActionTargetSummary(action?: ActionConfig): string {
+  if (!action) return "No target action bound to this keycap.";
+  switch (action.type) {
+    case "host_ping":
+      return "Sends a diagnostic ping to verify host latency.";
+    case "open_url":
+      return action.parameters.url || "No URL configured";
+    case "launch_app":
+      return action.parameters.app_path || "No executable path configured";
+    case "keyboard_shortcut":
+      return action.parameters.shortcut || "No shortcut chord configured";
+    case "system_control": {
+      const match = SYSTEM_CONTROL_OPTIONS.find(
+        (opt) => opt.value === action.parameters.control,
+      );
+      return match?.label ?? action.parameters.control ?? "System control";
+    }
+    case "type_text":
+      return action.parameters.text
+        ? `"${action.parameters.text}"`
+        : "Empty text snippet";
+    case "sequence": {
+      const steps = action.parameters.steps ?? [];
+      return `${steps.length} step${steps.length === 1 ? "" : "s"}`;
+    }
+    case "folder": {
+      const buttons = action.parameters.buttons ?? [];
+      return `${buttons.length} key${buttons.length === 1 ? "" : "s"}`;
+    }
+    case "obs_toggle_stream":
+      return "Toggles OBS Studio streaming output";
+    case "obs_toggle_record":
+      return "Toggles OBS Studio recording output";
+    case "obs_set_scene":
+      return action.parameters.scene_name || "No OBS scene configured";
+    case "obs_toggle_mute":
+      return action.parameters.input_name || "No OBS input configured";
+  }
+}
+
+function HeaderIcon({
+  kind,
+}: {
+  kind: "sun" | "sun-dim" | "max" | "min" | "wifi-off";
+}) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {kind === "sun" && (
+        <>
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2" />
+          <path d="M12 20v2" />
+          <path d="m4.93 4.93 1.41 1.41" />
+          <path d="m17.66 17.66 1.41 1.41" />
+          <path d="M2 12h2" />
+          <path d="M20 12h2" />
+          <path d="m6.34 17.66-1.41 1.41" />
+          <path d="m19.07 4.93-1.41 1.41" />
+        </>
+      )}
+      {kind === "sun-dim" && (
+        <>
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 4h.01" />
+          <path d="M20 12h.01" />
+          <path d="M12 20h.01" />
+          <path d="M4 12h.01" />
+          <path d="M17.657 6.343h.01" />
+          <path d="M17.657 17.657h.01" />
+          <path d="M6.343 17.657h.01" />
+          <path d="M6.343 6.343h.01" />
+        </>
+      )}
+      {kind === "max" && (
+        <>
+          <polyline points="15 3 21 3 21 9" />
+          <polyline points="9 21 3 21 3 15" />
+          <line x1="21" x2="14" y1="3" y2="10" />
+          <line x1="3" x2="10" y1="21" y2="14" />
+        </>
+      )}
+      {kind === "min" && (
+        <>
+          <polyline points="4 14 10 14 10 20" />
+          <polyline points="20 10 14 10 14 4" />
+          <line x1="14" x2="21" y1="10" y2="3" />
+          <line x1="3" x2="10" y1="21" y2="14" />
+        </>
+      )}
+      {kind === "wifi-off" && (
+        <>
+          <path d="M12 20h.01" />
+          <path d="M8.5 16.429a5 5 0 0 1 7 0" />
+          <path d="M5 12.859a10 10 0 0 1 5.17-2.69" />
+          <path d="M19 12.859a10 10 0 0 0-2.007-1.523" />
+          <path d="M2 8.82a15 15 0 0 1 4.177-2.643" />
+          <path d="M22 8.82a15 15 0 0 0-11.288-3.764" />
+          <path d="m2 2 20 20" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+type ToggleVisualState = "on" | "muted" | "off";
+
+function getStatefulControlKind(
+  action?: ActionConfig,
+): "mic_mute" | "mute_toggle" | "media_play_pause" | null {
+  if (action?.type !== "system_control") return null;
+  const ctrl = action.parameters.control;
+  if (ctrl === "mic_mute" || ctrl === "mute_toggle" || ctrl === "media_play_pause") {
+    return ctrl;
+  }
+  return null;
+}
+
+function resolveObsTileState(
+  action: ActionConfig | undefined,
+  serverState: ButtonVisualState | undefined,
+  obsState: ObsLiveState | null,
+): ButtonVisualState | null {
+  if (!action) return null;
+  switch (action.type) {
+    case "obs_toggle_stream":
+      return obsState?.streaming || serverState === "live" ? "live" : "idle";
+    case "obs_toggle_record":
+      return obsState?.recording || serverState === "live" ? "live" : "idle";
+    case "obs_set_scene": {
+      const target = action.parameters.scene_name?.trim();
+      const matched =
+        Boolean(obsState?.connected && target && obsState.current_scene === target) ||
+        serverState === "active";
+      return matched ? "active" : "idle";
+    }
+    case "obs_toggle_mute": {
+      const input = action.parameters.input_name?.trim();
+      const obsMuted =
+        input && obsState?.muted_inputs
+          ? obsState.muted_inputs[input]
+          : undefined;
+      if (obsMuted === true || serverState === "muted") return "muted";
+      if (obsMuted === false || serverState === "active") return "active";
+      return "idle";
+    }
+    default:
+      return null;
+  }
+}
+
+interface PeekState {
+  button: ButtonItem;
+  action?: ActionConfig;
+}
+
+export function App() {
+  const {
+    isNativeShell,
+    hostAddress,
+    connectionState,
+    pairingState,
+    pairingError,
+    config,
+    buttonFeedback,
+    hostMicMuted,
+    obsState,
+    buttonStates,
+    submitPinPairing,
+    switchHostConnection,
+    triggerAction,
+    reconnectNow,
+  } = useDeckSocket();
+
+  const wakeLock = useWakeLock(
+    connectionState === "connected" && pairingState === "paired",
+  );
+  const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
+  const [folderStackByPage, setFolderStackByPage] = useState<
+    Record<string, string[]>
+  >({});
+  const [dir, setDir] = useState<number>(1);
+  const [enterKey, setEnterKey] = useState<number>(0);
+  const [feedbackTick, setFeedbackTick] = useState<number>(Date.now());
+  const [hostInput, setHostInput] = useState<string>(hostAddress);
+  const [pinInput, setPinInput] = useState<string>("");
+  const [deviceNameInput, setDeviceNameInput] = useState<string>(() =>
+    detectDefaultDeviceName(),
+  );
+  const [isPortrait, setIsPortrait] = useState<boolean>(getIsPortrait);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [peekTarget, setPeekTarget] = useState<PeekState | null>(null);
+  const [toggleStates, setToggleStates] = useState<
+    Record<string, ToggleVisualState>
+  >({});
+  const [momentaryFlashId, setMomentaryFlashId] = useState<string | null>(null);
+
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const swipeConsumedRef = useRef<boolean>(false);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressConsumedRef = useRef<boolean>(false);
+  const lastProcessedFeedbackRef = useRef<Record<string, number>>({});
+  const flashTimerRef = useRef<number | null>(null);
+
+  const fullscreenSupported = useMemo(() => canUseFullscreen(), []);
+
+  useEffect(() => {
+    if (hostAddress && !hostInput) {
+      setHostInput(hostAddress);
+    }
+  }, [hostAddress, hostInput]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setFeedbackTick(Date.now());
+    }, 350);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const updateOrientation = () => {
+      setIsPortrait(getIsPortrait());
+    };
+    const mql = window.matchMedia?.("(orientation: portrait)");
+    mql?.addEventListener?.("change", updateOrientation);
+    window.addEventListener("resize", updateOrientation);
+    return () => {
+      mql?.removeEventListener?.("change", updateOrientation);
+      window.removeEventListener("resize", updateOrientation);
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleFsChange = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element };
+      setIsFullscreen(
+        Boolean(document.fullscreenElement || doc.webkitFullscreenElement),
+      );
+    };
+    document.addEventListener("fullscreenchange", handleFsChange);
+    document.addEventListener("webkitfullscreenchange", handleFsChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", handleFsChange);
+      document.removeEventListener("webkitfullscreenchange", handleFsChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!peekTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPeekTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [peekTarget]);
+
+  const activeProfile = useMemo(() => {
+    if (!config || config.profiles.length === 0) return null;
+    return (
+      config.profiles.find((p) => p.id === config.active_profile_id) ??
+      config.profiles[0]
+    );
+  }, [config]);
+
+  const activePageIndex = useMemo(() => {
+    if (!activeProfile || activeProfile.pages.length === 0) return -1;
+    const idx = activeProfile.pages.findIndex((pg) => pg.id === selectedPageId);
+    return idx >= 0 ? idx : 0;
+  }, [activeProfile, selectedPageId]);
+
+  const activePage =
+    activeProfile && activePageIndex >= 0
+      ? activeProfile.pages[activePageIndex]
+      : null;
+
+  const actionsById = useMemo(() => {
+    const map = new Map<string, ActionConfig>();
+    for (const action of config?.actions ?? []) {
+      map.set(action.id, action);
+    }
+    return map;
+  }, [config]);
+
+  const activeFolderChain = useMemo(() => {
+    if (!activePage) return [];
+    const rawStack = folderStackByPage[activePage.id] ?? [];
+    const chain: Array<{ action: ActionConfig; label: string }> = [];
+    let parentButtons = activePage.buttons;
+    for (const folderActionId of rawStack) {
+      const action = actionsById.get(folderActionId);
+      if (!action || action.type !== "folder" || !action.enabled) break;
+      const parentBtn = parentButtons.find((b) => b.action_id === folderActionId);
+      chain.push({
+        action,
+        label: parentBtn?.label ?? action.name ?? "Folder",
+      });
+      parentButtons = action.parameters.buttons ?? [];
+    }
+    return chain;
+  }, [activePage, actionsById, folderStackByPage]);
+
+  const activeFolder =
+    activeFolderChain.length > 0
+      ? activeFolderChain[activeFolderChain.length - 1]
+      : null;
+
+  const activeSurface = useMemo(() => {
+    if (!activePage) return null;
+    if (activeFolder) {
+      return {
+        isFolder: true as const,
+        name: activeFolder.label,
+        grid: activeFolder.action.parameters.grid ?? activePage.grid,
+        buttons: activeFolder.action.parameters.buttons ?? [],
+      };
+    }
+    return {
+      isFolder: false as const,
+      name: activePage.name,
+      grid: activePage.grid,
+      buttons: activePage.buttons,
+    };
+  }, [activeFolder, activePage]);
+
+  const shouldTranspose = useMemo(() => {
+    if (!activeSurface) return false;
+    const { columns, rows } = activeSurface.grid;
+    if (columns === rows) return false;
+    return (isPortrait && columns > rows) || (!isPortrait && rows > columns);
+  }, [activeSurface, isPortrait]);
+
+  const shouldReflowLandscape = useMemo(() => {
+    if (!activeSurface || isPortrait) return false;
+    return activeSurface.grid.rows > 2;
+  }, [activeSurface, isPortrait]);
+
+  const gridDimensions = useMemo(() => {
+    if (!activeSurface) {
+      return {
+        landscapeCols: 5,
+        landscapeRows: 2,
+        portraitCols: 3,
+        portraitRows: 3,
+        effectiveCols: 3,
+        effectiveRows: 3,
+      };
+    }
+    const { columns, rows } = activeSurface.grid;
+    const portraitCols = Math.min(columns, rows);
+    const portraitRows = Math.max(columns, rows);
+
+    let landscapeCols = Math.max(columns, rows);
+    let landscapeRows = Math.min(columns, rows);
+    if (rows > 2) {
+      const folderButtons = activeSurface.isFolder
+        ? activeSurface.buttons.filter((b) => !(b.row === 0 && b.col === 0))
+        : activeSurface.buttons;
+      const count = folderButtons.length + (activeSurface.isFolder ? 1 : 0);
+      if (count <= 4) {
+        landscapeCols = Math.max(4, count);
+        landscapeRows = 1;
+      } else if (count <= 10) {
+        landscapeCols = 5;
+        landscapeRows = 2;
+      } else {
+        landscapeCols = Math.ceil(count / 2);
+        landscapeRows = 2;
+      }
+    }
+
+    return {
+      landscapeCols,
+      landscapeRows,
+      portraitCols,
+      portraitRows,
+      effectiveCols: isPortrait ? portraitCols : landscapeCols,
+      effectiveRows: isPortrait ? portraitRows : landscapeRows,
+    };
+  }, [activeSurface, isPortrait]);
+
+  const gridSlots = useMemo(() => {
+    if (!activeSurface) return [];
+    const slots: Array<{
+      row: number;
+      col: number;
+      button: ButtonItem | null;
+      isFolderBack?: boolean;
+    }> = [];
+
+    const makeBackButton = (): ButtonItem => ({
+      id: FOLDER_BACK_BUTTON_ID,
+      label: "Back",
+      icon: "arrow-left",
+      color: "#8E8E93",
+      row: 0,
+      col: 0,
+      action_id: null,
+    });
+
+    if (shouldReflowLandscape) {
+      const eligible = activeSurface.isFolder
+        ? activeSurface.buttons.filter((b) => !(b.row === 0 && b.col === 0))
+        : activeSurface.buttons;
+      const sorted = [...eligible].sort(
+        (a, b) => a.row - b.row || a.col - b.col,
+      );
+      let idx = 0;
+      for (let row = 0; row < gridDimensions.effectiveRows; row += 1) {
+        for (let col = 0; col < gridDimensions.effectiveCols; col += 1) {
+          if (activeSurface.isFolder && row === 0 && col === 0) {
+            slots.push({
+              row,
+              col,
+              button: makeBackButton(),
+              isFolderBack: true,
+            });
+          } else {
+            slots.push({
+              row,
+              col,
+              button: sorted[idx] ?? null,
+            });
+            idx += 1;
+          }
+        }
+      }
+      return slots;
+    }
+
+    const byVisualCell = new Map<string, ButtonItem>();
+    for (const btn of activeSurface.buttons) {
+      if (activeSurface.isFolder && btn.row === 0 && btn.col === 0) {
+        continue;
+      }
+      const vRow = shouldTranspose ? btn.col : btn.row;
+      const vCol = shouldTranspose ? btn.row : btn.col;
+      byVisualCell.set(`${vRow}:${vCol}`, btn);
+    }
+    for (let row = 0; row < gridDimensions.effectiveRows; row += 1) {
+      for (let col = 0; col < gridDimensions.effectiveCols; col += 1) {
+        if (activeSurface.isFolder && row === 0 && col === 0) {
+          slots.push({
+            row,
+            col,
+            button: makeBackButton(),
+            isFolderBack: true,
+          });
+        } else {
+          slots.push({
+            row,
+            col,
+            button: byVisualCell.get(`${row}:${col}`) ?? null,
+          });
+        }
+      }
+    }
+    return slots;
+  }, [
+    activeSurface,
+    gridDimensions.effectiveCols,
+    gridDimensions.effectiveRows,
+    shouldReflowLandscape,
+    shouldTranspose,
+  ]);
+
+  const latestErrorFeedback = useMemo(() => {
+    let latest: { message: string; updatedAt: number } | null = null;
+    for (const fb of Object.values(buttonFeedback)) {
+      if (
+        (fb.status === "failed" || fb.status === "rejected") &&
+        feedbackTick - fb.updatedAt < 4000 &&
+        (!latest || fb.updatedAt > latest.updatedAt)
+      ) {
+        latest = { message: fb.message, updatedAt: fb.updatedAt };
+      }
+    }
+    return latest;
+  }, [buttonFeedback, feedbackTick]);
+
+  const clearLongPressTimer = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressOriginRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearLongPressTimer();
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+    };
+  }, [clearLongPressTimer]);
+
+  // Sync real Windows microphone mute state from HOST_STATE on load / reconnect / remote change.
+  useEffect(() => {
+    if (hostMicMuted === null || !config) return;
+    const nextMicState: ToggleVisualState = hostMicMuted ? "muted" : "on";
+    setToggleStates((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      const allButtons = [
+        ...config.profiles.flatMap((p) => p.pages.flatMap((pg) => pg.buttons)),
+        ...config.actions
+          .filter((a) => a.type === "folder")
+          .flatMap((a) => a.parameters.buttons ?? []),
+      ];
+      for (const btn of allButtons) {
+        const action = btn.action_id ? actionsById.get(btn.action_id) : undefined;
+        if (
+          getStatefulControlKind(action) === "mic_mute" &&
+          next[btn.id] !== nextMicState
+        ) {
+          next[btn.id] = nextMicState;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [actionsById, config, hostMicMuted]);
+
+  // Sync stateful toggle keys (mic_mute, mute_toggle, media_play_pause) from ACTION_RESULT.
+  useEffect(() => {
+    if (!config) return;
+    const buttonsById = new Map<string, ButtonItem>();
+    for (const profile of config.profiles) {
+      for (const page of profile.pages) {
+        for (const btn of page.buttons) {
+          buttonsById.set(btn.id, btn);
+        }
+      }
+    }
+    for (const action of config.actions) {
+      if (action.type === "folder") {
+        for (const btn of action.parameters.buttons ?? []) {
+          buttonsById.set(btn.id, btn);
+        }
+      }
+    }
+
+    for (const [buttonId, fb] of Object.entries(buttonFeedback)) {
+      if (fb.status !== "succeeded") continue;
+      if (lastProcessedFeedbackRef.current[buttonId] === fb.updatedAt) continue;
+      lastProcessedFeedbackRef.current[buttonId] = fb.updatedAt;
+
+      const btn = buttonsById.get(buttonId);
+      const action = btn?.action_id ? actionsById.get(btn.action_id) : undefined;
+      const ctrlKind = getStatefulControlKind(action);
+      if (!ctrlKind) continue;
+
+      setToggleStates((prev) => {
+        if (ctrlKind === "mic_mute") {
+          const msg = fb.message.toLowerCase();
+          const nextState: ToggleVisualState = msg.includes("unmuted")
+            ? "on"
+            : msg.includes("muted")
+              ? "muted"
+              : prev[buttonId] === "muted"
+                ? "on"
+                : "muted";
+          return { ...prev, [buttonId]: nextState };
+        }
+        if (ctrlKind === "mute_toggle") {
+          const nextState: ToggleVisualState =
+            prev[buttonId] === "muted" ? "off" : "muted";
+          return { ...prev, [buttonId]: nextState };
+        }
+        // media_play_pause
+        const nextState: ToggleVisualState =
+          prev[buttonId] === "on" ? "off" : "on";
+        return { ...prev, [buttonId]: nextState };
+      });
+    }
+  }, [actionsById, buttonFeedback, config]);
+
+  const setPage = useCallback(
+    (index: number, explicitDir?: number) => {
+      if (!activeProfile || activeProfile.pages.length <= 1) return;
+      const count = activeProfile.pages.length;
+      const wrapped = ((index % count) + count) % count;
+      const nextPage = activeProfile.pages[wrapped];
+      if (!nextPage || nextPage.id === activePage?.id) return;
+      setDir(explicitDir ?? (wrapped > activePageIndex ? 1 : -1));
+      setEnterKey((k) => k + 1);
+      setSelectedPageId(nextPage.id);
+    },
+    [activePage?.id, activePageIndex, activeProfile],
+  );
+
+  useEffect(() => {
+    if (pairingState !== "paired") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (peekTarget) return;
+      if (e.key === "ArrowRight") setPage(activePageIndex + 1, 1);
+      if (e.key === "ArrowLeft") setPage(activePageIndex - 1, -1);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activePageIndex, pairingState, peekTarget, setPage]);
+
+  const popFolder = useCallback(() => {
+    if (!activePage) return;
+    navigator.vibrate?.(8);
+    wakeLock.ensureFromGesture();
+    setDir(-1);
+    setEnterKey((k) => k + 1);
+    setFolderStackByPage((prev) => {
+      const current = prev[activePage.id] ?? [];
+      if (current.length === 0) return prev;
+      return {
+        ...prev,
+        [activePage.id]: current.slice(0, -1),
+      };
+    });
+  }, [activePage, wakeLock]);
+
+  const pushFolder = useCallback(
+    (folderActionId: string) => {
+      if (!activePage) return;
+      setDir(1);
+      setEnterKey((k) => k + 1);
+      setFolderStackByPage((prev) => {
+        const validIds = activeFolderChain.map((item) => item.action.id);
+        return {
+          ...prev,
+          [activePage.id]: [...validIds, folderActionId],
+        };
+      });
+    },
+    [activeFolderChain, activePage],
+  );
+
+  const handleTileExecute = useCallback(
+    (button: ButtonItem) => {
+      navigator.vibrate?.(8);
+      wakeLock.ensureFromGesture();
+      const action = button.action_id
+        ? actionsById.get(button.action_id)
+        : undefined;
+      if (action?.type === "folder" && action.enabled) {
+        pushFolder(action.id);
+        return;
+      }
+      if (!getStatefulControlKind(action)) {
+        setMomentaryFlashId(button.id);
+        if (flashTimerRef.current !== null) {
+          window.clearTimeout(flashTimerRef.current);
+        }
+        flashTimerRef.current = window.setTimeout(() => {
+          setMomentaryFlashId((cur) => (cur === button.id ? null : cur));
+        }, 220);
+      }
+      if (connectionState !== "connected") {
+        reconnectNow();
+        return;
+      }
+      if (!button.action_id) return;
+      triggerAction(button.id, button.action_id);
+    },
+    [actionsById, connectionState, pushFolder, reconnectNow, triggerAction, wakeLock],
+  );
+
+  const beginSwipe = (x: number, y: number) => {
+    swipeStartRef.current = { x, y };
+    swipeConsumedRef.current = false;
+  };
+
+  const finishSwipe = (x: number, y: number) => {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start || !activeProfile || activeProfile.pages.length <= 1) return;
+    const dx = x - start.x;
+    const dy = y - start.y;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      swipeConsumedRef.current = true;
+      const d = dx < 0 ? 1 : -1;
+      setPage(activePageIndex + d, d);
+    }
+  };
+
+  const startKeyLongPress = (
+    button: ButtonItem,
+    clientX: number,
+    clientY: number,
+  ) => {
+    clearLongPressTimer();
+    longPressConsumedRef.current = false;
+    longPressOriginRef.current = { x: clientX, y: clientY };
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressConsumedRef.current = true;
+      longPressTimerRef.current = null;
+      navigator.vibrate?.(15);
+      const action = button.action_id
+        ? actionsById.get(button.action_id)
+        : undefined;
+      setPeekTarget({ button, action });
+    }, 500);
+  };
+
+  const checkKeyMoveCancel = (clientX: number, clientY: number) => {
+    const origin = longPressOriginRef.current;
+    if (!origin) return;
+    if (Math.hypot(clientX - origin.x, clientY - origin.y) > 10) {
+      clearLongPressTimer();
+    }
+  };
+
+  const handleToggleFullscreen = async () => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const docEl = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    try {
+      if (document.fullscreenElement || doc.webkitFullscreenElement) {
+        if (document.exitFullscreen) {
+          await document.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
+        }
+      } else if (docEl.requestFullscreen) {
+        await docEl.requestFullscreen();
+      } else if (docEl.webkitRequestFullscreen) {
+        await docEl.webkitRequestFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen denials on restricted browsers.
+    }
+  };
+
+  const handleHostInputChange = (value: string) => {
+    setHostInput(value);
+    const parsed = parseHostInput(value);
+    if (parsed?.pin) {
+      setPinInput(parsed.pin);
+    }
+  };
+
+  const handlePasteQrUrl = async () => {
+    try {
+      const text = await navigator.clipboard?.readText();
+      if (text) {
+        handleHostInputChange(text.trim());
+      }
+    } catch {
+      // Clipboard read may be denied by OS/browser policy.
+    }
+  };
+
+  const handlePairSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    submitPinPairing(
+      pinInput,
+      deviceNameInput,
+      isNativeShell ? hostInput : undefined,
+    );
+  };
+
+  const showInstallHint = !isStandaloneDisplay() && !isNativeShell;
+  const headerTitle =
+    pairingState === "paired"
+      ? (activeFolder?.label ??
+          activePage?.name ??
+          activeProfile?.name ??
+          "PocketDeck")
+      : "PocketDeck";
+  const headerSubtitle =
+    pairingState === "paired" && activeProfile
+      ? activeFolder && activePage
+        ? `${activeProfile.name} · ${activePage.name}`
+        : activeProfile.name
+      : null;
+
+  return (
+    <div className="app">
+      <header className="header">
+        <div className="title-wrap">
+          <h1
+            className="title"
+            style={{ "--dir": dir } as CSSProperties}
+            aria-live="polite"
+          >
+            <span
+              key={
+                activeFolder?.action.id ?? activePage?.id ?? pairingState
+              }
+            >
+              {headerTitle}
+            </span>
+          </h1>
+          {headerSubtitle && (
+            <span className="profile-subtle">{headerSubtitle}</span>
+          )}
+        </div>
+
+        {connectionState !== "connected" && (
+          <button
+            type="button"
+            className="offline"
+            role="status"
+            onClick={() => {
+              if (connectionState === "disconnected") reconnectNow();
+            }}
+          >
+            <HeaderIcon kind="wifi-off" />
+            {connectionState === "disconnected"
+              ? "Disconnected"
+              : "Reconnecting…"}
+          </button>
+        )}
+
+        {isNativeShell &&
+          pairingState === "paired" &&
+          connectionState !== "connected" && (
+            <button
+              type="button"
+              className="pair-inline-btn"
+              onClick={switchHostConnection}
+              title="Change Windows host IP or re-pair"
+            >
+              Switch Host
+            </button>
+          )}
+
+        {pairingState === "paired" && (
+          <>
+            <button
+              type="button"
+              className="ctl"
+              aria-pressed={wakeLock.active}
+              disabled={!wakeLock.supported}
+              aria-label="Keep screen awake"
+              title={
+                !wakeLock.supported
+                  ? "Wake lock unavailable"
+                  : wakeLock.active
+                    ? wakeLock.mode === "video"
+                      ? "Screen kept awake (LAN video)"
+                      : "Keep awake active"
+                    : "Keep screen awake"
+              }
+              onClick={() => {
+                if (
+                  wakeLock.supported &&
+                  wakeLock.enabled &&
+                  connectionState === "connected" &&
+                  !wakeLock.active
+                ) {
+                  void wakeLock.retry();
+                  return;
+                }
+                void wakeLock.toggle();
+              }}
+            >
+              <HeaderIcon kind={wakeLock.active ? "sun" : "sun-dim"} />
+            </button>
+
+            {fullscreenSupported && (
+              <button
+                type="button"
+                className="ctl"
+                aria-pressed={isFullscreen}
+                aria-label="Fullscreen"
+                title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+                onClick={() => void handleToggleFullscreen()}
+              >
+                <HeaderIcon kind={isFullscreen ? "min" : "max"} />
+              </button>
+            )}
+          </>
+        )}
+      </header>
+
+      {pairingState !== "paired" ? (
+        <section className="pair-gate" aria-label="Device Pairing">
+          <div className="pair-card">
+            <h2>
+              {pairingState === "pairing"
+                ? "Pairing Device…"
+                : pairingState === "checking"
+                  ? "Verifying Device…"
+                  : "Pair with PocketDeck"}
+            </h2>
+            <p className="pair-subtitle">
+              {pairingState === "needs_pin"
+                ? "Enter the 6-digit PIN shown on PocketDeck Studio, or scan the QR code with your camera."
+                : "Establishing an authenticated session with your Windows host…"}
+            </p>
+
+            {pairingError && (
+              <div className="pair-error" role="alert">
+                {pairingError}
+              </div>
+            )}
+
+            {pairingState === "needs_pin" ? (
+              <form className="pair-form" onSubmit={handlePairSubmit}>
+                {isNativeShell && (
+                  <label className="pair-field">
+                    <span className="pair-field-head">
+                      <span>Host Address (IP, .local, or QR URL)</span>
+                      <button
+                        type="button"
+                        className="pair-inline-btn"
+                        onClick={() => void handlePasteQrUrl()}
+                      >
+                        Paste QR URL
+                      </button>
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="url"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      value={hostInput}
+                      onChange={(e) => handleHostInputChange(e.target.value)}
+                      placeholder="192.168.1.50:9420"
+                      required
+                    />
+                  </label>
+                )}
+
+                <label className="pair-field">
+                  <span>6-Digit PIN</span>
+                  <input
+                    type="text"
+                    className="pair-pin-input"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    value={pinInput}
+                    onChange={(e) =>
+                      setPinInput(e.target.value.replace(/\D/g, "").slice(0, 6))
+                    }
+                    placeholder="000000"
+                    required
+                  />
+                </label>
+
+                <label className="pair-field">
+                  <span>Device Name</span>
+                  <input
+                    type="text"
+                    maxLength={64}
+                    value={deviceNameInput}
+                    onChange={(e) => setDeviceNameInput(e.target.value)}
+                    placeholder="iPhone"
+                  />
+                </label>
+
+                <button
+                  type="submit"
+                  className="pair-submit-btn"
+                  disabled={pinInput.length !== 6}
+                >
+                  Pair Device
+                </button>
+              </form>
+            ) : isNativeShell ? (
+              <button
+                type="button"
+                className="pair-secondary-btn"
+                onClick={switchHostConnection}
+              >
+                Change Host / Re-pair
+              </button>
+            ) : null}
+
+            {showInstallHint && (
+              <p className="pair-install-tip">
+                Tip: In iOS Safari, tap Share → Add to Home Screen for a
+                full-screen deck. Enter the 6-digit PIN once inside the Home Screen
+                app to authorize it.
+              </p>
+            )}
+          </div>
+        </section>
+      ) : (
+        <>
+          <main
+            className="stage"
+            onTouchStart={(e: ReactTouchEvent<HTMLElement>) => {
+              const t = e.touches[0];
+              if (t) beginSwipe(t.clientX, t.clientY);
+            }}
+            onTouchEnd={(e: ReactTouchEvent<HTMLElement>) => {
+              const t = e.changedTouches[0];
+              if (t) finishSwipe(t.clientX, t.clientY);
+            }}
+            onTouchCancel={() => {
+              swipeStartRef.current = null;
+            }}
+            onPointerDown={(e: ReactPointerEvent<HTMLElement>) => {
+              if (e.pointerType === "mouse") beginSwipe(e.clientX, e.clientY);
+            }}
+            onPointerUp={(e: ReactPointerEvent<HTMLElement>) => {
+              if (e.pointerType === "mouse") finishSwipe(e.clientX, e.clientY);
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {activePage && activeSurface ? (
+              <div className="tray">
+                <div
+                  key={`${activePage.id}-${activeFolder?.action.id ?? "root"}-${enterKey}`}
+                  className="grid enter"
+                  role="group"
+                  aria-label={`${activeSurface.name} keys`}
+                  style={
+                    {
+                      "--dir": dir,
+                      "--cols-landscape": gridDimensions.landscapeCols,
+                      "--rows-landscape": gridDimensions.landscapeRows,
+                      "--cols-portrait": gridDimensions.portraitCols,
+                      "--rows-portrait": gridDimensions.portraitRows,
+                    } as CSSProperties
+                  }
+                >
+                  {gridSlots.map(({ row, col, button, isFolderBack }, index) => {
+                    if (!button) {
+                      return (
+                        <div
+                          key={`empty-${row}-${col}`}
+                          className="key-empty"
+                          style={{ "--i": index } as CSSProperties}
+                          aria-hidden="true"
+                        />
+                      );
+                    }
+
+                    if (isFolderBack) {
+                      return (
+                        <button
+                          key={button.id}
+                          type="button"
+                          className="key"
+                          style={
+                            {
+                              "--i": index,
+                              "--c": button.color || "#8e8e93",
+                            } as CSSProperties
+                          }
+                          title="Back"
+                          aria-label="Back to parent grid"
+                          onClick={() => {
+                            if (swipeConsumedRef.current) {
+                              swipeConsumedRef.current = false;
+                              return;
+                            }
+                            popFolder();
+                          }}
+                        >
+                          <DeckIcon name={button.icon} size={32} />
+                          <span className="label">{button.label}</span>
+                        </button>
+                      );
+                    }
+
+                    const action = button.action_id
+                      ? actionsById.get(button.action_id)
+                      : undefined;
+                    const isLocalFolder = action?.type === "folder";
+                    const disabled = isLocalFolder
+                      ? !action?.enabled
+                      : connectionState !== "connected" ||
+                        !action ||
+                        !action.enabled;
+
+                    const recentFeedback = buttonFeedback[button.id];
+                    const showFeedback =
+                      recentFeedback &&
+                      (recentFeedback.status === "pending" ||
+                        feedbackTick - recentFeedback.updatedAt < 900);
+                    const visualStatus = showFeedback
+                      ? recentFeedback.status
+                      : undefined;
+
+                    const ctrlKind = getStatefulControlKind(action);
+                    const obsTileState = resolveObsTileState(
+                      action,
+                      buttonStates[button.id],
+                      obsState,
+                    );
+                    const isStateful =
+                      ctrlKind !== null || obsTileState !== null;
+                    const toggleState: ToggleVisualState =
+                      toggleStates[button.id] ??
+                      (ctrlKind === "mic_mute"
+                        ? hostMicMuted === true
+                          ? "muted"
+                          : "on"
+                        : "off");
+                    const isFlashing =
+                      momentaryFlashId === button.id ||
+                      visualStatus === "pending";
+
+                    let stateClass = "";
+                    if (
+                      visualStatus === "failed" ||
+                      visualStatus === "rejected"
+                    ) {
+                      stateClass = " is-muted";
+                    } else if (obsTileState !== null) {
+                      if (obsTileState === "live") {
+                        stateClass = " is-live";
+                      } else if (obsTileState === "muted") {
+                        stateClass = " is-muted";
+                      } else if (obsTileState === "active") {
+                        stateClass = " is-on";
+                      }
+                      if (isFlashing) {
+                        stateClass += " flash";
+                      }
+                    } else if (isStateful) {
+                      if (toggleState === "muted") {
+                        stateClass = " is-muted";
+                      } else if (toggleState === "on") {
+                        stateClass = " is-on";
+                      }
+                      if (isFlashing) {
+                        stateClass += " flash";
+                      }
+                    } else {
+                      if (isFlashing) {
+                        stateClass = " flash";
+                      } else if (visualStatus === "succeeded") {
+                        stateClass = " is-succeeded";
+                      }
+                    }
+
+                    const cls = `key${stateClass}`;
+                    const keyStyle: CSSProperties = {
+                      "--i": index,
+                      "--c": button.color || "#8e8e93",
+                      ...(obsTileState === "live"
+                        ? { "--dot": "#ff453a" }
+                        : isStateful && button.color
+                          ? { "--dot": button.color }
+                          : {}),
+                    } as CSSProperties;
+                    const showStatusDot =
+                      obsTileState === "live" ||
+                      obsTileState === "active" ||
+                      (ctrlKind !== null && toggleState === "on");
+
+                    const displayLabel =
+                      ctrlKind === "mic_mute" && toggleState === "muted"
+                        ? "Mic Muted"
+                        : ctrlKind === "mute_toggle" && toggleState === "muted"
+                          ? "Muted"
+                          : action?.type === "obs_toggle_mute" &&
+                              obsTileState === "muted"
+                            ? `${button.label} (Muted)`
+                            : button.label;
+
+                    return (
+                      <button
+                        key={button.id}
+                        type="button"
+                        className={cls}
+                        style={keyStyle}
+                        aria-pressed={
+                          obsTileState !== null
+                            ? obsTileState !== "idle"
+                            : isStateful
+                              ? toggleState !== "off"
+                              : undefined
+                        }
+                        disabled={
+                          isLocalFolder
+                            ? !action?.enabled
+                            : connectionState === "connected" &&
+                              (!action || !action.enabled)
+                        }
+                        aria-disabled={disabled}
+                        title={displayLabel}
+                        onPointerDown={(e) => {
+                          if (e.button !== 0 && e.pointerType === "mouse") {
+                            return;
+                          }
+                          startKeyLongPress(button, e.clientX, e.clientY);
+                        }}
+                        onPointerMove={(e) =>
+                          checkKeyMoveCancel(e.clientX, e.clientY)
+                        }
+                        onPointerUp={() => clearLongPressTimer()}
+                        onPointerCancel={() => clearLongPressTimer()}
+                        onClick={() => {
+                          if (longPressConsumedRef.current) {
+                            longPressConsumedRef.current = false;
+                            return;
+                          }
+                          if (swipeConsumedRef.current) {
+                            swipeConsumedRef.current = false;
+                            return;
+                          }
+                          handleTileExecute(button);
+                        }}
+                      >
+                        {showStatusDot && (
+                          <span className="key-dot" aria-hidden="true" />
+                        )}
+                        <DeckIcon name={button.icon} size={32} />
+                        <span className="label">{displayLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <section className="deck-empty-state">
+                <p>
+                  {connectionState === "connected"
+                    ? "Waiting for host deck configuration…"
+                    : "Connecting to PocketDeck host…"}
+                </p>
+              </section>
+            )}
+            <p className="sr-only">Swipe left or right to change pages.</p>
+          </main>
+
+          {activeProfile && activeProfile.pages.length > 0 && (
+            <nav className="pager" aria-label="Key pages">
+              <div className="dots">
+                {activeProfile.pages.map((page, index) => {
+                  const isCurrent = activePage?.id === page.id;
+                  return (
+                    <button
+                      key={page.id}
+                      type="button"
+                      aria-label={`${page.name} page`}
+                      aria-current={isCurrent ? "true" : undefined}
+                      title={page.name}
+                      onClick={() =>
+                        setPage(index, index > activePageIndex ? 1 : -1)
+                      }
+                    >
+                      <i />
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
+          )}
+
+          {latestErrorFeedback && (
+            <div className="action-error-toast" role="status">
+              {latestErrorFeedback.message}
+            </div>
+          )}
+        </>
+      )}
+
+      {peekTarget && (
+        <div
+          className="peek-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Action details for ${peekTarget.button.label}`}
+          onClick={() => setPeekTarget(null)}
+        >
+          <div className="peek-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="peek-header">
+              <span
+                className="peek-icon"
+                style={
+                  peekTarget.button.color
+                    ? {
+                        color: peekTarget.button.color,
+                        borderColor: peekTarget.button.color,
+                      }
+                    : undefined
+                }
+              >
+                <DeckIcon name={peekTarget.button.icon} size={28} />
+              </span>
+              <div className="peek-titles">
+                <strong>{peekTarget.button.label}</strong>
+                <span>{formatActionTypeLabel(peekTarget.action)}</span>
+              </div>
+              <span
+                className="peek-status-tag"
+                data-enabled={peekTarget.action?.enabled ? "true" : "false"}
+              >
+                {!peekTarget.action
+                  ? "Unassigned"
+                  : peekTarget.action.enabled
+                    ? "Enabled"
+                    : "Disabled"}
+              </span>
+            </div>
+
+            <div className="peek-target-box">
+              <span className="peek-target-label">
+                {peekTarget.action?.name || "Configured Target"}
+              </span>
+              <code className="peek-target-value">
+                {formatActionTargetSummary(peekTarget.action)}
+              </code>
+            </div>
+
+            <div className="peek-actions">
+              {peekTarget.action?.enabled && (
+                <button
+                  type="button"
+                  className="peek-run-btn"
+                  onClick={() => {
+                    const targetBtn = peekTarget.button;
+                    setPeekTarget(null);
+                    handleTileExecute(targetBtn);
+                  }}
+                >
+                  {peekTarget.action.type === "folder"
+                    ? "Open Folder"
+                    : "Trigger Now"}
+                </button>
+              )}
+              <button
+                type="button"
+                className="peek-close-btn"
+                onClick={() => setPeekTarget(null)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
