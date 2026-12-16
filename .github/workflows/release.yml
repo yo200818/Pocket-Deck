@@ -272,7 +272,10 @@ jobs:
           npm --workspace=apps/client run tauri -- android init --ci
           npm --workspace=apps/client run android:prepare
 
-      - name: Configure optional Android release keystore
+      - name: Build Android release APK
+        run: npm --workspace=apps/client run tauri -- android build --apk
+
+      - name: Align, sign, verify, and stage Android APK
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -280,38 +283,46 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
-            KEYSTORE_FILE="${GITHUB_WORKSPACE}/apps/client/src-tauri/gen/android/release.keystore"
-            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
-            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=%s\n' \
-              "${ANDROID_KEYSTORE_PASSWORD}" \
-              "${ANDROID_KEY_PASSWORD}" \
-              "${ANDROID_KEY_ALIAS}" \
-              "${KEYSTORE_FILE}" > "${GITHUB_WORKSPACE}/apps/client/src-tauri/gen/android/keystore.properties"
-            echo "Configured Android release signing keystore."
-          else
-            echo "::notice::ANDROID_KEYSTORE_BASE64 is not set; building unsigned release APK."
-          fi
-
-      - name: Build Android release APK
-        run: npm --workspace=apps/client run tauri -- android build --apk
-
-      - name: Stage Android APK artifact
-        shell: bash
-        env:
-          VERSION: ${{ needs.build-frontend.outputs.version }}
-        run: |
+          set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/release-android"
-          mkdir -p "${OUT_DIR}"
-          APK_PATH="$(find apps/client/src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
-          if [[ -z "${APK_PATH}" ]]; then
+          WORK_DIR="${RUNNER_TEMP}/android-signing"
+          mkdir -p "${OUT_DIR}" "${WORK_DIR}"
+
+          UNSIGNED_APK="$(find apps/client/src-tauri/gen/android/app/build/outputs/apk -type f -name '*release-unsigned.apk' -print -quit)"
+          if [[ -z "${UNSIGNED_APK}" ]]; then
+            UNSIGNED_APK="$(find apps/client/src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -print -quit)"
+          fi
+          if [[ -z "${UNSIGNED_APK}" ]]; then
             echo "No APK generated!"
             exit 1
           fi
-          if [[ "${APK_PATH}" == *"-unsigned.apk" ]]; then
-            cp "${APK_PATH}" "${OUT_DIR}/PocketDeck-${VERSION}-android-universal-unsigned.apk"
+          UNSIGNED_APK="$(realpath "${UNSIGNED_APK}")"
+          echo "Located unsigned release APK: ${UNSIGNED_APK}"
+
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            if [[ -z "${ANDROID_KEYSTORE_PASSWORD:-}" || -z "${ANDROID_KEY_ALIAS:-}" || -z "${ANDROID_KEY_PASSWORD:-}" ]]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set, but one or more signing secrets (ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are missing."
+              exit 1
+            fi
+
+            cd "${WORK_DIR}"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > keystore.jks
+            trap 'rm -f "${WORK_DIR}/keystore.jks" "${WORK_DIR}/aligned.apk"' EXIT
+
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -f -p 4 "${UNSIGNED_APK}" aligned.apk
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+              --ks keystore.jks \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --out PocketDeck-android-universal.apk \
+              aligned.apk
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose PocketDeck-android-universal.apk
+
+            mv PocketDeck-android-universal.apk "${OUT_DIR}/PocketDeck-android-universal.apk"
           else
-            cp "${APK_PATH}" "${OUT_DIR}/PocketDeck-${VERSION}-android-universal.apk"
+            echo "::notice::ANDROID_KEYSTORE_BASE64 is not set; staging unsigned release APK."
+            cp "${UNSIGNED_APK}" "${OUT_DIR}/PocketDeck-android-universal-unsigned.apk"
           fi
 
       - name: Upload Android release artifacts
