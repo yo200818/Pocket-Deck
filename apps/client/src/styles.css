@@ -754,6 +754,17 @@ button {
   color: var(--text-2);
 }
 
+.pair-status {
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
 .pair-error {
   padding: 10px 12px;
   border-radius: 14px;

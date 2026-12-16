@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -543,7 +544,39 @@ fn build_router(runtime: Arc<ServerRuntime>) -> Router {
         .route("/deck/{*path}", get(serve_deck_asset))
         .route("/ws", get(ws_handler))
         .route("/api/health", get(health_handler))
+        .layer(middleware::from_fn(permissive_cors_layer))
         .with_state(runtime)
+}
+
+async fn permissive_cors_layer(req: Request, next: Next) -> Response {
+    if req.method() == Method::OPTIONS {
+        return Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
+            .header(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, OPTIONS"),
+            )
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"))
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response());
+    }
+
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("*"),
+    );
+    response
 }
 
 async fn health_handler(State(runtime): State<Arc<ServerRuntime>>) -> impl IntoResponse {
@@ -1689,5 +1722,101 @@ mod tests {
         assert_eq!(state_of("btn-rec"), Some(ButtonVisualState::Idle));
         assert_eq!(state_of("btn-scene"), Some(ButtonVisualState::Active));
         assert_eq!(state_of("btn-obs-mic"), Some(ButtonVisualState::Muted));
+    }
+
+    #[tokio::test]
+    async fn websocket_accepts_tauri_origins_and_pairs_cleanly() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let (runtime, cfg_path, dev_path, obs_path) = test_runtime("tauri-origin-ws");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let bound_addr = listener.local_addr().expect("local addr");
+
+        let rt_clone = Arc::clone(&runtime);
+        let server_task = tokio::spawn(async move {
+            rt_clone.serve_listener(listener, false).await;
+        });
+
+        for _ in 0..40 {
+            if runtime.snapshot().await.status == ServerLifecycleStatus::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let pin = runtime.pairing_info().await.expect("pairing info").pin;
+        for origin in ["http://tauri.localhost", "tauri://localhost"] {
+            let mut req = format!("ws://{bound_addr}/ws")
+                .into_client_request()
+                .expect("ws request");
+            req.headers_mut()
+                .insert("Origin", origin.parse().expect("origin header"));
+
+            let (mut ws_stream, resp) = tokio_tungstenite::connect_async(req)
+                .await
+                .expect("ws connect from tauri origin");
+            assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+            let pair_req = serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "revision": 0,
+                "message_id": format!("pair-{origin}"),
+                "type": "PAIR_REQUEST",
+                "payload": {
+                    "pin": pin,
+                    "device_name": "Android"
+                }
+            })
+            .to_string();
+            ws_stream
+                .send(WsMessage::Text(pair_req.into()))
+                .await
+                .expect("send pair");
+
+            let pair_reply = ws_stream
+                .next()
+                .await
+                .expect("pair response")
+                .expect("valid ws frame");
+            let pair_env: ProtocolEnvelope =
+                serde_json::from_str(pair_reply.to_text().expect("text")).expect("json");
+            assert_eq!(pair_env.message_type, MessageType::PairResult);
+            assert_eq!(pair_env.payload["paired"], true);
+
+            let sync_req = serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "revision": 0,
+                "message_id": format!("sync-{origin}"),
+                "type": "SYNC_CHECK",
+                "payload": { "last_revision": 0, "force_snapshot": true }
+            })
+            .to_string();
+            ws_stream
+                .send(WsMessage::Text(sync_req.into()))
+                .await
+                .expect("send sync");
+
+            let sync_reply = ws_stream
+                .next()
+                .await
+                .expect("sync response")
+                .expect("valid sync frame");
+            let sync_env: ProtocolEnvelope =
+                serde_json::from_str(sync_reply.to_text().expect("text")).expect("json");
+            assert_eq!(sync_env.message_type, MessageType::ConfigSnapshot);
+
+            let _ = ws_stream.close(None).await;
+        }
+
+        runtime.shutdown_and_wait(Duration::from_secs(2)).await;
+        server_task.await.expect("server task joined");
+
+        let _ = std::fs::remove_file(cfg_path);
+        let _ = std::fs::remove_file(dev_path);
+        let _ = std::fs::remove_file(obs_path);
     }
 }

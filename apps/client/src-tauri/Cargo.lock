@@ -2088,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "pocketdeck-client"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "tauri",
  "tauri-build",

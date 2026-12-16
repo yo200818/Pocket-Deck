@@ -239,7 +239,7 @@ jobs:
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0 ndk;28.0.12433566"
+          packages: "platform-tools platforms;android-35 platforms;android-36 build-tools;36.0.0 ndk;28.0.12433566"
 
       - name: Configure NDK environment
         shell: bash

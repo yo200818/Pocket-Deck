@@ -54,7 +54,7 @@ export function isTauriShell(): boolean {
 
 export function parseHostInput(
   raw: string,
-): { host: string; pin: string | null } | null {
+): { host: string; hostname: string; port: string; pin: string | null } | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
@@ -63,7 +63,11 @@ export function parseHostInput(
       ? trimmed
       : `http://${trimmed}`;
     const url = new URL(withScheme);
-    const hostname = url.hostname.trim();
+    const rawHostname = url.hostname.trim();
+    const hostname =
+      rawHostname.startsWith("[") && rawHostname.endsWith("]")
+        ? rawHostname.slice(1, -1)
+        : rawHostname;
     if (!hostname || /\s/.test(hostname)) {
       return null;
     }
@@ -73,10 +77,21 @@ export function parseHostInput(
       : `${hostname}:${port}`;
     const rawPin = url.searchParams.get("pin")?.trim() ?? "";
     const pin = /^\d{6}$/.test(rawPin) ? rawPin : null;
-    return { host, pin };
+    return { host, hostname, port, pin };
   } catch {
     return null;
   }
+}
+
+function formatCloseEvent(event: CloseEvent, wsUrl: string): string {
+  const reason = event.reason?.trim();
+  if (reason) {
+    return `WebSocket closed (code ${event.code}: ${reason})`;
+  }
+  if (event.code === 1006) {
+    return `Connection failed or closed abnormally (code 1006) for ${wsUrl}`;
+  }
+  return `WebSocket closed (code ${event.code})`;
 }
 
 function loadStoredHost(): string | null {
@@ -267,11 +282,26 @@ export function useDeckSocket() {
   const configRef = useRef<DeckConfig | null>(initialConfig);
   const revisionRef = useRef<number>(initialConfig?.revision ?? 0);
   const socketRef = useRef<WebSocket | null>(null);
+  const replacedSocketsRef = useRef<WeakSet<WebSocket>>(new WeakSet());
+  const serverPairingErrorRef = useRef<string | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const syncWatchdogRef = useRef<number | null>(null);
   const attemptRef = useRef<number>(0);
   const unmountedRef = useRef<boolean>(false);
   const lastResumeAtRef = useRef<number>(0);
+
+  const closeSocketSilently = useCallback((ws: WebSocket | null) => {
+    if (!ws) return;
+    replacedSocketsRef.current.add(ws);
+    if (socketRef.current === ws) {
+      socketRef.current = null;
+    }
+    try {
+      ws.close();
+    } catch {
+      // Ignore close errors on stale/replacing socket.
+    }
+  }, []);
 
   const clearReconnectTimer = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -394,19 +424,24 @@ export function useDeckSocket() {
     }
 
     setConnectionState("connecting");
+    setLastEvent(`Connecting to ${wsUrl}…`);
 
     const ws = new WebSocket(wsUrl);
     socketRef.current = ws;
 
     ws.onopen = () => {
+      if (replacedSocketsRef.current.has(ws)) {
+        return;
+      }
       if (unmountedRef.current) {
-        ws.close();
+        closeSocketSilently(ws);
         return;
       }
       attemptRef.current = 0;
       pairedOnSocketRef.current = false;
+      serverPairingErrorRef.current = null;
       setConnectionState("connected");
-      setLastEvent("Connected · authenticating...");
+      setLastEvent("Connected · sending pairing handshake…");
       sendPairHandshake();
     };
 
@@ -421,6 +456,7 @@ export function useDeckSocket() {
             if (res?.paired) {
               pairedOnSocketRef.current = true;
               pendingPinRef.current = null;
+              serverPairingErrorRef.current = null;
               if (res.device_id && res.device_token) {
                 const stored: StoredDeviceAuth = {
                   device_id: res.device_id,
@@ -439,6 +475,7 @@ export function useDeckSocket() {
               sendSyncCheck(configRef.current === null);
             } else {
               const reason = res?.message ?? "Pairing failed";
+              serverPairingErrorRef.current = reason;
               if (
                 res?.code === "invalid_token" ||
                 res?.code === "device_revoked"
@@ -554,15 +591,22 @@ export function useDeckSocket() {
           case "ERROR": {
             const err = parsed.payload as ErrorPayload;
             const msg = err?.message ?? "unknown";
+            const formatted = err?.code ? `Host error (${err.code}): ${msg}` : `Host error: ${msg}`;
             if (err?.code === "device_revoked" || err?.code === "invalid_token") {
+              serverPairingErrorRef.current = msg;
               resetAuthToNeedsPin(msg);
             } else if (err?.code === "pairing_required") {
+              serverPairingErrorRef.current = msg;
               pairedOnSocketRef.current = false;
               setPairingState("needs_pin");
               setPairingError(msg);
               setLastEvent(msg);
             } else {
-              setLastEvent(`Host error: ${msg}`);
+              if (!pairedOnSocketRef.current) {
+                serverPairingErrorRef.current = formatted;
+                setPairingError(formatted);
+              }
+              setLastEvent(formatted);
             }
             break;
           }
@@ -575,18 +619,29 @@ export function useDeckSocket() {
     };
 
     ws.onerror = () => {
-      setLastEvent("WebSocket transport error");
+      if (replacedSocketsRef.current.has(ws)) return;
+      setLastEvent(`WebSocket transport error (${wsUrl})`);
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event: CloseEvent) => {
+      if (replacedSocketsRef.current.has(ws)) {
+        return;
+      }
       if (socketRef.current === ws) {
         socketRef.current = null;
       }
+      const wasPaired = pairedOnSocketRef.current;
       pairedOnSocketRef.current = false;
       clearSyncWatchdog();
       if (unmountedRef.current) return;
 
       setConnectionState("disconnected");
+      const closeDetail = formatCloseEvent(event, wsUrl);
+      setLastEvent(`${closeDetail} · retrying…`);
+      if (!wasPaired && !serverPairingErrorRef.current) {
+        setPairingError(closeDetail);
+      }
+
       const delay = Math.min(500 * 2 ** attemptRef.current, 10000);
       attemptRef.current += 1;
       clearReconnectTimer();
@@ -597,6 +652,7 @@ export function useDeckSocket() {
   }, [
     clearReconnectTimer,
     clearSyncWatchdog,
+    closeSocketSilently,
     commitLocalConfig,
     resetAuthToNeedsPin,
     sendPairHandshake,
@@ -643,13 +699,8 @@ export function useDeckSocket() {
         if (unmountedRef.current) return;
         const stale = socketRef.current;
         if (stale && stale === ws) {
-          socketRef.current = null;
           pairedOnSocketRef.current = false;
-          try {
-            stale.close();
-          } catch {
-            // Ignore close errors on dead socket.
-          }
+          closeSocketSilently(stale);
           connect();
         }
       }, SYNC_WATCHDOG_MS);
@@ -657,6 +708,7 @@ export function useDeckSocket() {
   }, [
     clearReconnectTimer,
     clearSyncWatchdog,
+    closeSocketSilently,
     connect,
     sendPairHandshake,
     sendSyncCheck,
@@ -695,12 +747,12 @@ export function useDeckSocket() {
       window.removeEventListener("pageshow", handlePageShow);
       clearReconnectTimer();
       clearSyncWatchdog();
-      socketRef.current?.close();
-      socketRef.current = null;
+      closeSocketSilently(socketRef.current);
     };
   }, [
     clearReconnectTimer,
     clearSyncWatchdog,
+    closeSocketSilently,
     connect,
     reconnectAndSyncOnResume,
     sendEnvelope,
@@ -736,18 +788,14 @@ export function useDeckSocket() {
         persistStoredHost(nextHost);
         setHostAddress(nextHost);
         if (hostChanged && socketRef.current) {
-          try {
-            socketRef.current.close();
-          } catch {
-            // Ignore close errors.
-          }
-          socketRef.current = null;
+          closeSocketSilently(socketRef.current);
         }
       }
 
       const deviceName =
         rawDeviceName?.trim().slice(0, 64) || detectDefaultDeviceName();
       pendingPinRef.current = { pin: cleanPin, deviceName };
+      serverPairingErrorRef.current = null;
       setPairingError(null);
 
       if (socketRef.current?.readyState === WebSocket.OPEN) {
@@ -759,32 +807,27 @@ export function useDeckSocket() {
       }
       return true;
     },
-    [connect, nativeShell, sendPairHandshake],
+    [closeSocketSilently, connect, nativeShell, sendPairHandshake],
   );
 
   const unpairLocalDevice = useCallback(() => {
+    serverPairingErrorRef.current = null;
     resetAuthToNeedsPin("Device unpaired locally");
-    try {
-      socketRef.current?.close();
-    } catch {
-      // Ignore close errors.
-    }
-  }, [resetAuthToNeedsPin]);
+    closeSocketSilently(socketRef.current);
+  }, [closeSocketSilently, resetAuthToNeedsPin]);
 
   const switchHostConnection = useCallback(() => {
     pairedOnSocketRef.current = false;
     pendingPinRef.current = null;
-    try {
-      socketRef.current?.close();
-    } catch {
-      // Ignore close errors.
-    }
-    socketRef.current = null;
+    serverPairingErrorRef.current = null;
+    clearReconnectTimer();
+    clearSyncWatchdog();
+    closeSocketSilently(socketRef.current);
     setConnectionState("disconnected");
     setPairingState("needs_pin");
     setPairingError(null);
     setLastEvent("Enter host IP and 6-digit PIN to pair");
-  }, []);
+  }, [clearReconnectTimer, clearSyncWatchdog, closeSocketSilently]);
 
   const triggerAction = useCallback(
     (buttonId: string, actionId: string) => {

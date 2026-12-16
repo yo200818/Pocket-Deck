@@ -255,6 +255,7 @@ export function App() {
     pairingState,
     pairingError,
     config,
+    lastEvent,
     buttonFeedback,
     hostMicMuted,
     obsState,
@@ -840,7 +841,12 @@ export function App() {
     try {
       const text = await navigator.clipboard?.readText();
       if (text) {
-        handleHostInputChange(text.trim());
+        const trimmed = text.trim();
+        const parsed = parseHostInput(trimmed);
+        setHostInput(parsed ? parsed.host : trimmed);
+        if (parsed?.pin) {
+          setPinInput(parsed.pin);
+        }
       }
     } catch {
       // Clipboard read may be denied by OS/browser policy.
@@ -849,11 +855,17 @@ export function App() {
 
   const handlePairSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    submitPinPairing(
+    const ok = submitPinPairing(
       pinInput,
       deviceNameInput,
       isNativeShell ? hostInput : undefined,
     );
+    if (ok && isNativeShell) {
+      const parsed = parseHostInput(hostInput);
+      if (parsed) {
+        setHostInput(parsed.host);
+      }
+    }
   };
 
   const showInstallHint = !isStandaloneDisplay() && !isNativeShell;
@@ -986,6 +998,12 @@ export function App() {
                 ? "Enter the 6-digit PIN shown on PocketDeck Studio, or scan the QR code with your camera."
                 : "Establishing an authenticated session with your Windows host…"}
             </p>
+
+            {lastEvent && (
+              <div className="pair-status" role="status" aria-live="polite">
+                {lastEvent}
+              </div>
+            )}
 
             {pairingError && (
               <div className="pair-error" role="alert">

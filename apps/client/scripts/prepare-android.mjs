@@ -3,14 +3,35 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const androidMainDir = path.resolve(
+const androidAppDir = path.resolve(
   __dirname,
-  "../src-tauri/gen/android/app/src/main",
+  "../src-tauri/gen/android/app",
 );
+const androidMainDir = path.join(androidAppDir, "src/main");
 const manifestPath = path.join(androidMainDir, "AndroidManifest.xml");
+const appGradlePath = path.join(androidAppDir, "build.gradle.kts");
+const networkSecurityDir = path.join(androidMainDir, "res/xml");
+const networkSecurityPath = path.join(
+  networkSecurityDir,
+  "network_security_config.xml",
+);
 
 if (!fs.existsSync(manifestPath)) {
   process.exit(0);
+}
+
+const desiredNetworkSecurityConfig = `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
+`;
+fs.mkdirSync(networkSecurityDir, { recursive: true });
+if (
+  !fs.existsSync(networkSecurityPath) ||
+  fs.readFileSync(networkSecurityPath, "utf8") !== desiredNetworkSecurityConfig
+) {
+  fs.writeFileSync(networkSecurityPath, desiredNetworkSecurityConfig, "utf8");
+  console.log("[prepare-android] Wrote res/xml/network_security_config.xml for LAN cleartext traffic.");
 }
 
 let manifest = fs.readFileSync(manifestPath, "utf8");
@@ -33,10 +54,36 @@ for (const perm of requiredPermissions) {
 }
 
 // Allow LAN ws:// and http:// traffic to the local PocketDeck Windows host on Android 9+.
-if (!manifest.includes("android:usesCleartextTraffic")) {
+if (/android:usesCleartextTraffic\s*=\s*"[^"]*"/i.test(manifest)) {
+  const updated = manifest.replace(
+    /android:usesCleartextTraffic\s*=\s*"[^"]*"/gi,
+    'android:usesCleartextTraffic="true"',
+  );
+  if (updated !== manifest) {
+    manifest = updated;
+    manifestChanged = true;
+  }
+} else {
   manifest = manifest.replace(
     /<application\b([^>]*)>/i,
     '<application$1\n        android:usesCleartextTraffic="true">',
+  );
+  manifestChanged = true;
+}
+
+if (/android:networkSecurityConfig\s*=\s*"[^"]*"/i.test(manifest)) {
+  const updated = manifest.replace(
+    /android:networkSecurityConfig\s*=\s*"[^"]*"/gi,
+    'android:networkSecurityConfig="@xml/network_security_config"',
+  );
+  if (updated !== manifest) {
+    manifest = updated;
+    manifestChanged = true;
+  }
+} else {
+  manifest = manifest.replace(
+    /<application\b([^>]*)>/i,
+    '<application$1\n        android:networkSecurityConfig="@xml/network_security_config">',
   );
   manifestChanged = true;
 }
@@ -61,6 +108,24 @@ if (!manifest.includes("android:configChanges")) {
 if (manifestChanged) {
   fs.writeFileSync(manifestPath, manifest, "utf8");
   console.log("[prepare-android] Patched AndroidManifest.xml for LAN ws:// & orientation handling.");
+}
+
+// Pin compileSdk and targetSdk to 35 and ensure cleartext placeholder is enabled for release builds.
+if (fs.existsSync(appGradlePath)) {
+  const gradle = fs.readFileSync(appGradlePath, "utf8");
+  const nextGradle = gradle
+    .replace(/\bcompileSdk\s*=\s*\d+/g, "compileSdk = 35")
+    .replace(/\bcompileSdkVersion\s+\d+/g, "compileSdkVersion 35")
+    .replace(/\btargetSdk\s*=\s*\d+/g, "targetSdk = 35")
+    .replace(/\btargetSdkVersion\s+\d+/g, "targetSdkVersion 35")
+    .replace(
+      /manifestPlaceholders\["usesCleartextTraffic"\]\s*=\s*"false"/g,
+      'manifestPlaceholders["usesCleartextTraffic"] = "true"',
+    );
+  if (nextGradle !== gradle) {
+    fs.writeFileSync(appGradlePath, nextGradle, "utf8");
+    console.log("[prepare-android] Pinned compileSdk=35 and targetSdk=35 in app/build.gradle.kts.");
+  }
 }
 
 // Ensure edge-to-edge fallback on older Android versions if the generated MainActivity doesn't already call it.
