@@ -110,12 +110,13 @@ if (manifestChanged) {
   console.log("[prepare-android] Patched AndroidManifest.xml for LAN ws:// & orientation handling.");
 }
 
-// Pin compileSdk and targetSdk to 35 and ensure cleartext placeholder is enabled for release builds.
+// Pin compileSdk to 36 (required by :tauri-android AAR metadata), targetSdk to 35,
+// and ensure cleartext placeholder is enabled for release builds.
 if (fs.existsSync(appGradlePath)) {
   const gradle = fs.readFileSync(appGradlePath, "utf8");
   const nextGradle = gradle
-    .replace(/\bcompileSdk\s*=\s*\d+/g, "compileSdk = 35")
-    .replace(/\bcompileSdkVersion\s+\d+/g, "compileSdkVersion 35")
+    .replace(/\bcompileSdk\s*=\s*\d+/g, "compileSdk = 36")
+    .replace(/\bcompileSdkVersion\s+\d+/g, "compileSdkVersion 36")
     .replace(/\btargetSdk\s*=\s*\d+/g, "targetSdk = 35")
     .replace(/\btargetSdkVersion\s+\d+/g, "targetSdkVersion 35")
     .replace(
@@ -124,7 +125,7 @@ if (fs.existsSync(appGradlePath)) {
     );
   if (nextGradle !== gradle) {
     fs.writeFileSync(appGradlePath, nextGradle, "utf8");
-    console.log("[prepare-android] Pinned compileSdk=35 and targetSdk=35 in app/build.gradle.kts.");
+    console.log("[prepare-android] Pinned compileSdk=36 and targetSdk=35 in app/build.gradle.kts.");
   }
 }
 
