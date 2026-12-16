@@ -4,8 +4,8 @@ import {
   applyConfigPatch,
   type ActionRequestPayload,
   type ActionResultPayload,
+  type ButtonStateEntry,
   type ButtonStatePayload,
-  type ButtonVisualState,
   type ConfigPatchPayload,
   type ConfigSnapshotPayload,
   type DeckConfig,
@@ -268,7 +268,7 @@ export function useDeckSocket() {
   const [hostMicMuted, setHostMicMuted] = useState<boolean | null>(null);
   const [obsState, setObsState] = useState<ObsLiveState | null>(null);
   const [buttonStates, setButtonStates] = useState<
-    Record<string, ButtonVisualState>
+    Record<string, ButtonStateEntry>
   >({});
 
   const hostRef = useRef<string | null>(initialHost);
@@ -575,10 +575,10 @@ export function useDeckSocket() {
           case "BUTTON_STATE": {
             const payload = parsed.payload as ButtonStatePayload;
             if (Array.isArray(payload?.states)) {
-              const nextMap: Record<string, ButtonVisualState> = {};
+              const nextMap: Record<string, ButtonStateEntry> = {};
               for (const entry of payload.states) {
                 if (entry?.button_id && entry?.state) {
-                  nextMap[entry.button_id] = entry.state;
+                  nextMap[entry.button_id] = entry;
                 }
               }
               setButtonStates(nextMap);

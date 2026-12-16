@@ -6,12 +6,14 @@ use tokio::sync::Mutex;
 
 use crate::config::{
     find_button_by_id, parse_keyboard_shortcut, validate_action, validate_app_path,
-    validate_http_url, validate_text_snippet, ActionConfig, ActionParameters, ActionTarget,
-    ActionType, DeckConfig, SequenceStep, SequenceStepAction, SystemControlKind,
+    validate_audio_path, validate_http_url, validate_text_snippet, ActionConfig, ActionParameters,
+    ActionTarget, ActionType, AudioPlaybackMode, DeckConfig, SequenceStep, SequenceStepAction,
+    SystemControlKind,
 };
 use crate::obs::ObsClient;
 use crate::pairing::{constant_time_eq, hash_device_token, PairedDeviceStore};
 use crate::protocol::{ActionRequestPayload, ActionResultPayload, ActionStatus};
+use crate::soundboard::{normalize_audio_key, SoundboardManager};
 
 const DEDUP_MAX_ENTRIES: usize = 4096;
 const DEDUP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -282,7 +284,9 @@ fn validate_action_request_preamble<'a>(
         ));
     };
 
-    if button.action_id.as_deref() != Some(req.action_id.as_str()) {
+    let matches_primary = button.action_id.as_deref() == Some(req.action_id.as_str());
+    let matches_secondary = button.secondary_action_id.as_deref() == Some(req.action_id.as_str());
+    if !matches_primary && !matches_secondary {
         return Err(reject(
             "action_mismatch",
             format!(
@@ -385,14 +389,16 @@ where
     build_execution_result(request_message_id, req, runner(action, config.revision))
 }
 
-/// Async action dispatcher supporting background sequential execution (`ActionType::Sequence`)
-/// with `tokio::time::sleep` delays between steps and OBS WebSocket v5 commands.
+/// Async action dispatcher supporting background sequential execution (`ActionType::Sequence`),
+/// `ActionType::Toggle`, `ActionType::Soundboard` / `StopAudio`, and OBS WebSocket v5 commands.
 pub async fn validate_and_execute_action_async(
     session: &DeviceSession,
     config: &DeckConfig,
     req: &ActionRequestPayload,
     request_message_id: &str,
     obs: Option<&Arc<ObsClient>>,
+    soundboard: Option<&Arc<SoundboardManager>>,
+    toggle_index: usize,
 ) -> ActionResultPayload {
     let action = match validate_action_request_preamble(session, config, req, request_message_id) {
         Ok(a) => a.clone(),
@@ -400,7 +406,15 @@ pub async fn validate_and_execute_action_async(
     };
 
     let revision = config.revision;
-    let outcome = execute_allowlisted_async(action, revision, obs.cloned()).await;
+    let outcome = execute_allowlisted_async(
+        action,
+        revision,
+        obs.cloned(),
+        soundboard.cloned(),
+        Some(req.button_id.clone()),
+        toggle_index,
+    )
+    .await;
     build_execution_result(request_message_id, req, outcome)
 }
 
@@ -410,11 +424,14 @@ pub fn test_allowlisted_action(action: &ActionConfig, revision: u64) -> Result<S
     test_allowlisted_action_with_runner(action, revision, execute_allowlisted)
 }
 
-/// Async version of `test_allowlisted_action` supporting multi-step `sequence` and OBS actions.
+/// Async version of `test_allowlisted_action` supporting multi-step `sequence`, `toggle`, `soundboard`, and OBS actions.
 pub async fn test_allowlisted_action_async(
     action: ActionConfig,
     revision: u64,
     obs: Option<Arc<ObsClient>>,
+    soundboard: Option<Arc<SoundboardManager>>,
+    button_id: Option<String>,
+    toggle_index: usize,
 ) -> Result<String, String> {
     if action.action_type == ActionType::Folder {
         return Err("Folder keys navigate locally on the mobile deck".to_string());
@@ -426,7 +443,7 @@ pub async fn test_allowlisted_action_async(
         ));
     }
     validate_action(&action)?;
-    execute_allowlisted_async(action, revision, obs).await
+    execute_allowlisted_async(action, revision, obs, soundboard, button_id, toggle_index).await
 }
 
 #[cfg(test)]
@@ -456,6 +473,10 @@ fn sequence_step_label(action_type: ActionType) -> &'static str {
         ActionType::KeyboardShortcut => "keyboard_shortcut",
         ActionType::LaunchApp => "launch_app",
         ActionType::TypeText => "type_text",
+        ActionType::TextSnippet => "text_snippet",
+        ActionType::Soundboard => "soundboard",
+        ActionType::StopAudio => "stop_audio",
+        ActionType::Toggle => "toggle",
         ActionType::Sequence => "sequence",
         ActionType::Folder => "folder",
         ActionType::ObsToggleStream => "obs_toggle_stream",
@@ -473,6 +494,62 @@ fn is_obs_action_type(action_type: ActionType) -> bool {
             | ActionType::ObsSetScene
             | ActionType::ObsToggleMute
     )
+}
+
+fn is_audio_action_type(action_type: ActionType) -> bool {
+    matches!(action_type, ActionType::Soundboard | ActionType::StopAudio)
+}
+
+async fn execute_single_leaf_async(
+    action_type: ActionType,
+    parameters: ActionParameters,
+    revision: u64,
+    obs: Option<Arc<ObsClient>>,
+    soundboard: Option<Arc<SoundboardManager>>,
+    button_id: Option<String>,
+) -> Result<String, String> {
+    if is_obs_action_type(action_type) {
+        let client = obs.ok_or_else(|| "OBS Studio client is unavailable".to_string())?;
+        return client.execute_leaf(action_type, &parameters).await;
+    }
+
+    if is_audio_action_type(action_type) {
+        let mgr = soundboard.ok_or_else(|| "Soundboard audio engine is unavailable".to_string())?;
+        return tokio::task::spawn_blocking(move || match action_type {
+            ActionType::Soundboard => {
+                let audio_path = parameters
+                    .audio_path
+                    .as_deref()
+                    .ok_or_else(|| "Missing audio_path".to_string())?;
+                let volume = parameters.volume.unwrap_or(100).min(100);
+                let mode = parameters.playback_mode.unwrap_or(AudioPlaybackMode::Overlap);
+                let key = button_id.unwrap_or_else(|| {
+                    validate_audio_path(audio_path)
+                        .map(|p| normalize_audio_key(&p))
+                        .unwrap_or_else(|_| audio_path.to_ascii_lowercase())
+                });
+                mgr.play(audio_path, volume, mode, Some(&key))
+            }
+            ActionType::StopAudio => {
+                let stopped = mgr.stop_all();
+                Ok(if stopped == 0 {
+                    "No active sounds playing".to_string()
+                } else {
+                    format!(
+                        "Stopped {stopped} sound{}",
+                        if stopped == 1 { "" } else { "s" }
+                    )
+                })
+            }
+            _ => unreachable!(),
+        })
+        .await
+        .map_err(|err| format!("Soundboard task failed: {err}"))?;
+    }
+
+    tokio::task::spawn_blocking(move || execute_leaf_action(action_type, &parameters, revision))
+        .await
+        .map_err(|err| format!("Action task failed: {err}"))?
 }
 
 /// Executes a sequence of steps sequentially with `tokio::time::sleep` between steps,
@@ -515,23 +592,24 @@ async fn execute_sequence_on_background_task(
     steps: Vec<SequenceStep>,
     revision: u64,
     obs: Option<Arc<ObsClient>>,
+    soundboard: Option<Arc<SoundboardManager>>,
+    button_id: Option<String>,
 ) -> Result<String, String> {
     tokio::spawn(async move {
         execute_sequence_with_runner_async(&steps, revision, |_idx, step_action, rev| {
             let obs_ref = obs.clone();
+            let sb_ref = soundboard.clone();
+            let btn_ref = button_id.clone();
             async move {
-                if is_obs_action_type(step_action.action_type) {
-                    let client = obs_ref
-                        .ok_or_else(|| "OBS Studio client is unavailable".to_string())?;
-                    return client
-                        .execute_leaf(step_action.action_type, &step_action.parameters)
-                        .await;
-                }
-                tokio::task::spawn_blocking(move || {
-                    execute_leaf_action(step_action.action_type, &step_action.parameters, rev)
-                })
+                execute_single_leaf_async(
+                    step_action.action_type,
+                    step_action.parameters,
+                    rev,
+                    obs_ref,
+                    sb_ref,
+                    btn_ref,
+                )
                 .await
-                .map_err(|err| format!("Sequence step task panicked: {err}"))?
             }
         })
         .await
@@ -544,20 +622,59 @@ async fn execute_allowlisted_async(
     action: ActionConfig,
     revision: u64,
     obs: Option<Arc<ObsClient>>,
+    soundboard: Option<Arc<SoundboardManager>>,
+    button_id: Option<String>,
+    toggle_index: usize,
 ) -> Result<String, String> {
     if action.action_type == ActionType::Sequence {
         let steps = action.parameters.steps.unwrap_or_default();
-        return execute_sequence_on_background_task(steps, revision, obs).await;
+        return execute_sequence_on_background_task(steps, revision, obs, soundboard, button_id)
+            .await;
     }
 
-    if is_obs_action_type(action.action_type) {
-        let client = obs.ok_or_else(|| "OBS Studio client is unavailable".to_string())?;
-        return client.execute_action(&action).await;
+    if action.action_type == ActionType::Toggle {
+        let states = action.parameters.states.unwrap_or_default();
+        if states.is_empty() {
+            return Err("Toggle action has no states configured".to_string());
+        }
+        let idx = toggle_index % states.len();
+        let state = &states[idx];
+        for (a_idx, sub) in state.actions.iter().enumerate() {
+            if let Err(err) = execute_single_leaf_async(
+                sub.action_type,
+                sub.parameters.clone(),
+                revision,
+                obs.clone(),
+                soundboard.clone(),
+                button_id.clone(),
+            )
+            .await
+            {
+                return Err(format!(
+                    "Toggle state '{}' action {} failed: {err}",
+                    state.label,
+                    a_idx + 1
+                ));
+            }
+        }
+        let next_idx = (idx + 1) % states.len();
+        return Ok(format!(
+            "{} ({}/{})",
+            states[next_idx].label.trim(),
+            next_idx + 1,
+            states.len()
+        ));
     }
 
-    tokio::task::spawn_blocking(move || execute_allowlisted(&action, revision))
-        .await
-        .map_err(|err| format!("Host action task failed: {err}"))?
+    execute_single_leaf_async(
+        action.action_type,
+        action.parameters,
+        revision,
+        obs,
+        soundboard,
+        button_id,
+    )
+    .await
 }
 
 fn execute_leaf_action(
@@ -604,14 +721,25 @@ fn execute_leaf_action(
                 .unwrap_or("application");
             Ok(format!("Launched {name}"))
         }
-        ActionType::TypeText => {
+        ActionType::TypeText | ActionType::TextSnippet => {
             let text = parameters
                 .text
                 .as_deref()
                 .ok_or_else(|| "Missing text snippet".to_string())?;
             validate_text_snippet(text)?;
-            platform::type_text(text)?;
-            Ok(format!("Typed {} chars", text.chars().count()))
+            let press_enter = parameters.press_enter.unwrap_or(false);
+            platform::type_text(text, press_enter)?;
+            Ok(format!(
+                "Typed {} chars{}",
+                text.chars().count(),
+                if press_enter { " + Enter" } else { "" }
+            ))
+        }
+        ActionType::Soundboard | ActionType::StopAudio => {
+            Err("Audio actions must be executed via SoundboardManager".to_string())
+        }
+        ActionType::Toggle => {
+            Err("Toggle actions must be executed asynchronously via execute_allowlisted_async".to_string())
         }
         ActionType::Sequence => {
             Err("Sequences must be executed asynchronously via execute_allowlisted_async".to_string())
@@ -628,12 +756,17 @@ fn execute_leaf_action(
     }
 }
 
+#[cfg(test)]
 fn execute_allowlisted(action: &ActionConfig, revision: u64) -> Result<String, String> {
     execute_leaf_action(action.action_type, &action.parameters, revision)
 }
 
 pub fn pick_executable() -> Result<Option<String>, String> {
     platform::pick_executable()
+}
+
+pub fn pick_audio_file() -> Result<Option<String>, String> {
+    platform::pick_audio_file()
 }
 
 pub fn pick_open_json_file() -> Result<Option<String>, String> {
@@ -1698,8 +1831,8 @@ mod platform {
         Ok(())
     }
 
-    fn build_type_text_inputs(text: &str) -> Vec<WinInput> {
-        let mut inputs = Vec::with_capacity(text.len() * 2);
+    fn build_type_text_inputs(text: &str, press_enter: bool) -> Vec<WinInput> {
+        let mut inputs = Vec::with_capacity(text.len() * 2 + if press_enter { 2 } else { 0 });
         let mut chars = text.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch == '\r' {
@@ -1726,11 +1859,15 @@ mod platform {
                 inputs.push(unicode_input(unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
             }
         }
+        if press_enter {
+            inputs.push(key_input(0x0D, 0));
+            inputs.push(key_input(0x0D, KEYEVENTF_KEYUP));
+        }
         inputs
     }
 
-    pub fn type_text(text: &str) -> Result<(), String> {
-        let inputs = build_type_text_inputs(text);
+    pub fn type_text(text: &str, press_enter: bool) -> Result<(), String> {
+        let inputs = build_type_text_inputs(text, press_enter);
         dispatch_inputs(&inputs)
     }
 
@@ -1816,6 +1953,25 @@ mod platform {
         let validated = validate_app_path(&selected_path)?;
         if !validated.is_file() {
             return Err("Choose an existing Windows .exe application file".to_string());
+        }
+        Ok(Some(selected_path))
+    }
+
+    pub fn pick_audio_file() -> Result<Option<String>, String> {
+        let Some(selected_path) = run_file_dialog_w(
+            false,
+            "Audio Files (*.mp3;*.wav;*.ogg)\0*.mp3;*.wav;*.ogg\0All files (*.*)\0*.*\0\0",
+            "Select a soundboard audio clip\0",
+            "",
+            None,
+            OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        )?
+        else {
+            return Ok(None);
+        };
+        let validated = crate::config::validate_audio_path(&selected_path)?;
+        if !validated.is_file() {
+            return Err("Choose an existing .mp3, .wav, or .ogg audio file".to_string());
         }
         Ok(Some(selected_path))
     }
@@ -2481,9 +2637,13 @@ mod platform {
 
         #[test]
         fn type_text_builds_unicode_and_newline_inputs() {
-            let inputs = build_type_text_inputs("Hi\r\n\t!");
+            let inputs = build_type_text_inputs("Hi\r\n\t!", false);
             // 'H', 'i', Enter, Tab, '!' => 5 key presses * 2 (down + up) = 10 events
             assert_eq!(inputs.len(), 10);
+
+            let inputs_enter = build_type_text_inputs("Hi", true);
+            // 'H', 'i', trailing Enter => 3 key presses * 2 = 6 events
+            assert_eq!(inputs_enter.len(), 6);
         }
     }
 }
@@ -2510,12 +2670,16 @@ mod platform {
         Err("launch_app host dispatch is only supported on Windows".to_string())
     }
 
-    pub fn type_text(_text: &str) -> Result<(), String> {
+    pub fn type_text(_text: &str, _press_enter: bool) -> Result<(), String> {
         Err("type_text host dispatch is only supported on Windows".to_string())
     }
 
     pub fn pick_executable() -> Result<Option<String>, String> {
         Err("The native application picker is only supported on Windows".to_string())
+    }
+
+    pub fn pick_audio_file() -> Result<Option<String>, String> {
+        Err("The native audio picker is only supported on Windows".to_string())
     }
 
     pub fn pick_open_json_file() -> Result<Option<String>, String> {
@@ -2890,6 +3054,7 @@ mod tests {
                     row: 0,
                     col: 1,
                     action_id: Some("act-ping".to_string()),
+                    secondary_action_id: None,
                 }]),
                 ..Default::default()
             },
@@ -2906,6 +3071,7 @@ mod tests {
             row: 2,
             col: 0,
             action_id: Some("act-folder".to_string()),
+            secondary_action_id: None,
         });
 
         let session = DeviceSession::paired("dev-1", "Phone", "tok");
@@ -2915,8 +3081,16 @@ mod tests {
             source_revision: 1,
             device_token: "tok".to_string(),
         };
-        let nested_res =
-            validate_and_execute_action_async(&session, &cfg, &nested_req, "m-nested", None).await;
+        let nested_res = validate_and_execute_action_async(
+            &session,
+            &cfg,
+            &nested_req,
+            "m-nested",
+            None,
+            None,
+            0,
+        )
+        .await;
         assert_eq!(nested_res.status, ActionStatus::Succeeded);
 
         let folder_req = ActionRequestPayload {
@@ -2925,9 +3099,37 @@ mod tests {
             source_revision: 1,
             device_token: "tok".to_string(),
         };
-        let folder_res =
-            validate_and_execute_action_async(&session, &cfg, &folder_req, "m-folder", None).await;
+        let folder_res = validate_and_execute_action_async(
+            &session,
+            &cfg,
+            &folder_req,
+            "m-folder",
+            None,
+            None,
+            0,
+        )
+        .await;
         assert_eq!(folder_res.status, ActionStatus::Rejected);
         assert_eq!(folder_res.code.as_deref(), Some("folder_not_executable"));
+
+        // Secondary hold action on a button must also pass validation and execute.
+        cfg.profiles[0].pages[0].buttons[0].secondary_action_id = Some("act-ping".to_string());
+        let sec_req = ActionRequestPayload {
+            button_id: cfg.profiles[0].pages[0].buttons[0].id.clone(),
+            action_id: "act-ping".to_string(),
+            source_revision: 1,
+            device_token: "tok".to_string(),
+        };
+        let sec_res = validate_and_execute_action_async(
+            &session,
+            &cfg,
+            &sec_req,
+            "m-secondary",
+            None,
+            None,
+            0,
+        )
+        .await;
+        assert_eq!(sec_res.status, ActionStatus::Succeeded);
     }
 }

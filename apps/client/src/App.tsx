@@ -23,6 +23,80 @@ import {
 } from "./hooks/useDeckSocket";
 import { useWakeLock } from "./hooks/useWakeLock";
 
+interface AndroidUpdateEvent {
+  status:
+    | "downloading"
+    | "ready"
+    | "permission_required"
+    | "installing"
+    | "error";
+  progress?: number;
+  version?: string;
+  message?: string;
+}
+
+interface AndroidBridge {
+  triggerHaptic?: (ms?: number) => void;
+  getAppVersion?: () => string;
+  canInstallPackages?: () => boolean;
+  openInstallPermissionSettings?: () => void;
+  downloadAndInstallUpdate?: (url: string, version: string) => void;
+  installDownloadedUpdate?: () => boolean;
+}
+
+interface AndroidUpdateManifest {
+  version: string;
+  notes?: string;
+  pub_date?: string;
+  url: string;
+}
+
+declare global {
+  interface Window {
+    PocketDeckAndroid?: AndroidBridge;
+    __pocketdeckUpdateEvent?: (event: AndroidUpdateEvent) => void;
+  }
+}
+
+const ANDROID_UPDATE_MANIFEST_URL =
+  "https://github.com/yo200818/Pocket-Deck/releases/latest/download/android-latest.json";
+
+function triggerHaptic(ms = 10): void {
+  if (typeof window === "undefined") return;
+  if (window.PocketDeckAndroid?.triggerHaptic) {
+    try {
+      window.PocketDeckAndroid.triggerHaptic(ms);
+      return;
+    } catch {
+      // Fall back to Web Vibration API below.
+    }
+  }
+  window.navigator?.vibrate?.(ms);
+}
+
+function compareSemver(a: string, b: string): number {
+  const parse = (raw: string): number[] =>
+    raw
+      .trim()
+      .replace(/^v/i, "")
+      .split("-")[0]
+      .split(".")
+      .map((part) => {
+        const n = Number.parseInt(part, 10);
+        return Number.isFinite(n) ? n : 0;
+      });
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
 function isStandaloneDisplay(): boolean {
   if (typeof window === "undefined") return false;
   const nav = window.navigator as Navigator & { standalone?: boolean };
@@ -68,7 +142,14 @@ function formatActionTypeLabel(action?: ActionConfig): string {
     case "system_control":
       return "System / Media";
     case "type_text":
+    case "text_snippet":
       return "Text Snippet";
+    case "soundboard":
+      return "Soundboard";
+    case "stop_audio":
+      return "Stop All Audio";
+    case "toggle":
+      return "Toggle / Cycle";
     case "sequence":
       return "Multi-Action Sequence";
     case "folder":
@@ -102,9 +183,18 @@ function formatActionTargetSummary(action?: ActionConfig): string {
       return match?.label ?? action.parameters.control ?? "System control";
     }
     case "type_text":
+    case "text_snippet":
       return action.parameters.text
-        ? `"${action.parameters.text}"`
+        ? `"${action.parameters.text}"${action.parameters.press_enter ? " (↵)" : ""}`
         : "Empty text snippet";
+    case "soundboard":
+      return action.parameters.audio_path || "No audio file configured";
+    case "stop_audio":
+      return "Stops all playing soundboard clips";
+    case "toggle": {
+      const states = action.parameters.states ?? [];
+      return `${states.length} state${states.length === 1 ? "" : "s"}`;
+    }
     case "sequence": {
       const steps = action.parameters.steps ?? [];
       return `${steps.length} step${steps.length === 1 ? "" : "s"}`;
@@ -127,7 +217,7 @@ function formatActionTargetSummary(action?: ActionConfig): string {
 function HeaderIcon({
   kind,
 }: {
-  kind: "sun" | "sun-dim" | "max" | "min" | "wifi-off";
+  kind: "sun" | "sun-dim" | "max" | "min" | "wifi-off" | "update";
 }) {
   return (
     <svg
@@ -139,6 +229,13 @@ function HeaderIcon({
       strokeLinejoin="round"
       aria-hidden="true"
     >
+      {kind === "update" && (
+        <>
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="7 10 12 15 17 10" />
+          <line x1="12" y1="15" x2="12" y2="3" />
+        </>
+      )}
       {kind === "sun" && (
         <>
           <circle cx="12" cy="12" r="4" />
@@ -288,6 +385,176 @@ export function App() {
     Record<string, ToggleVisualState>
   >({});
   const [momentaryFlashId, setMomentaryFlashId] = useState<string | null>(null);
+  const isAndroidNative =
+    typeof window !== "undefined" && Boolean(window.PocketDeckAndroid);
+  const appVersion = useMemo(() => {
+    if (isAndroidNative && window.PocketDeckAndroid?.getAppVersion) {
+      try {
+        return window.PocketDeckAndroid.getAppVersion() || "1.1.0";
+      } catch {
+        return "1.1.0";
+      }
+    }
+    return "1.1.0";
+  }, [isAndroidNative]);
+
+  const [updateState, setUpdateState] = useState<{
+    checking: boolean;
+    available: AndroidUpdateManifest | null;
+    phase:
+      | "idle"
+      | "available"
+      | "downloading"
+      | "ready"
+      | "permission_required"
+      | "installing"
+      | "error";
+    progress: number;
+    statusMessage: string | null;
+    dismissed: boolean;
+  }>({
+    checking: false,
+    available: null,
+    phase: "idle",
+    progress: 0,
+    statusMessage: null,
+    dismissed: false,
+  });
+
+  const checkForAndroidUpdate = useCallback(
+    async (manual: boolean) => {
+      if (!isAndroidNative) return;
+      setUpdateState((prev) => ({
+        ...prev,
+        checking: true,
+        dismissed: manual ? false : prev.dismissed,
+        statusMessage: manual ? "Checking for updates..." : prev.statusMessage,
+      }));
+      try {
+        const res = await fetch(`${ANDROID_UPDATE_MANIFEST_URL}?t=${Date.now()}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const manifest = (await res.json()) as AndroidUpdateManifest;
+        if (
+          manifest &&
+          typeof manifest.version === "string" &&
+          typeof manifest.url === "string" &&
+          compareSemver(manifest.version, appVersion) > 0
+        ) {
+          setUpdateState({
+            checking: false,
+            available: manifest,
+            phase: "available",
+            progress: 0,
+            statusMessage: `Update v${manifest.version} available`,
+            dismissed: false,
+          });
+        } else {
+          setUpdateState((prev) => ({
+            ...prev,
+            checking: false,
+            available: null,
+            phase: "idle",
+            statusMessage: manual
+              ? `Up to date (v${appVersion})`
+              : null,
+          }));
+        }
+      } catch (err) {
+        setUpdateState((prev) => ({
+          ...prev,
+          checking: false,
+          statusMessage: manual
+            ? `Update check failed: ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            : prev.statusMessage,
+        }));
+      }
+    },
+    [appVersion, isAndroidNative],
+  );
+
+  useEffect(() => {
+    if (!isAndroidNative) return;
+    void checkForAndroidUpdate(false);
+  }, [checkForAndroidUpdate, isAndroidNative]);
+
+  useEffect(() => {
+    if (!isAndroidNative) return;
+    window.__pocketdeckUpdateEvent = (event: AndroidUpdateEvent) => {
+      setUpdateState((prev) => ({
+        ...prev,
+        dismissed: false,
+        phase: event.status,
+        progress:
+          typeof event.progress === "number"
+            ? Math.max(0, Math.min(100, event.progress))
+            : prev.progress,
+        statusMessage: event.message ?? prev.statusMessage,
+      }));
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      setUpdateState((prev) => {
+        if (
+          prev.phase === "permission_required" &&
+          window.PocketDeckAndroid?.canInstallPackages?.()
+        ) {
+          return {
+            ...prev,
+            phase: "ready",
+            statusMessage: "Permission granted. Tap Install to finish updating.",
+          };
+        }
+        return prev;
+      });
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      delete window.__pocketdeckUpdateEvent;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [isAndroidNative]);
+
+  const handleTriggerUpdateAction = () => {
+    const manifest = updateState.available;
+    if (!manifest || !window.PocketDeckAndroid) return;
+    if (updateState.phase === "permission_required") {
+      if (window.PocketDeckAndroid.canInstallPackages?.()) {
+        window.PocketDeckAndroid.installDownloadedUpdate?.();
+      } else {
+        window.PocketDeckAndroid.openInstallPermissionSettings?.();
+      }
+      return;
+    }
+    if (updateState.phase === "ready") {
+      if (window.PocketDeckAndroid.canInstallPackages?.() === false) {
+        setUpdateState((prev) => ({
+          ...prev,
+          phase: "permission_required",
+          statusMessage: "Allow installing unknown apps for PocketDeck to update.",
+        }));
+        window.PocketDeckAndroid.openInstallPermissionSettings?.();
+        return;
+      }
+      window.PocketDeckAndroid.installDownloadedUpdate?.();
+      return;
+    }
+    setUpdateState((prev) => ({
+      ...prev,
+      phase: "downloading",
+      progress: 0,
+      statusMessage: `Downloading v${manifest.version}...`,
+    }));
+    window.PocketDeckAndroid.downloadAndInstallUpdate?.(
+      manifest.url,
+      manifest.version,
+    );
+  };
 
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const swipeConsumedRef = useRef<boolean>(false);
@@ -699,7 +966,7 @@ export function App() {
 
   const popFolder = useCallback(() => {
     if (!activePage) return;
-    navigator.vibrate?.(8);
+    triggerHaptic(8);
     wakeLock.ensureFromGesture();
     setDir(-1);
     setEnterKey((k) => k + 1);
@@ -731,7 +998,7 @@ export function App() {
 
   const handleTileExecute = useCallback(
     (button: ButtonItem) => {
-      navigator.vibrate?.(8);
+      triggerHaptic(10);
       wakeLock.ensureFromGesture();
       const action = button.action_id
         ? actionsById.get(button.action_id)
@@ -767,13 +1034,21 @@ export function App() {
   const finishSwipe = (x: number, y: number) => {
     const start = swipeStartRef.current;
     swipeStartRef.current = null;
-    if (!start || !activeProfile || activeProfile.pages.length <= 1) return;
+    if (!start) return;
     const dx = x - start.x;
     const dy = y - start.y;
     if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-      swipeConsumedRef.current = true;
-      const d = dx < 0 ? 1 : -1;
-      setPage(activePageIndex + d, d);
+      if (activeFolderChain.length > 0 && dx > 0) {
+        swipeConsumedRef.current = true;
+        popFolder();
+        return;
+      }
+      if (activeFolderChain.length === 0 && activeProfile && activeProfile.pages.length > 1) {
+        swipeConsumedRef.current = true;
+        triggerHaptic(6);
+        const d = dx < 0 ? 1 : -1;
+        setPage(activePageIndex + d, d);
+      }
     }
   };
 
@@ -788,7 +1063,29 @@ export function App() {
     longPressTimerRef.current = window.setTimeout(() => {
       longPressConsumedRef.current = true;
       longPressTimerRef.current = null;
-      navigator.vibrate?.(15);
+      triggerHaptic(18);
+      const secondaryAction = button.secondary_action_id
+        ? actionsById.get(button.secondary_action_id)
+        : undefined;
+      if (button.secondary_action_id && secondaryAction?.enabled) {
+        if (secondaryAction.type === "folder") {
+          pushFolder(secondaryAction.id);
+          return;
+        }
+        setMomentaryFlashId(button.id);
+        if (flashTimerRef.current !== null) {
+          window.clearTimeout(flashTimerRef.current);
+        }
+        flashTimerRef.current = window.setTimeout(() => {
+          setMomentaryFlashId((cur) => (cur === button.id ? null : cur));
+        }, 220);
+        if (connectionState === "connected") {
+          triggerAction(button.id, secondaryAction.id);
+        } else {
+          reconnectNow();
+        }
+        return;
+      }
       const action = button.action_id
         ? actionsById.get(button.action_id)
         : undefined;
@@ -981,7 +1278,80 @@ export function App() {
             )}
           </>
         )}
+
+        {isAndroidNative && (
+          <button
+            type="button"
+            className="ctl"
+            disabled={updateState.checking}
+            aria-label="Check for updates"
+            title={`Check updates (v${appVersion})`}
+            onClick={() => void checkForAndroidUpdate(true)}
+          >
+            <HeaderIcon kind="update" />
+          </button>
+        )}
       </header>
+
+      {isAndroidNative &&
+        !updateState.dismissed &&
+        (updateState.available !== null || updateState.statusMessage !== null) && (
+          <div className="update-banner" role="status" aria-live="polite">
+            <div className="update-banner-copy">
+              <strong>
+                {updateState.available
+                  ? `PocketDeck v${updateState.available.version}`
+                  : `PocketDeck v${appVersion}`}
+              </strong>
+              <span>
+                {updateState.statusMessage ||
+                  updateState.available?.notes ||
+                  "A newer Android release is available."}
+              </span>
+              {updateState.phase === "downloading" && (
+                <div className="update-progress-track" aria-hidden="true">
+                  <div
+                    className="update-progress-fill"
+                    style={{ width: `${updateState.progress}%` }}
+                  />
+                </div>
+              )}
+            </div>
+            <div className="update-banner-actions">
+              {updateState.available && updateState.phase !== "downloading" && (
+                <button
+                  type="button"
+                  className="update-banner-btn primary"
+                  onClick={handleTriggerUpdateAction}
+                >
+                  {updateState.phase === "ready"
+                    ? "Install"
+                    : updateState.phase === "permission_required"
+                      ? "Allow Install"
+                      : "Download"}
+                </button>
+              )}
+              {updateState.phase === "downloading" && (
+                <span className="update-pct">{updateState.progress}%</span>
+              )}
+              {updateState.phase !== "downloading" && (
+                <button
+                  type="button"
+                  className="update-banner-btn"
+                  onClick={() =>
+                    setUpdateState((prev) => ({
+                      ...prev,
+                      dismissed: true,
+                      statusMessage: prev.available ? prev.statusMessage : null,
+                    }))
+                  }
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
       {pairingState !== "paired" ? (
         <section className="pair-gate" aria-label="Device Pairing">
@@ -1092,6 +1462,19 @@ export function App() {
                 app to authorize it.
               </p>
             )}
+
+            {isAndroidNative && (
+              <button
+                type="button"
+                className="pair-inline-btn"
+                disabled={updateState.checking}
+                onClick={() => void checkForAndroidUpdate(true)}
+              >
+                {updateState.checking
+                  ? "Checking Updates..."
+                  : `Check Updates (v${appVersion})`}
+              </button>
+            )}
           </div>
         </section>
       ) : (
@@ -1194,13 +1577,29 @@ export function App() {
                       : undefined;
 
                     const ctrlKind = getStatefulControlKind(action);
+                    const serverEntry = buttonStates[button.id];
                     const obsTileState = resolveObsTileState(
                       action,
-                      buttonStates[button.id],
+                      serverEntry?.state,
                       obsState,
                     );
+                    const toggleStatesList =
+                      action?.type === "toggle"
+                        ? (action.parameters.states ?? [])
+                        : [];
+                    const isToggleAction = toggleStatesList.length >= 2;
+                    const toggleIndex = isToggleAction
+                      ? (serverEntry?.toggle_index ?? 0) %
+                        toggleStatesList.length
+                      : 0;
+                    const activeToggleItem = isToggleAction
+                      ? toggleStatesList[toggleIndex]
+                      : undefined;
+                    const isSoundPlaying = Boolean(serverEntry?.playing);
                     const isStateful =
-                      ctrlKind !== null || obsTileState !== null;
+                      ctrlKind !== null ||
+                      obsTileState !== null ||
+                      isToggleAction;
                     const toggleState: ToggleVisualState =
                       toggleStates[button.id] ??
                       (ctrlKind === "mic_mute"
@@ -1229,6 +1628,13 @@ export function App() {
                       if (isFlashing) {
                         stateClass += " flash";
                       }
+                    } else if (isToggleAction) {
+                      if (toggleIndex > 0) {
+                        stateClass = " is-on";
+                      }
+                      if (isFlashing) {
+                        stateClass += " flash";
+                      }
                     } else if (isStateful) {
                       if (toggleState === "muted") {
                         stateClass = " is-muted";
@@ -1245,23 +1651,34 @@ export function App() {
                         stateClass = " is-succeeded";
                       }
                     }
+                    if (isSoundPlaying) {
+                      stateClass += " is-playing";
+                    }
+
+                    const effectiveIcon =
+                      activeToggleItem?.icon || button.icon;
+                    const effectiveColor =
+                      activeToggleItem?.color || button.color || "#8e8e93";
 
                     const cls = `key${stateClass}`;
                     const keyStyle: CSSProperties = {
                       "--i": index,
-                      "--c": button.color || "#8e8e93",
+                      "--c": effectiveColor,
                       ...(obsTileState === "live"
                         ? { "--dot": "#ff453a" }
-                        : isStateful && button.color
-                          ? { "--dot": button.color }
-                          : {}),
+                        : isSoundPlaying
+                          ? { "--dot": effectiveColor }
+                          : isStateful && effectiveColor
+                            ? { "--dot": effectiveColor }
+                            : {}),
                     } as CSSProperties;
                     const showStatusDot =
                       obsTileState === "live" ||
                       obsTileState === "active" ||
+                      isSoundPlaying ||
                       (ctrlKind !== null && toggleState === "on");
 
-                    const displayLabel =
+                    const baseLabel =
                       ctrlKind === "mic_mute" && toggleState === "muted"
                         ? "Mic Muted"
                         : ctrlKind === "mute_toggle" && toggleState === "muted"
@@ -1270,6 +1687,7 @@ export function App() {
                               obsTileState === "muted"
                             ? `${button.label} (Muted)`
                             : button.label;
+                    const displayLabel = activeToggleItem?.label || baseLabel;
 
                     return (
                       <button
@@ -1280,9 +1698,11 @@ export function App() {
                         aria-pressed={
                           obsTileState !== null
                             ? obsTileState !== "idle"
-                            : isStateful
-                              ? toggleState !== "off"
-                              : undefined
+                            : isToggleAction
+                              ? toggleIndex > 0
+                              : isStateful
+                                ? toggleState !== "off"
+                                : undefined
                         }
                         disabled={
                           isLocalFolder
@@ -1292,6 +1712,7 @@ export function App() {
                         }
                         aria-disabled={disabled}
                         title={displayLabel}
+                        onContextMenu={(e) => e.preventDefault()}
                         onPointerDown={(e) => {
                           if (e.button !== 0 && e.pointerType === "mouse") {
                             return;
@@ -1318,7 +1739,12 @@ export function App() {
                         {showStatusDot && (
                           <span className="key-dot" aria-hidden="true" />
                         )}
-                        <DeckIcon name={button.icon} size={32} />
+                        {isToggleAction && (
+                          <span className="key-toggle-pill" aria-hidden="true">
+                            {toggleIndex + 1}/{toggleStatesList.length}
+                          </span>
+                        )}
+                        <DeckIcon name={effectiveIcon} size={32} />
                         <span className="label">{displayLabel}</span>
                       </button>
                     );

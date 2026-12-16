@@ -20,10 +20,17 @@ import {
   MAX_GRID_ROWS,
   MAX_SEQUENCE_DELAY_MS,
   MAX_SEQUENCE_STEPS,
+  MAX_TOGGLE_ACTIONS_PER_STATE,
+  MAX_TOGGLE_STATES,
+  MIN_TOGGLE_STATES,
   SYSTEM_CONTROL_OPTIONS,
   type ActionConfig,
+  type ActionParameters,
   type ActionType,
+  type AudioPlaybackMode,
   type ButtonItem,
+  type ButtonStateEntry,
+  type ButtonStatePayload,
   type DeckConfig,
   type GridConfig,
   type LeafActionType,
@@ -31,6 +38,7 @@ import {
   type Profile,
   type SequenceStep,
   type SystemControlKind,
+  type ToggleStateItem,
 } from "@pocketdeck/protocol";
 import {
   ColorWheelPicker,
@@ -63,6 +71,7 @@ interface ButtonDraft {
   icon: string;
   color: string;
   action: ActionConfig;
+  secondaryAction: ActionConfig | null;
 }
 
 type StudioKey = ButtonItem & {
@@ -83,6 +92,9 @@ const DEFAULT_LABELS = new Set([
   "hotkey",
   "snippet",
   "play",
+  "toggle",
+  "sound",
+  "stop audio",
   "sequence",
   "folder",
   "go live",
@@ -100,6 +112,9 @@ interface StarterPreset {
     | "hotkey"
     | "snippet"
     | "media"
+    | "toggle"
+    | "soundboard"
+    | "stop_audio"
     | "sequence"
     | "folder"
     | "obs";
@@ -176,18 +191,18 @@ const STARTER_PRESETS: readonly StarterPreset[] = [
     id: "snippet",
     label: "Snippet",
     icon: "type",
-    targetType: "type_text",
+    targetType: "text_snippet",
     make: (actionId) => ({
       label: "Snippet",
       icon: "type",
       color: "#FFD60A",
       action: {
         id: actionId,
-        name: "Type Text",
+        name: "Text Snippet",
         target: "windows_host",
         enabled: true,
-        type: "type_text",
-        parameters: { text: "" },
+        type: "text_snippet",
+        parameters: { text: "", press_enter: false },
       },
     }),
   },
@@ -207,6 +222,78 @@ const STARTER_PRESETS: readonly StarterPreset[] = [
         enabled: true,
         type: "system_control",
         parameters: { control: "media_play_pause" },
+      },
+    }),
+  },
+  {
+    id: "toggle",
+    label: "Toggle",
+    icon: "repeat",
+    targetType: "toggle",
+    make: (actionId) => ({
+      label: "State 1",
+      icon: "repeat",
+      color: "#30D158",
+      action: {
+        id: actionId,
+        name: "Toggle Cycle",
+        target: "windows_host",
+        enabled: true,
+        type: "toggle",
+        parameters: {
+          states: [
+            {
+              label: "State 1",
+              icon: "zap",
+              color: "#30D158",
+              actions: [{ type: "host_ping", parameters: {} }],
+            },
+            {
+              label: "State 2",
+              icon: "moon",
+              color: "#FF453A",
+              actions: [{ type: "host_ping", parameters: {} }],
+            },
+          ],
+        },
+      },
+    }),
+  },
+  {
+    id: "soundboard",
+    label: "Sound",
+    icon: "music",
+    targetType: "soundboard",
+    make: (actionId) => ({
+      label: "Sound",
+      icon: "music",
+      color: "#64D2FF",
+      action: {
+        id: actionId,
+        name: "Soundboard Clip",
+        target: "windows_host",
+        enabled: true,
+        type: "soundboard",
+        parameters: { audio_path: "", volume: 100, playback_mode: "overlap" },
+      },
+    }),
+  },
+  {
+    id: "stop_audio",
+    label: "Stop Audio",
+    icon: "stop",
+    targetType: "stop_audio",
+    make: (actionId) => ({
+      label: "Stop Audio",
+      icon: "stop",
+      color: "#FF453A",
+      action: {
+        id: actionId,
+        name: "Stop All Audio",
+        target: "windows_host",
+        enabled: true,
+        type: "stop_audio",
+        parameters: {},
       },
     }),
   },
@@ -283,8 +370,11 @@ type InspectorActionTab =
   | "open_url"
   | "launch_app"
   | "keyboard_shortcut"
-  | "type_text"
+  | "text_snippet"
   | "system_control"
+  | "soundboard"
+  | "stop_audio"
+  | "toggle"
   | "obs"
   | "sequence"
   | "folder";
@@ -303,13 +393,16 @@ const ACTION_TABS: readonly {
     name: "Keyboard Shortcut",
     icon: "keyboard",
   },
-  { id: "type_text", short: "Text", name: "Type Text", icon: "type" },
+  { id: "text_snippet", short: "Snippet", name: "Text Snippet Typer", icon: "type" },
   {
     id: "system_control",
     short: "System",
     name: "System & Media Control",
     icon: "sliders",
   },
+  { id: "soundboard", short: "Sound", name: "Soundboard Audio", icon: "music" },
+  { id: "stop_audio", short: "Stop", name: "Stop All Audio", icon: "stop" },
+  { id: "toggle", short: "Toggle", name: "Multi-Action Toggle", icon: "repeat" },
   {
     id: "obs",
     short: "OBS",
@@ -348,7 +441,9 @@ const SEQUENCE_STEP_TYPES: readonly {
   { type: "open_url", label: "Open URL" },
   { type: "launch_app", label: "Launch App" },
   { type: "keyboard_shortcut", label: "Keyboard Shortcut" },
-  { type: "type_text", label: "Type Text" },
+  { type: "text_snippet", label: "Text Snippet" },
+  { type: "soundboard", label: "Soundboard Audio" },
+  { type: "stop_audio", label: "Stop All Audio" },
   { type: "system_control", label: "System & Media" },
   { type: "obs_toggle_stream", label: "OBS: Toggle Stream" },
   { type: "obs_toggle_record", label: "OBS: Toggle Record" },
@@ -490,7 +585,7 @@ function collectReachableButtons(
   return out;
 }
 
-function defaultParametersForLeafType(type: LeafActionType) {
+function defaultParametersForLeafType(type: LeafActionType): ActionParameters {
   switch (type) {
     case "open_url":
       return { url: "https://" };
@@ -499,7 +594,10 @@ function defaultParametersForLeafType(type: LeafActionType) {
     case "keyboard_shortcut":
       return { shortcut: "" };
     case "type_text":
-      return { text: "" };
+    case "text_snippet":
+      return { text: "", press_enter: false };
+    case "soundboard":
+      return { audio_path: "", volume: 100, playback_mode: "overlap" };
     case "system_control":
       return { control: "media_play_pause" as SystemControlKind };
     case "obs_set_scene":
@@ -508,6 +606,7 @@ function defaultParametersForLeafType(type: LeafActionType) {
       return { input_name: "Mic/Aux" };
     case "obs_toggle_stream":
     case "obs_toggle_record":
+    case "stop_audio":
     case "host_ping":
       return {};
   }
@@ -523,6 +622,13 @@ function serializeDraftSnapshot(d: ButtonDraft): string {
       enabled: d.action.enabled,
       parameters: d.action.parameters,
     },
+    secondaryAction: d.secondaryAction
+      ? {
+          type: d.secondaryAction.type,
+          enabled: d.secondaryAction.enabled,
+          parameters: d.secondaryAction.parameters,
+        }
+      : null,
   });
 }
 
@@ -696,9 +802,252 @@ function EditableRow({
   );
 }
 
+/* ---------- Shared Leaf Field Helpers ---------- */
+function TextSnippetFields({
+  id,
+  ariaLabel,
+  text,
+  pressEnter,
+  onChange,
+}: {
+  id?: string;
+  ariaLabel?: string;
+  text: string;
+  pressEnter: boolean;
+  onChange: (next: { text: string; press_enter: boolean }) => void;
+}) {
+  return (
+    <div className="field">
+      {id && <label htmlFor={id}>Text to type</label>}
+      <textarea
+        id={id}
+        className="input"
+        maxLength={1000}
+        aria-label={ariaLabel}
+        value={text}
+        placeholder="Multiline snippet typed via Unicode SendInput…"
+        onChange={(e) => onChange({ text: e.target.value, press_enter: pressEnter })}
+      />
+      <label className="check-row">
+        <input
+          type="checkbox"
+          checked={pressEnter}
+          onChange={(e) => onChange({ text, press_enter: e.target.checked })}
+        />
+        <span>Press Enter after typing</span>
+      </label>
+    </div>
+  );
+}
+
+function SoundboardFields({
+  id,
+  audioPath,
+  volume,
+  playbackMode,
+  onChange,
+  onBrowseAudio,
+}: {
+  id?: string;
+  audioPath: string;
+  volume: number;
+  playbackMode: AudioPlaybackMode;
+  onChange: (next: {
+    audio_path: string;
+    volume: number;
+    playback_mode: AudioPlaybackMode;
+  }) => void;
+  onBrowseAudio: () => void;
+}) {
+  return (
+    <div className="field">
+      {id && <label htmlFor={id}>Audio file (.mp3, .wav, .ogg)</label>}
+      <div className="input-row">
+        <input
+          id={id}
+          className="input mono"
+          value={audioPath}
+          placeholder="C:\Sounds\effect.mp3"
+          aria-label="Soundboard audio file path"
+          spellCheck={false}
+          onChange={(e) =>
+            onChange({
+              audio_path: e.target.value,
+              volume,
+              playback_mode: playbackMode,
+            })
+          }
+        />
+        <button type="button" className="btn2" onClick={onBrowseAudio}>
+          <DeckIcon name="music" size={12} /> Browse…
+        </button>
+      </div>
+      <div className="sound-row">
+        <span className="flabel">Volume ({volume}%)</span>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={volume}
+          aria-label="Soundboard volume"
+          onChange={(e) =>
+            onChange({
+              audio_path: audioPath,
+              volume: clamp(Number(e.target.value) || 0, 0, 100),
+              playback_mode: playbackMode,
+            })
+          }
+        />
+      </div>
+      <div className="seg" role="group" aria-label="Soundboard playback mode">
+        <button
+          type="button"
+          aria-pressed={playbackMode === "overlap"}
+          onClick={() =>
+            onChange({ audio_path: audioPath, volume, playback_mode: "overlap" })
+          }
+        >
+          Overlap
+        </button>
+        <button
+          type="button"
+          aria-pressed={playbackMode === "restart"}
+          onClick={() =>
+            onChange({ audio_path: audioPath, volume, playback_mode: "restart" })
+          }
+        >
+          Restart
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function LeafActionParamsEditor({
+  actionType,
+  parameters,
+  contextLabel,
+  onChange,
+  onBrowseExe,
+  onBrowseAudio,
+  onError,
+}: {
+  actionType: LeafActionType;
+  parameters: ActionParameters;
+  contextLabel: string;
+  onChange: (nextParams: ActionParameters) => void;
+  onBrowseExe: () => void;
+  onBrowseAudio: () => void;
+  onError: (msg: string) => void;
+}) {
+  switch (actionType) {
+    case "open_url":
+      return (
+        <input
+          className="input mono"
+          placeholder="https://example.com"
+          aria-label={`${contextLabel} URL`}
+          spellCheck={false}
+          value={parameters.url ?? ""}
+          onChange={(e) => onChange({ url: e.target.value })}
+        />
+      );
+    case "launch_app":
+      return (
+        <div className="input-row">
+          <input
+            className="input mono"
+            placeholder="C:\Program Files\App\app.exe"
+            aria-label={`${contextLabel} executable path`}
+            spellCheck={false}
+            value={parameters.app_path ?? ""}
+            onChange={(e) => onChange({ app_path: e.target.value })}
+          />
+          <button type="button" className="btn2" onClick={onBrowseExe}>
+            <DeckIcon name="folder" size={12} /> Browse
+          </button>
+        </div>
+      );
+    case "keyboard_shortcut":
+      return (
+        <ShortcutField
+          value={parameters.shortcut ?? ""}
+          onChange={(shortcut) => onChange({ shortcut })}
+          onError={onError}
+        />
+      );
+    case "type_text":
+    case "text_snippet":
+      return (
+        <TextSnippetFields
+          ariaLabel={`${contextLabel} text`}
+          text={parameters.text ?? ""}
+          pressEnter={Boolean(parameters.press_enter)}
+          onChange={(next) => onChange(next)}
+        />
+      );
+    case "soundboard":
+      return (
+        <SoundboardFields
+          audioPath={parameters.audio_path ?? ""}
+          volume={parameters.volume ?? 100}
+          playbackMode={parameters.playback_mode ?? "overlap"}
+          onChange={(next) => onChange(next)}
+          onBrowseAudio={onBrowseAudio}
+        />
+      );
+    case "stop_audio":
+      return <p className="hint">Halts all active soundboard audio on the host.</p>;
+    case "system_control":
+      return (
+        <select
+          className="input"
+          aria-label={`${contextLabel} system control`}
+          value={parameters.control ?? "media_play_pause"}
+          onChange={(e) => onChange({ control: e.target.value as SystemControlKind })}
+        >
+          {SYSTEM_CONTROL_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      );
+    case "obs_set_scene":
+      return (
+        <input
+          className="input"
+          placeholder="OBS Scene name"
+          aria-label={`${contextLabel} OBS scene name`}
+          maxLength={128}
+          value={parameters.scene_name ?? ""}
+          onChange={(e) => onChange({ scene_name: e.target.value })}
+        />
+      );
+    case "obs_toggle_mute":
+      return (
+        <input
+          className="input"
+          placeholder="OBS Audio input (e.g. Mic/Aux)"
+          aria-label={`${contextLabel} OBS audio input name`}
+          maxLength={128}
+          value={parameters.input_name ?? ""}
+          onChange={(e) => onChange({ input_name: e.target.value })}
+        />
+      );
+    case "obs_toggle_stream":
+    case "obs_toggle_record":
+      return <p className="hint">Triggers OBS Studio WebSocket v5 command.</p>;
+    case "host_ping":
+      return <p className="hint">Verifies host connection.</p>;
+  }
+}
+
 /* ---------- Hardware Deck Keycap & Tray ---------- */
 function Keycap({
   k,
+  liveState,
   size,
   selected,
   dragging,
@@ -708,6 +1057,7 @@ function Keycap({
   capRef,
 }: {
   k: ButtonDraft & { id: string };
+  liveState?: ButtonStateEntry;
   size: number;
   selected: boolean;
   dragging: boolean;
@@ -718,25 +1068,42 @@ function Keycap({
 }) {
   const glyph = Math.round(size * 0.34);
   const fs = clamp(size * 0.12, 10, 13);
+  const toggleStates =
+    k.action.type === "toggle" ? (k.action.parameters.states ?? []) : [];
+  const toggleIdx =
+    toggleStates.length >= 2
+      ? (liveState?.toggle_index ?? 0) % toggleStates.length
+      : -1;
+  const activeToggle = toggleIdx >= 0 ? toggleStates[toggleIdx] : null;
+  const displayLabel = activeToggle?.label?.trim() || k.label;
+  const displayIcon = activeToggle?.icon || k.icon;
+  const displayColor = activeToggle?.color || k.color;
+  const isPlaying = Boolean(liveState?.playing);
+
   return (
     <button
       ref={capRef}
       type="button"
-      className={`cap${selected ? " sel-ring" : ""}${dragging ? " dragging" : ""}`}
-      style={{ "--c": k.color } as CSSProperties}
+      className={`cap${selected ? " sel-ring" : ""}${dragging ? " dragging" : ""}${isPlaying ? " is-playing" : ""}`}
+      style={{ "--c": displayColor } as CSSProperties}
       draggable
       onClick={onClick}
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
       aria-pressed={selected}
-      aria-label={k.label || "Unnamed key"}
+      aria-label={displayLabel || "Unnamed key"}
     >
+      {toggleStates.length >= 2 && (
+        <span className="cap-badge" aria-hidden="true">
+          {toggleIdx + 1}/{toggleStates.length}
+        </span>
+      )}
       <span className="glyph">
-        <DeckIcon name={k.icon} size={glyph} />
+        <DeckIcon name={displayIcon} size={glyph} />
       </span>
-      {k.label && (
+      {displayLabel && (
         <span className="lbl" style={{ fontSize: fs }}>
-          {k.label}
+          {displayLabel}
         </span>
       )}
     </button>
@@ -747,6 +1114,7 @@ function DeckStage({
   surface,
   isFolder,
   effective,
+  buttonStates,
   selected,
   setSelected,
   onSwap,
@@ -755,6 +1123,7 @@ function DeckStage({
   surface: { name: string; grid: GridConfig; buttons: ButtonItem[] };
   isFolder: boolean;
   effective: (b: ButtonItem) => ButtonDraft & { id: string };
+  buttonStates: Record<string, ButtonStateEntry>;
   selected: SlotPos | null;
   setSelected: (pos: SlotPos | null) => void;
   onSwap: (from: SlotPos, to: SlotPos) => void;
@@ -877,6 +1246,7 @@ function DeckStage({
           ) : k ? (
             <Keycap
               k={effective(k)}
+              liveState={buttonStates[k.id]}
               size={size}
               selected={isSel}
               dragging={dragFrom !== null && dragFrom.r === r && dragFrom.c === c}
@@ -1128,10 +1498,38 @@ export function DeckEditor({
     ok: boolean;
     msg: string;
   } | null>(null);
+  const [buttonStates, setButtonStates] = useState<
+    Record<string, ButtonStateEntry>
+  >({});
 
   const fileRef = useRef<HTMLInputElement | null>(null);
   const testTimerRef = useRef<number | null>(null);
   const lastRevisionRef = useRef<number>(config.revision);
+
+  useEffect(() => {
+    const applyPayload = (payload: ButtonStatePayload) => {
+      if (!Array.isArray(payload?.states)) return;
+      const next: Record<string, ButtonStateEntry> = {};
+      for (const entry of payload.states) {
+        if (entry?.button_id) {
+          next[entry.button_id] = entry;
+        }
+      }
+      setButtonStates(next);
+    };
+
+    void invoke<ButtonStatePayload>("get_button_states")
+      .then(applyPayload)
+      .catch(() => {});
+
+    const unlisten = listen<ButtonStatePayload>(
+      "button-states-changed",
+      (ev) => applyPayload(ev.payload),
+    );
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
 
   // Sync incoming external revisions when no local edits are pending, or after Save & Sync.
   useEffect(() => {
@@ -1172,6 +1570,9 @@ export function DeckEditor({
     for (const a of workingConfig.actions) map.set(a.id, a);
     for (const d of Object.values(drafts)) {
       map.set(d.action.id, d.action);
+      if (d.secondaryAction) {
+        map.set(d.secondaryAction.id, d.secondaryAction);
+      }
     }
     return map;
   }, [drafts, workingConfig.actions]);
@@ -1253,6 +1654,10 @@ export function DeckEditor({
       icon: b.icon ?? "zap",
       color: (b.color ?? "#0A84FF").toUpperCase(),
       action: buildActionForButton(b, b.action_id ? savedActionsById.get(b.action_id) : undefined),
+      secondaryAction:
+        b.secondary_action_id && savedActionsById.get(b.secondary_action_id)
+          ? structuredClone(savedActionsById.get(b.secondary_action_id)!)
+          : null,
     }),
     [savedActionsById],
   );
@@ -1270,6 +1675,10 @@ export function DeckEditor({
           b,
           b.action_id ? workingActionsById.get(b.action_id) : undefined,
         ),
+        secondaryAction:
+          b.secondary_action_id && workingActionsById.get(b.secondary_action_id)
+            ? structuredClone(workingActionsById.get(b.secondary_action_id)!)
+            : null,
       };
     },
     [drafts, workingActionsById],
@@ -1546,10 +1955,10 @@ export function DeckEditor({
         ? remaining[0].id
         : config.active_profile_id;
 
-    // Clean orphan actions (including nested folder actions)
+    // Clean orphan actions (including nested folder actions & secondary hold actions)
     const referenced = new Set(
       collectReachableButtons(remaining, savedActionsById)
-        .map((b) => b.action_id)
+        .flatMap((b) => [b.action_id, b.secondary_action_id])
         .filter((x): x is string => Boolean(x)),
     );
     await commitMetaConfig(
@@ -1624,7 +2033,7 @@ export function DeckEditor({
     );
     const referenced = new Set(
       collectReachableButtons(nextProfiles, savedActionsById)
-        .map((b) => b.action_id)
+        .flatMap((b) => [b.action_id, b.secondary_action_id])
         .filter((x): x is string => Boolean(x)),
     );
     await commitMetaConfig(
@@ -1665,6 +2074,7 @@ export function DeckEditor({
         icon: eff.icon,
         color: eff.color,
         action: eff.action,
+        secondaryAction: eff.secondaryAction,
         ...partial,
       },
     }));
@@ -1717,6 +2127,7 @@ export function DeckEditor({
           icon: tpl.icon,
           color: tpl.color,
           action: tpl.action,
+          secondaryAction: null,
         },
       }));
       return;
@@ -1836,6 +2247,15 @@ export function DeckEditor({
         name: d.action.name.trim() || cleanLabel,
       };
       actionMap.set(nextAction.id, nextAction);
+      let nextSecondaryId: string | null = null;
+      if (d.secondaryAction) {
+        const nextSec: ActionConfig = {
+          ...structuredClone(d.secondaryAction),
+          name: d.secondaryAction.name.trim() || `${cleanLabel} (Hold)`,
+        };
+        actionMap.set(nextSec.id, nextSec);
+        nextSecondaryId = nextSec.id;
+      }
       return {
         ...b,
         label: cleanLabel,
@@ -1844,6 +2264,7 @@ export function DeckEditor({
           ? d.color.toUpperCase()
           : "#0A84FF",
         action_id: nextAction.id,
+        secondary_action_id: nextSecondaryId,
       };
     };
 
@@ -1860,7 +2281,7 @@ export function DeckEditor({
     const queue: string[] = nextProfiles
       .flatMap((p) => p.pages)
       .flatMap((g) => g.buttons)
-      .map((b) => b.action_id)
+      .flatMap((b) => [b.action_id, b.secondary_action_id])
       .filter((x): x is string => Boolean(x));
 
     while (queue.length > 0) {
@@ -1891,8 +2312,10 @@ export function DeckEditor({
       };
 
       for (const childBtn of folderButtons) {
-        if (childBtn.action_id && !referencedActionIds.has(childBtn.action_id)) {
-          queue.push(childBtn.action_id);
+        for (const aid of [childBtn.action_id, childBtn.secondary_action_id]) {
+          if (aid && !referencedActionIds.has(aid)) {
+            queue.push(aid);
+          }
         }
       }
     }
@@ -2058,7 +2481,10 @@ export function DeckEditor({
     if (!eff) return;
     setTestStatus(null);
     try {
-      const msg = await invoke<string>("test_action", { action: eff.action });
+      const msg = await invoke<string>("test_action", {
+        action: eff.action,
+        buttonId: selKey?.id ?? null,
+      });
       setTestStatus({ ok: true, msg: msg || "Succeeded" });
     } catch (err) {
       setTestStatus({ ok: false, msg: `Failed · ${String(err)}` });
@@ -2126,12 +2552,14 @@ export function DeckEditor({
   const activeTabId: InspectorActionTab =
     eff?.action.type === "host_ping"
       ? "system_control"
-      : eff?.action.type === "obs_toggle_stream" ||
-          eff?.action.type === "obs_toggle_record" ||
-          eff?.action.type === "obs_set_scene" ||
-          eff?.action.type === "obs_toggle_mute"
-        ? "obs"
-        : (eff?.action.type ?? "open_url");
+      : eff?.action.type === "type_text"
+        ? "text_snippet"
+        : eff?.action.type === "obs_toggle_stream" ||
+            eff?.action.type === "obs_toggle_record" ||
+            eff?.action.type === "obs_set_scene" ||
+            eff?.action.type === "obs_toggle_mute"
+          ? "obs"
+          : (eff?.action.type ?? "open_url");
   const activeTabMeta =
     ACTION_TABS.find((t) => t.id === activeTabId) ?? ACTION_TABS[0];
 
@@ -2139,7 +2567,9 @@ export function DeckEditor({
     ? STARTER_PRESETS.find((p) =>
         p.id === "obs"
           ? eff.action.type.startsWith("obs_")
-          : p.targetType === eff.action.type,
+          : p.id === "snippet"
+            ? eff.action.type === "text_snippet" || eff.action.type === "type_text"
+            : p.targetType === eff.action.type,
       )?.id
     : undefined;
 
@@ -2161,6 +2591,33 @@ export function DeckEditor({
             : keepObsType === "obs_toggle_mute"
               ? { input_name: prevParams.input_name || "Mic/Aux" }
               : {},
+      });
+      return;
+    }
+    if (nextType === "toggle") {
+      const existingStates = prevParams.states;
+      patchSelectedAction({
+        type: "toggle",
+        target: "windows_host",
+        parameters: {
+          states:
+            existingStates && existingStates.length >= MIN_TOGGLE_STATES
+              ? existingStates
+              : [
+                  {
+                    label: eff.label || "State 1",
+                    icon: eff.icon || "zap",
+                    color: eff.color || "#30D158",
+                    actions: [{ type: "host_ping", parameters: {} }],
+                  },
+                  {
+                    label: "State 2",
+                    icon: "moon",
+                    color: "#FF453A",
+                    actions: [{ type: "host_ping", parameters: {} }],
+                  },
+                ],
+        },
       });
       return;
     }
@@ -2190,16 +2647,27 @@ export function DeckEditor({
       return;
     }
 
-    const nextParams =
+    const nextParams: ActionParameters =
       nextType === "open_url"
         ? { url: prevParams.url || "https://" }
         : nextType === "launch_app"
           ? { app_path: prevParams.app_path || "" }
           : nextType === "keyboard_shortcut"
             ? { shortcut: prevParams.shortcut || "" }
-            : nextType === "type_text"
-              ? { text: prevParams.text || "" }
-              : { control: prevParams.control || "media_play_pause" };
+            : nextType === "text_snippet"
+              ? {
+                  text: prevParams.text || "",
+                  press_enter: Boolean(prevParams.press_enter),
+                }
+              : nextType === "soundboard"
+                ? {
+                    audio_path: prevParams.audio_path || "",
+                    volume: prevParams.volume ?? 100,
+                    playback_mode: prevParams.playback_mode ?? "overlap",
+                  }
+                : nextType === "stop_audio"
+                  ? {}
+                  : { control: prevParams.control || "media_play_pause" };
     patchSelectedAction({
       type: nextType,
       target: "windows_host",
@@ -2218,23 +2686,95 @@ export function DeckEditor({
     });
   };
 
-  const handleBrowseStepExe = async (stepIndex: number) => {
+  const updateToggleStates = (
+    updater: (states: ToggleStateItem[]) => ToggleStateItem[],
+  ) => {
+    if (!eff) return;
+    const current = eff.action.parameters.states ?? [];
+    patchSelectedAction({
+      parameters: {
+        ...eff.action.parameters,
+        states: updater(current),
+      },
+    });
+  };
+
+  const pickExePath = async (): Promise<string | null> => {
     try {
-      const picked = await invoke<string | null>("pick_executable");
-      if (!picked) return;
-      updateSequenceSteps((steps) =>
-        steps.map((s, i) =>
-          i === stepIndex
-            ? {
-                ...s,
-                action: { type: "launch_app", parameters: { app_path: picked } },
-              }
-            : s,
-        ),
-      );
+      return await invoke<string | null>("pick_executable");
     } catch (err) {
       onToast(String(err), false);
+      return null;
     }
+  };
+
+  const pickAudioPath = async (): Promise<string | null> => {
+    try {
+      return await invoke<string | null>("pick_audio_file");
+    } catch (err) {
+      onToast(String(err), false);
+      return null;
+    }
+  };
+
+  const handleBrowseStepExe = async (stepIndex: number) => {
+    const picked = await pickExePath();
+    if (!picked) return;
+    updateSequenceSteps((steps) =>
+      steps.map((s, i) =>
+        i === stepIndex
+          ? {
+              ...s,
+              action: { type: "launch_app", parameters: { app_path: picked } },
+            }
+          : s,
+      ),
+    );
+  };
+
+  const handleBrowseStepAudio = async (stepIndex: number) => {
+    const picked = await pickAudioPath();
+    if (!picked) return;
+    updateSequenceSteps((steps) =>
+      steps.map((s, i) =>
+        i === stepIndex
+          ? {
+              ...s,
+              action: {
+                type: "soundboard",
+                parameters: {
+                  ...s.action.parameters,
+                  audio_path: picked,
+                  volume: s.action.parameters.volume ?? 100,
+                  playback_mode: s.action.parameters.playback_mode ?? "overlap",
+                },
+              },
+            }
+          : s,
+      ),
+    );
+  };
+
+  const handleBrowseTopSoundboard = async () => {
+    const picked = await pickAudioPath();
+    if (!picked || !eff) return;
+    const baseName = picked.split(/[/\\]/).pop()?.replace(/\.(mp3|wav|ogg)$/i, "") ?? "";
+    const isDefaultLabel = DEFAULT_LABELS.has(
+      (eff.label || "").trim().toLowerCase(),
+    );
+    patchSelected({
+      ...(isDefaultLabel && baseName ? { label: baseName.slice(0, 24) } : {}),
+      action: {
+        ...eff.action,
+        type: "soundboard",
+        name: baseName ? `Sound: ${baseName}` : eff.action.name,
+        parameters: {
+          audio_path: picked,
+          volume: eff.action.parameters.volume ?? 100,
+          playback_mode: eff.action.parameters.playback_mode ?? "overlap",
+        },
+      },
+    });
   };
 
   const handleOpenFolder = () => {
@@ -2632,6 +3172,7 @@ export function DeckEditor({
           surface={activeSurface}
           isFolder={Boolean(activeFolder)}
           effective={effective}
+          buttonStates={buttonStates}
           selected={selected}
           setSelected={setSelected}
           onSwap={onSwap}
@@ -2918,21 +3459,339 @@ export function DeckEditor({
                 />
               )}
 
-              {eff.action.type === "type_text" && (
-                <div className="field">
-                  <label htmlFor="snip">Text to type</label>
-                  <textarea
-                    id="snip"
-                    className="input"
-                    maxLength={1000}
-                    value={eff.action.parameters.text ?? ""}
-                    placeholder="Typed into the focused window…"
-                    onChange={(e) =>
-                      patchSelectedAction({
-                        parameters: { text: e.target.value },
-                      })
+              {(eff.action.type === "type_text" ||
+                eff.action.type === "text_snippet") && (
+                <TextSnippetFields
+                  id="snip"
+                  text={eff.action.parameters.text ?? ""}
+                  pressEnter={Boolean(eff.action.parameters.press_enter)}
+                  onChange={(next) => patchSelectedAction({ parameters: next })}
+                />
+              )}
+
+              {eff.action.type === "soundboard" && (
+                <SoundboardFields
+                  id="soundboard-path"
+                  audioPath={eff.action.parameters.audio_path ?? ""}
+                  volume={eff.action.parameters.volume ?? 100}
+                  playbackMode={eff.action.parameters.playback_mode ?? "overlap"}
+                  onChange={(next) => patchSelectedAction({ parameters: next })}
+                  onBrowseAudio={() => void handleBrowseTopSoundboard()}
+                />
+              )}
+
+              {eff.action.type === "stop_audio" && (
+                <p className="hint">
+                  Immediately stops all active soundboard clips playing on the Windows host.
+                </p>
+              )}
+
+              {eff.action.type === "toggle" && (
+                <div className="seq-editor">
+                  <div className="seq-list">
+                    {(eff.action.parameters.states ?? []).map((st, sIdx, allStates) => (
+                      <div key={sIdx} className="seq-step">
+                        <div className="seq-step-head">
+                          <span className="seq-badge">State {sIdx + 1}</span>
+                          <input
+                            className="input"
+                            style={{ flex: 1, minWidth: 0, height: 26, fontSize: 12 }}
+                            maxLength={24}
+                            aria-label={`State ${sIdx + 1} label`}
+                            placeholder={`State ${sIdx + 1}`}
+                            value={st.label}
+                            onChange={(e) => {
+                              const label = e.target.value;
+                              updateToggleStates((states) =>
+                                states.map((item, i) =>
+                                  i === sIdx ? { ...item, label } : item,
+                                ),
+                              );
+                            }}
+                          />
+                          <div className="seq-tools">
+                            <button
+                              type="button"
+                              className="icon-btn sm"
+                              aria-label={`Move state ${sIdx + 1} up`}
+                              disabled={sIdx === 0}
+                              onClick={() =>
+                                updateToggleStates((states) => {
+                                  const next = [...states];
+                                  [next[sIdx - 1], next[sIdx]] = [
+                                    next[sIdx],
+                                    next[sIdx - 1],
+                                  ];
+                                  return next;
+                                })
+                              }
+                            >
+                              <DeckIcon name="arrow-up" size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn sm"
+                              aria-label={`Move state ${sIdx + 1} down`}
+                              disabled={sIdx === allStates.length - 1}
+                              onClick={() =>
+                                updateToggleStates((states) => {
+                                  const next = [...states];
+                                  [next[sIdx], next[sIdx + 1]] = [
+                                    next[sIdx + 1],
+                                    next[sIdx],
+                                  ];
+                                  return next;
+                                })
+                              }
+                            >
+                              <DeckIcon name="arrow-down" size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn sm"
+                              aria-label={`Delete state ${sIdx + 1}`}
+                              disabled={allStates.length <= MIN_TOGGLE_STATES}
+                              onClick={() =>
+                                updateToggleStates((states) =>
+                                  states.filter((_, i) => i !== sIdx),
+                                )
+                              }
+                            >
+                              <DeckIcon name="trash" size={12} />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="toggle-style-row">
+                          <select
+                            className="seq-select"
+                            aria-label={`State ${sIdx + 1} icon`}
+                            value={st.icon ?? eff.icon}
+                            onChange={(e) => {
+                              const icon = e.target.value;
+                              updateToggleStates((states) =>
+                                states.map((item, i) =>
+                                  i === sIdx ? { ...item, icon } : item,
+                                ),
+                              );
+                            }}
+                          >
+                            {DECK_ICONS.map((ic) => (
+                              <option key={ic.id} value={ic.id}>
+                                Icon: {ic.label}
+                              </option>
+                            ))}
+                          </select>
+                          <div className="toggle-colors" role="group" aria-label={`State ${sIdx + 1} color`}>
+                            {DECK_COLORS.map((hex) => (
+                              <button
+                                key={hex}
+                                type="button"
+                                className={`toggle-color-dot${(st.color ?? eff.color).toUpperCase() === hex ? " on" : ""}`}
+                                style={{ background: hex }}
+                                aria-label={`Color ${hex}`}
+                                onClick={() =>
+                                  updateToggleStates((states) =>
+                                    states.map((item, i) =>
+                                      i === sIdx ? { ...item, color: hex } : item,
+                                    ),
+                                  )
+                                }
+                              />
+                            ))}
+                          </div>
+                        </div>
+
+                        {st.actions.map((sub, aIdx, allSubs) => (
+                          <div key={aIdx} className="toggle-subaction">
+                            <div className="seq-step-head">
+                              <span className="seq-badge">Action {aIdx + 1}</span>
+                              <select
+                                className="seq-select"
+                                aria-label={`State ${sIdx + 1} action ${aIdx + 1} type`}
+                                value={sub.type}
+                                onChange={(e) => {
+                                  const nextType = e.target.value as LeafActionType;
+                                  updateToggleStates((states) =>
+                                    states.map((item, i) =>
+                                      i === sIdx
+                                        ? {
+                                            ...item,
+                                            actions: item.actions.map((a, j) =>
+                                              j === aIdx
+                                                ? {
+                                                    type: nextType,
+                                                    parameters:
+                                                      defaultParametersForLeafType(
+                                                        nextType,
+                                                      ),
+                                                  }
+                                                : a,
+                                            ),
+                                          }
+                                        : item,
+                                    ),
+                                  );
+                                }}
+                              >
+                                {SEQUENCE_STEP_TYPES.map((opt) => (
+                                  <option key={opt.type} value={opt.type}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                className="icon-btn sm"
+                                aria-label={`Delete state ${sIdx + 1} action ${aIdx + 1}`}
+                                disabled={allSubs.length <= 1}
+                                onClick={() =>
+                                  updateToggleStates((states) =>
+                                    states.map((item, i) =>
+                                      i === sIdx
+                                        ? {
+                                            ...item,
+                                            actions: item.actions.filter(
+                                              (_, j) => j !== aIdx,
+                                            ),
+                                          }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                              >
+                                <DeckIcon name="trash" size={12} />
+                              </button>
+                            </div>
+
+                            <LeafActionParamsEditor
+                              actionType={sub.type}
+                              parameters={sub.parameters}
+                              contextLabel={`State ${sIdx + 1} action ${aIdx + 1}`}
+                              onChange={(parameters) =>
+                                updateToggleStates((states) =>
+                                  states.map((item, i) =>
+                                    i === sIdx
+                                      ? {
+                                          ...item,
+                                          actions: item.actions.map((a, j) =>
+                                            j === aIdx ? { ...a, parameters } : a,
+                                          ),
+                                        }
+                                      : item,
+                                  ),
+                                )
+                              }
+                              onBrowseExe={() => {
+                                void pickExePath().then((picked) => {
+                                  if (!picked) return;
+                                  updateToggleStates((states) =>
+                                    states.map((item, i) =>
+                                      i === sIdx
+                                        ? {
+                                            ...item,
+                                            actions: item.actions.map((a, j) =>
+                                              j === aIdx
+                                                ? {
+                                                    type: "launch_app",
+                                                    parameters: { app_path: picked },
+                                                  }
+                                                : a,
+                                            ),
+                                          }
+                                        : item,
+                                    ),
+                                  );
+                                });
+                              }}
+                              onBrowseAudio={() => {
+                                void pickAudioPath().then((picked) => {
+                                  if (!picked) return;
+                                  updateToggleStates((states) =>
+                                    states.map((item, i) =>
+                                      i === sIdx
+                                        ? {
+                                            ...item,
+                                            actions: item.actions.map((a, j) =>
+                                              j === aIdx
+                                                ? {
+                                                    type: "soundboard",
+                                                    parameters: {
+                                                      ...a.parameters,
+                                                      audio_path: picked,
+                                                      volume:
+                                                        a.parameters.volume ?? 100,
+                                                      playback_mode:
+                                                        a.parameters.playback_mode ??
+                                                        "overlap",
+                                                    },
+                                                  }
+                                                : a,
+                                            ),
+                                          }
+                                        : item,
+                                    ),
+                                  );
+                                });
+                              }}
+                              onError={(msg) => onToast(msg, false)}
+                            />
+                          </div>
+                        ))}
+
+                        <button
+                          type="button"
+                          className="btn2"
+                          style={{ alignSelf: "flex-start" }}
+                          disabled={st.actions.length >= MAX_TOGGLE_ACTIONS_PER_STATE}
+                          onClick={() =>
+                            updateToggleStates((states) =>
+                              states.map((item, i) =>
+                                i === sIdx
+                                  ? {
+                                      ...item,
+                                      actions: [
+                                        ...item.actions,
+                                        {
+                                          type: "keyboard_shortcut",
+                                          parameters: { shortcut: "" },
+                                        },
+                                      ],
+                                    }
+                                  : item,
+                              ),
+                            )
+                          }
+                        >
+                          <DeckIcon name="plus" size={12} /> Add Sub-Action
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn2"
+                    style={{ alignSelf: "flex-start" }}
+                    disabled={
+                      (eff.action.parameters.states?.length ?? 0) >=
+                      MAX_TOGGLE_STATES
                     }
-                  />
+                    onClick={() =>
+                      updateToggleStates((states) => [
+                        ...states,
+                        {
+                          label: `State ${states.length + 1}`,
+                          icon: eff.icon || "zap",
+                          color:
+                            DECK_COLORS[states.length % DECK_COLORS.length],
+                          actions: [{ type: "host_ping", parameters: {} }],
+                        },
+                      ])
+                    }
+                  >
+                    <DeckIcon name="plus" size={13} /> Add State
+                  </button>
                 </div>
               )}
 
@@ -3149,211 +4008,26 @@ export function DeckEditor({
                           </div>
                         </div>
 
-                        {step.action.type === "open_url" && (
-                          <input
-                            className="input mono"
-                            placeholder="https://example.com"
-                            aria-label={`Step ${idx + 1} URL`}
-                            spellCheck={false}
-                            value={step.action.parameters.url ?? ""}
-                            onChange={(e) => {
-                              const url = e.target.value;
-                              updateSequenceSteps((steps) =>
-                                steps.map((s, i) =>
-                                  i === idx
-                                    ? {
-                                        ...s,
-                                        action: {
-                                          ...s.action,
-                                          parameters: { url },
-                                        },
-                                      }
-                                    : s,
-                                ),
-                              );
-                            }}
-                          />
-                        )}
-
-                        {step.action.type === "launch_app" && (
-                          <div className="input-row">
-                            <input
-                              className="input mono"
-                              placeholder="C:\Program Files\App\app.exe"
-                              aria-label={`Step ${idx + 1} executable path`}
-                              spellCheck={false}
-                              value={step.action.parameters.app_path ?? ""}
-                              onChange={(e) => {
-                                const app_path = e.target.value;
-                                updateSequenceSteps((steps) =>
-                                  steps.map((s, i) =>
-                                    i === idx
-                                      ? {
-                                          ...s,
-                                          action: {
-                                            ...s.action,
-                                            parameters: { app_path },
-                                          },
-                                        }
-                                      : s,
-                                  ),
-                                );
-                              }}
-                            />
-                            <button
-                              type="button"
-                              className="btn2"
-                              onClick={() => void handleBrowseStepExe(idx)}
-                            >
-                              <DeckIcon name="folder" size={12} /> Browse
-                            </button>
-                          </div>
-                        )}
-
-                        {step.action.type === "keyboard_shortcut" && (
-                          <ShortcutField
-                            value={step.action.parameters.shortcut ?? ""}
-                            onChange={(shortcut) =>
-                              updateSequenceSteps((steps) =>
-                                steps.map((s, i) =>
-                                  i === idx
-                                    ? {
-                                        ...s,
-                                        action: {
-                                          ...s.action,
-                                          parameters: { shortcut },
-                                        },
-                                      }
-                                    : s,
-                                ),
-                              )
-                            }
-                            onError={(msg) => onToast(msg, false)}
-                          />
-                        )}
-
-                        {step.action.type === "type_text" && (
-                          <textarea
-                            className="input"
-                            maxLength={1000}
-                            aria-label={`Step ${idx + 1} text`}
-                            placeholder="Text to type…"
-                            value={step.action.parameters.text ?? ""}
-                            onChange={(e) => {
-                              const text = e.target.value;
-                              updateSequenceSteps((steps) =>
-                                steps.map((s, i) =>
-                                  i === idx
-                                    ? {
-                                        ...s,
-                                        action: {
-                                          ...s.action,
-                                          parameters: { text },
-                                        },
-                                      }
-                                    : s,
-                                ),
-                              );
-                            }}
-                          />
-                        )}
-
-                        {step.action.type === "system_control" && (
-                          <select
-                            className="input"
-                            aria-label={`Step ${idx + 1} system control`}
-                            value={
-                              step.action.parameters.control ?? "media_play_pause"
-                            }
-                            onChange={(e) => {
-                              const control = e.target.value as SystemControlKind;
-                              updateSequenceSteps((steps) =>
-                                steps.map((s, i) =>
-                                  i === idx
-                                    ? {
-                                        ...s,
-                                        action: {
-                                          ...s.action,
-                                          parameters: { control },
-                                        },
-                                      }
-                                    : s,
-                                ),
-                              );
-                            }}
-                          >
-                            {SYSTEM_CONTROL_OPTIONS.map((opt) => (
-                              <option key={opt.value} value={opt.value}>
-                                {opt.label}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-
-                        {step.action.type === "obs_set_scene" && (
-                          <input
-                            className="input"
-                            placeholder="OBS Scene name"
-                            aria-label={`Step ${idx + 1} OBS scene name`}
-                            maxLength={128}
-                            value={step.action.parameters.scene_name ?? ""}
-                            onChange={(e) => {
-                              const scene_name = e.target.value;
-                              updateSequenceSteps((steps) =>
-                                steps.map((s, i) =>
-                                  i === idx
-                                    ? {
-                                        ...s,
-                                        action: {
-                                          ...s.action,
-                                          parameters: { scene_name },
-                                        },
-                                      }
-                                    : s,
-                                ),
-                              );
-                            }}
-                          />
-                        )}
-
-                        {step.action.type === "obs_toggle_mute" && (
-                          <input
-                            className="input"
-                            placeholder="OBS Audio input (e.g. Mic/Aux)"
-                            aria-label={`Step ${idx + 1} OBS audio input name`}
-                            maxLength={128}
-                            value={step.action.parameters.input_name ?? ""}
-                            onChange={(e) => {
-                              const input_name = e.target.value;
-                              updateSequenceSteps((steps) =>
-                                steps.map((s, i) =>
-                                  i === idx
-                                    ? {
-                                        ...s,
-                                        action: {
-                                          ...s.action,
-                                          parameters: { input_name },
-                                        },
-                                      }
-                                    : s,
-                                ),
-                              );
-                            }}
-                          />
-                        )}
-
-                        {(step.action.type === "obs_toggle_stream" ||
-                          step.action.type === "obs_toggle_record") && (
-                          <p className="hint">
-                            Triggers OBS Studio WebSocket v5 command.
-                          </p>
-                        )}
-
-                        {step.action.type === "host_ping" && (
-                          <p className="hint">
-                            Verifies host connection before continuing.
-                          </p>
-                        )}
+                        <LeafActionParamsEditor
+                          actionType={step.action.type}
+                          parameters={step.action.parameters}
+                          contextLabel={`Step ${idx + 1}`}
+                          onChange={(parameters) =>
+                            updateSequenceSteps((steps) =>
+                              steps.map((s, i) =>
+                                i === idx
+                                  ? {
+                                      ...s,
+                                      action: { ...s.action, parameters },
+                                    }
+                                  : s,
+                              ),
+                            )
+                          }
+                          onBrowseExe={() => void handleBrowseStepExe(idx)}
+                          onBrowseAudio={() => void handleBrowseStepAudio(idx)}
+                          onError={(msg) => onToast(msg, false)}
+                        />
 
                         <div className="seq-delay-row">
                           <label htmlFor={`seq-delay-${idx}`}>
@@ -3438,6 +4112,89 @@ export function DeckEditor({
                     <DeckIcon name="folder" size={13} /> Open Folder
                   </button>
                 </div>
+              )}
+            </div>
+
+            <div className="group">
+              <p className="group-title">Hold Action (500ms)</p>
+              <select
+                className="input"
+                aria-label="Long-press secondary action"
+                value={eff.secondaryAction ? eff.secondaryAction.type : ""}
+                onChange={(e) => {
+                  const val = e.target.value as LeafActionType | "";
+                  if (!val) {
+                    patchSelected({ secondaryAction: null });
+                    return;
+                  }
+                  const secId =
+                    eff.secondaryAction?.id ?? makeUniqueId("act");
+                  patchSelected({
+                    secondaryAction: {
+                      id: secId,
+                      name: `${eff.label || "Key"} (Hold)`,
+                      target: "windows_host",
+                      enabled: true,
+                      type: val,
+                      parameters: defaultParametersForLeafType(val),
+                    },
+                  });
+                }}
+              >
+                <option value="">None (show key details on hold)</option>
+                {SEQUENCE_STEP_TYPES.map((opt) => (
+                  <option key={opt.type} value={opt.type}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+
+              {eff.secondaryAction && (
+                <LeafActionParamsEditor
+                  actionType={eff.secondaryAction.type as LeafActionType}
+                  parameters={eff.secondaryAction.parameters}
+                  contextLabel="Hold action"
+                  onChange={(parameters) =>
+                    patchSelected({
+                      secondaryAction: {
+                        ...eff.secondaryAction!,
+                        parameters,
+                      },
+                    })
+                  }
+                  onBrowseExe={() => {
+                    void pickExePath().then((picked) => {
+                      if (!picked || !eff.secondaryAction) return;
+                      patchSelected({
+                        secondaryAction: {
+                          ...eff.secondaryAction,
+                          type: "launch_app",
+                          parameters: { app_path: picked },
+                        },
+                      });
+                    });
+                  }}
+                  onBrowseAudio={() => {
+                    void pickAudioPath().then((picked) => {
+                      if (!picked || !eff.secondaryAction) return;
+                      patchSelected({
+                        secondaryAction: {
+                          ...eff.secondaryAction,
+                          type: "soundboard",
+                          parameters: {
+                            ...eff.secondaryAction.parameters,
+                            audio_path: picked,
+                            volume: eff.secondaryAction.parameters.volume ?? 100,
+                            playback_mode:
+                              eff.secondaryAction.parameters.playback_mode ??
+                              "overlap",
+                          },
+                        },
+                      });
+                    });
+                  }}
+                  onError={(msg) => onToast(msg, false)}
+                />
               )}
             </div>
           </div>

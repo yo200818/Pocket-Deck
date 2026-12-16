@@ -41,6 +41,8 @@ const requiredPermissions = [
   "android.permission.INTERNET",
   "android.permission.ACCESS_NETWORK_STATE",
   "android.permission.WAKE_LOCK",
+  "android.permission.VIBRATE",
+  "android.permission.REQUEST_INSTALL_PACKAGES",
 ];
 
 for (const perm of requiredPermissions) {
@@ -105,9 +107,42 @@ if (!manifest.includes("android:configChanges")) {
   manifestChanged = true;
 }
 
+const xmlResDir = path.join(androidMainDir, "res", "xml");
+fs.mkdirSync(xmlResDir, { recursive: true });
+const filePathsXmlPath = path.join(xmlResDir, "file_paths.xml");
+const desiredFilePathsXml = `<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="apk_updates" path="updates/" />
+</paths>
+`;
+if (
+  !fs.existsSync(filePathsXmlPath) ||
+  fs.readFileSync(filePathsXmlPath, "utf8") !== desiredFilePathsXml
+) {
+  fs.writeFileSync(filePathsXmlPath, desiredFilePathsXml, "utf8");
+  console.log("[prepare-android] Wrote res/xml/file_paths.xml for FileProvider APK updates.");
+}
+
+if (!manifest.includes("androidx.core.content.FileProvider")) {
+  const providerBlock = `        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="\${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>`;
+  manifest = manifest.replace(
+    /<\/application>/i,
+    `${providerBlock}\n    </application>`,
+  );
+  manifestChanged = true;
+}
+
 if (manifestChanged) {
   fs.writeFileSync(manifestPath, manifest, "utf8");
-  console.log("[prepare-android] Patched AndroidManifest.xml for LAN ws:// & orientation handling.");
+  console.log("[prepare-android] Patched AndroidManifest.xml for LAN ws://, FileProvider & orientation handling.");
 }
 
 // Pin compileSdk to 36 (required by :tauri-android AAR metadata), targetSdk to 35,
@@ -127,9 +162,24 @@ if (fs.existsSync(appGradlePath)) {
     fs.writeFileSync(appGradlePath, nextGradle, "utf8");
     console.log("[prepare-android] Pinned compileSdk=36 and targetSdk=35 in app/build.gradle.kts.");
   }
+
+  const proguardPath = path.join(path.dirname(appGradlePath), "proguard-pocketdeck.pro");
+  const desiredProguard = `-keepattributes JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class **.PocketDeckAndroidBridge { *; }
+`;
+  if (
+    !fs.existsSync(proguardPath) ||
+    fs.readFileSync(proguardPath, "utf8") !== desiredProguard
+  ) {
+    fs.writeFileSync(proguardPath, desiredProguard, "utf8");
+    console.log("[prepare-android] Wrote proguard-pocketdeck.pro to preserve WebView JS bridge.");
+  }
 }
 
-// Ensure edge-to-edge fallback on older Android versions if the generated MainActivity doesn't already call it.
+// Ensure edge-to-edge fallback and register PocketDeckAndroidBridge in MainActivity.kt.
 const javaRoot = path.join(androidMainDir, "java");
 function findMainActivity(dir) {
   if (!fs.existsSync(dir)) return null;
@@ -148,6 +198,279 @@ function findMainActivity(dir) {
 const mainActivityPath = findMainActivity(javaRoot);
 if (mainActivityPath) {
   let kt = fs.readFileSync(mainActivityPath, "utf8");
+  let ktChanged = false;
+
+  const pkgMatch = kt.match(/^\s*package\s+([^\r\n]+)/m);
+  if (pkgMatch) {
+    const pkgName = pkgMatch[1].trim();
+    const bridgePath = path.join(path.dirname(mainActivityPath), "PocketDeckAndroidBridge.kt");
+    const bridgeSource = `package ${pkgName}
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import androidx.core.content.FileProvider
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+
+class PocketDeckAndroidBridge(
+  private val activity: Activity,
+  private val webView: WebView,
+) {
+  private val downloading = AtomicBoolean(false)
+
+  private fun emitUpdateEvent(
+    status: String,
+    progress: Int? = null,
+    version: String? = null,
+    message: String? = null,
+  ) {
+    val payload = JSONObject().apply {
+      put("status", status)
+      if (progress != null) put("progress", progress)
+      if (version != null) put("version", version)
+      if (message != null) put("message", message)
+    }
+    val script = "window.__pocketdeckUpdateEvent && window.__pocketdeckUpdateEvent($payload);"
+    webView.post {
+      webView.evaluateJavascript(script, null)
+    }
+  }
+
+  private fun updatesApkFile(): File {
+    val updatesDir = File(activity.cacheDir, "updates")
+    if (!updatesDir.exists()) {
+      updatesDir.mkdirs()
+    }
+    return File(updatesDir, "PocketDeck-update.apk")
+  }
+
+  private fun launchApkInstaller(apkFile: File): Boolean {
+    return try {
+      val authority = "\${activity.packageName}.fileprovider"
+      val contentUri = FileProvider.getUriForFile(activity, authority, apkFile)
+      val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(contentUri, "application/vnd.android.package-archive")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      activity.startActivity(intent)
+      emitUpdateEvent("installing", 100, null, "Android installer launched.")
+      true
+    } catch (err: Exception) {
+      emitUpdateEvent("error", null, null, "Failed to open installer: \${err.message ?: err}")
+      false
+    }
+  }
+
+  @JavascriptInterface
+  fun triggerHaptic(durationMs: Int = 10) {
+    val clamped = durationMs.coerceIn(5, 60).toLong()
+    webView.post {
+      webView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+    try {
+      val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val mgr = activity.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+        mgr?.defaultVibrator
+      } else {
+        @Suppress("DEPRECATION")
+        activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+      }
+      if (vibrator?.hasVibrator() == true) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          vibrator.vibrate(VibrationEffect.createOneShot(clamped, VibrationEffect.DEFAULT_AMPLITUDE))
+        } else {
+          @Suppress("DEPRECATION")
+          vibrator.vibrate(clamped)
+        }
+      }
+    } catch (_: Exception) {
+      // Haptic View feedback already dispatched above.
+    }
+  }
+
+  @JavascriptInterface
+  fun getAppVersion(): String {
+    return try {
+      val pm = activity.packageManager
+      val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        pm.getPackageInfo(activity.packageName, PackageManager.PackageInfoFlags.of(0))
+      } else {
+        @Suppress("DEPRECATION")
+        pm.getPackageInfo(activity.packageName, 0)
+      }
+      info.versionName ?: "1.1.0"
+    } catch (_: Exception) {
+      "1.1.0"
+    }
+  }
+
+  @JavascriptInterface
+  fun canInstallPackages(): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      activity.packageManager.canRequestPackageInstalls()
+    } else {
+      true
+    }
+  }
+
+  @JavascriptInterface
+  fun openInstallPermissionSettings() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val intent = Intent(
+        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+        Uri.parse("package:\${activity.packageName}"),
+      ).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      activity.startActivity(intent)
+    }
+  }
+
+  @JavascriptInterface
+  fun installDownloadedUpdate(): Boolean {
+    val apkFile = updatesApkFile()
+    if (!apkFile.exists()) {
+      emitUpdateEvent("error", null, null, "Downloaded update APK not found.")
+      return false
+    }
+    if (!canInstallPackages()) {
+      emitUpdateEvent("permission_required", 100, null, "Allow installing unknown apps to update PocketDeck.")
+      openInstallPermissionSettings()
+      return false
+    }
+    return launchApkInstaller(apkFile)
+  }
+
+  @JavascriptInterface
+  fun downloadAndInstallUpdate(urlString: String, version: String) {
+    if (!urlString.startsWith("https://github.com/yo200818/Pocket-Deck/")) {
+      emitUpdateEvent("error", null, version, "Blocked untrusted update URL.")
+      return
+    }
+    if (!downloading.compareAndSet(false, true)) {
+      return
+    }
+
+    thread(name = "PocketDeckUpdater") {
+      val destFile = updatesApkFile()
+      val partFile = File(destFile.parentFile, "PocketDeck-update.apk.part")
+      try {
+        emitUpdateEvent("downloading", 0, version, "Downloading PocketDeck v\$version...")
+
+        var currentUrl = urlString
+        var conn: HttpURLConnection? = null
+        for (hop in 0..5) {
+          val candidate = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            connectTimeout = 15_000
+            readTimeout = 30_000
+            setRequestProperty("User-Agent", "PocketDeck-Android-Updater")
+          }
+          val code = candidate.responseCode
+          if (code in 300..399) {
+            val location = candidate.getHeaderField("Location")
+            candidate.disconnect()
+            if (location.isNullOrBlank() || !location.startsWith("https://")) {
+              throw IllegalStateException("Invalid HTTPS redirect during update download")
+            }
+            currentUrl = location
+          } else {
+            conn = candidate
+            break
+          }
+        }
+
+        val activeConn = conn ?: throw IllegalStateException("Too many redirects downloading APK")
+        try {
+          val statusCode = activeConn.responseCode
+          if (statusCode !in 200..299) {
+            throw IllegalStateException("HTTP \$statusCode while downloading APK")
+          }
+
+          val totalBytes = activeConn.contentLengthLong
+          var downloadedBytes = 0L
+          var lastReportedPct = -1
+          var lastReportedAt = 0L
+
+          activeConn.inputStream.use { input ->
+            FileOutputStream(partFile).use { output ->
+              val buffer = ByteArray(16 * 1024)
+              while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                output.write(buffer, 0, read)
+                downloadedBytes += read
+                val now = System.currentTimeMillis()
+                val pct = if (totalBytes > 0) {
+                  ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                } else {
+                  0
+                }
+                if (pct != lastReportedPct && (pct - lastReportedPct >= 2 || now - lastReportedAt >= 180)) {
+                  lastReportedPct = pct
+                  lastReportedAt = now
+                  emitUpdateEvent("downloading", pct, version, "Downloading PocketDeck v\$version...")
+                }
+              }
+              output.fd.sync()
+            }
+          }
+
+          if (destFile.exists()) {
+            destFile.delete()
+          }
+          if (!partFile.renameTo(destFile)) {
+            throw IllegalStateException("Failed to finalize downloaded APK")
+          }
+        } finally {
+          activeConn.disconnect()
+        }
+
+        if (!canInstallPackages()) {
+          emitUpdateEvent(
+            "permission_required",
+            100,
+            version,
+            "Allow installing unknown apps to finish updating to v\$version.",
+          )
+          openInstallPermissionSettings()
+        } else {
+          emitUpdateEvent("ready", 100, version, "Update v\$version ready to install.")
+          launchApkInstaller(destFile)
+        }
+      } catch (err: Exception) {
+        partFile.delete()
+        emitUpdateEvent("error", null, version, "Update download failed: \${err.message ?: err}")
+      } finally {
+        downloading.set(false)
+      }
+    }
+  }
+}
+`;
+    if (!fs.existsSync(bridgePath) || fs.readFileSync(bridgePath, "utf8") !== bridgeSource) {
+      fs.writeFileSync(bridgePath, bridgeSource, "utf8");
+      console.log("[prepare-android] Wrote PocketDeckAndroidBridge.kt.");
+    }
+  }
+
   if (
     !kt.includes("enableEdgeToEdge") &&
     !kt.includes("setDecorFitsSystemWindows")
@@ -169,8 +492,26 @@ if (mainActivityPath) {
         /(class\s+MainActivity\s*:\s*TauriActivity\(\)\s*\{)/,
         `$1\n  override fun onCreate(savedInstanceState: Bundle?) {\n    super.onCreate(savedInstanceState)\n    WindowCompat.setDecorFitsSystemWindows(window, false)\n  }\n`,
       );
-      fs.writeFileSync(mainActivityPath, kt, "utf8");
-      console.log("[prepare-android] Enabled WindowCompat edge-to-edge in MainActivity.kt.");
+      ktChanged = true;
     }
+  }
+
+  if (!kt.includes("PocketDeckAndroidBridge")) {
+    if (!kt.includes("import android.webkit.WebView")) {
+      kt = kt.replace(
+        /(package [^\r\n]+[\r\n]+)/,
+        "$1import android.webkit.WebView\n",
+      );
+    }
+    kt = kt.replace(
+      /(class\s+MainActivity\s*:\s*TauriActivity\(\)\s*\{)/,
+      `$1\n  override fun onWebViewCreate(webView: WebView) {\n    super.onWebViewCreate(webView)\n    webView.addJavascriptInterface(PocketDeckAndroidBridge(this, webView), "PocketDeckAndroid")\n  }\n`,
+    );
+    ktChanged = true;
+  }
+
+  if (ktChanged) {
+    fs.writeFileSync(mainActivityPath, kt, "utf8");
+    console.log("[prepare-android] Patched MainActivity.kt.");
   }
 }

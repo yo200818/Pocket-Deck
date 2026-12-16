@@ -23,8 +23,8 @@ use crate::actions::{
     ActionFingerprint, BeginOutcome, DeviceSession,
 };
 use crate::config::{
-    action_contains_mic_mute, ActionConfig, ActionType, ButtonItem, ConfigPatchPayload,
-    ConfigStore, DeckConfig, SystemControlKind,
+    action_contains_mic_mute, validate_audio_path, ActionConfig, ActionType, ButtonItem,
+    ConfigPatchPayload, ConfigStore, DeckConfig, SystemControlKind,
 };
 use crate::mdns::MdnsAdvertiser;
 use crate::obs::ObsClient;
@@ -36,6 +36,7 @@ use crate::protocol::{
     MessageType, ObsLiveState, PairRequestPayload, PairResultPayload, ProtocolEnvelope,
     SyncCheckRequestPayload, PROTOCOL_VERSION,
 };
+use crate::soundboard::{normalize_audio_key, SoundboardManager};
 
 pub const SERVER_PORT: u16 = 9420;
 pub const BIND_ADDRESS: &str = "0.0.0.0:9420";
@@ -84,6 +85,8 @@ pub struct ServerRuntime {
     config_store: Arc<ConfigStore>,
     device_store: Arc<PairedDeviceStore>,
     obs_client: Arc<ObsClient>,
+    soundboard: Arc<SoundboardManager>,
+    toggle_indices: RwLock<HashMap<String, usize>>,
     pin_manager: Mutex<PairingPinManager>,
     deduplicator: Arc<ActionDeduplicator>,
     patch_history: RwLock<VecDeque<ConfigPatchPayload>>,
@@ -119,6 +122,7 @@ impl ServerRuntime {
         let (broadcast_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (revoked_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let pin_manager = PairingPinManager::new()?;
+        let soundboard = SoundboardManager::new();
         Ok(Arc::new(Self {
             status: RwLock::new(ServerLifecycleStatus::Starting),
             error: RwLock::new(None),
@@ -127,6 +131,8 @@ impl ServerRuntime {
             config_store,
             device_store,
             obs_client,
+            soundboard,
+            toggle_indices: RwLock::new(HashMap::new()),
             pin_manager: Mutex::new(pin_manager),
             deduplicator: ActionDeduplicator::new(),
             patch_history: RwLock::new(VecDeque::with_capacity(PATCH_HISTORY_LIMIT)),
@@ -147,6 +153,55 @@ impl ServerRuntime {
 
     pub fn obs_client(&self) -> &Arc<ObsClient> {
         &self.obs_client
+    }
+
+    pub fn soundboard(&self) -> &Arc<SoundboardManager> {
+        &self.soundboard
+    }
+
+    pub async fn get_toggle_index(&self, button_id: &str) -> usize {
+        self.toggle_indices
+            .read()
+            .await
+            .get(button_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub async fn advance_toggle_index_if_applicable(
+        &self,
+        config: &DeckConfig,
+        button_id: &str,
+        action_id: &str,
+    ) -> bool {
+        let Some(action) = config.actions.iter().find(|a| a.id == action_id) else {
+            return false;
+        };
+        if action.action_type != ActionType::Toggle {
+            return false;
+        }
+        let state_count = action
+            .parameters
+            .states
+            .as_deref()
+            .map_or(0, |s| s.len());
+        if state_count < 2 {
+            return false;
+        }
+        let mut guard = self.toggle_indices.write().await;
+        let current = guard.get(button_id).copied().unwrap_or(0) % state_count;
+        let next = (current + 1) % state_count;
+        guard.insert(button_id.to_string(), next);
+        true
+    }
+
+    pub async fn current_button_states_payload(&self) -> ButtonStatePayload {
+        let config = self.config_store.get().await;
+        let mic_muted = Self::read_mic_muted_state().await;
+        let obs_state = self.obs_client.live_state().await;
+        let toggle_map = self.toggle_indices.read().await.clone();
+        let playing_keys = self.soundboard.active_keys();
+        compute_button_states(&config, mic_muted, &obs_state, &toggle_map, &playing_keys)
     }
 
     pub async fn pairing_info(&self) -> Result<PairingInfoSnapshot, String> {
@@ -240,15 +295,21 @@ impl ServerRuntime {
         let config = self.config_store.get().await;
         let mic_muted = Self::read_mic_muted_state().await;
         let obs_state = self.obs_client.live_state().await;
+        let toggle_map = self.toggle_indices.read().await.clone();
+        let playing_keys = self.soundboard.active_keys();
         let _ = self.broadcast_tx.send(ProtocolEnvelope::host_state(
             config.revision,
             mic_muted,
             Some(obs_state.clone()),
         ));
-        let button_payload = compute_button_states(&config, mic_muted, &obs_state);
+        let button_payload =
+            compute_button_states(&config, mic_muted, &obs_state, &toggle_map, &playing_keys);
         let _ = self
             .broadcast_tx
             .send(ProtocolEnvelope::button_state(config.revision, &button_payload));
+        if let Some(app_handle) = self.app_handle.read().await.as_ref() {
+            let _ = app_handle.emit("button-states-changed", &button_payload);
+        }
     }
 
     pub async fn broadcast_live_state(&self) {
@@ -326,6 +387,22 @@ impl ServerRuntime {
                     break;
                 }
                 rt_obs_events.broadcast_live_state().await;
+            }
+        });
+
+        let rt_sound_events = Arc::clone(self);
+        let sound_notify = self.soundboard.state_changed_notify();
+        let mut sound_events_shutdown = self.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let stop = tokio::select! {
+                    _ = sound_events_shutdown.wait_for(|v| *v) => true,
+                    _ = sound_notify.notified() => false,
+                };
+                if stop {
+                    break;
+                }
+                rt_sound_events.broadcast_host_state().await;
             }
         });
 
@@ -407,6 +484,7 @@ impl ServerRuntime {
     /// drop its `TcpListener` (releasing port 9420) up to `timeout`.
     pub async fn shutdown_and_wait(&self, timeout: Duration) {
         self.shutdown();
+        self.soundboard.shutdown();
         self.stop_mdns().await;
 
         if self.server_active.load(Ordering::Acquire) {
@@ -816,12 +894,15 @@ async fn handle_client_text(
             let config = runtime.config_store.get().await;
             let mic_muted = ServerRuntime::read_mic_muted_state().await;
             let obs_state = runtime.obs_client.live_state().await;
+            let toggle_map = runtime.toggle_indices.read().await.clone();
+            let playing_keys = runtime.soundboard.active_keys();
             responses.push(ProtocolEnvelope::host_state(
                 config.revision,
                 mic_muted,
                 Some(obs_state.clone()),
             ));
-            let button_payload = compute_button_states(&config, mic_muted, &obs_state);
+            let button_payload =
+                compute_button_states(&config, mic_muted, &obs_state, &toggle_map, &playing_keys);
             responses.push(ProtocolEnvelope::button_state(config.revision, &button_payload));
             responses
         }
@@ -1076,6 +1157,7 @@ async fn handle_action_request(
                 .iter()
                 .find(|a| a.id == req.action_id)
                 .is_some_and(action_contains_mic_mute);
+            let toggle_index = runtime.get_toggle_index(&req.button_id).await;
             let session_snapshot = session.clone();
             let req_snapshot = req.clone();
             let msg_id = message_id.to_string();
@@ -1086,6 +1168,8 @@ async fn handle_action_request(
                 &req_snapshot,
                 &msg_id,
                 Some(&runtime.obs_client),
+                Some(&runtime.soundboard),
+                toggle_index,
             )
             .await;
 
@@ -1094,7 +1178,12 @@ async fn handle_action_request(
                 .complete_request(message_id, result.clone())
                 .await;
 
-            if result.status == ActionStatus::Succeeded && is_mic_mute {
+            let toggle_advanced = result.status == ActionStatus::Succeeded
+                && runtime
+                    .advance_toggle_index_if_applicable(&config, &req.button_id, &req.action_id)
+                    .await;
+
+            if (result.status == ActionStatus::Succeeded && is_mic_mute) || toggle_advanced {
                 runtime.broadcast_host_state().await;
             }
 
@@ -1127,11 +1216,13 @@ pub fn match_auto_switch_profile(config: &DeckConfig, fg_exe: &str) -> Option<St
     })
 }
 
-/// Computes live visual states for stateful buttons (OBS stream/record/scene/mute + mic mute).
+/// Computes live visual states for stateful buttons (OBS, mic mute, toggle cycle, soundboard playback).
 pub fn compute_button_states(
     config: &DeckConfig,
     mic_muted: Option<bool>,
     obs: &ObsLiveState,
+    toggle_indices: &HashMap<String, usize>,
+    playing_audio_keys: &HashSet<String>,
 ) -> ButtonStatePayload {
     let actions_by_id: HashMap<&str, &ActionConfig> =
         config.actions.iter().map(|a| (a.id.as_str(), a)).collect();
@@ -1163,6 +1254,8 @@ pub fn compute_button_states(
             continue;
         };
 
+        let is_playing_button = playing_audio_keys.contains(&btn.id);
+
         let entry = match action.action_type {
             ActionType::ObsToggleStream => Some(ButtonStateEntry {
                 button_id: btn.id.clone(),
@@ -1172,6 +1265,8 @@ pub fn compute_button_states(
                     ButtonVisualState::Idle
                 },
                 detail: Some(if obs.streaming { "Live" } else { "Offline" }.to_string()),
+                toggle_index: None,
+                playing: None,
             }),
             ActionType::ObsToggleRecord => Some(ButtonStateEntry {
                 button_id: btn.id.clone(),
@@ -1181,6 +1276,8 @@ pub fn compute_button_states(
                     ButtonVisualState::Idle
                 },
                 detail: Some(if obs.recording { "Recording" } else { "Idle" }.to_string()),
+                toggle_index: None,
+                playing: None,
             }),
             ActionType::ObsSetScene => {
                 let target_scene = action.parameters.scene_name.as_deref().map(str::trim);
@@ -1195,6 +1292,8 @@ pub fn compute_button_states(
                         ButtonVisualState::Idle
                     },
                     detail: obs.current_scene.clone(),
+                    toggle_index: None,
+                    playing: None,
                 })
             }
             ActionType::ObsToggleMute => {
@@ -1209,6 +1308,8 @@ pub fn compute_button_states(
                     button_id: btn.id.clone(),
                     state,
                     detail: None,
+                    toggle_index: None,
+                    playing: None,
                 })
             }
             ActionType::SystemControl
@@ -1223,9 +1324,73 @@ pub fn compute_button_states(
                     button_id: btn.id.clone(),
                     state,
                     detail: None,
+                    toggle_index: None,
+                    playing: None,
                 })
             }
-            _ => None,
+            ActionType::Toggle => {
+                let total = action.parameters.states.as_deref().map_or(0, |s| s.len());
+                let idx = if total > 0 {
+                    toggle_indices.get(&btn.id).copied().unwrap_or(0) % total
+                } else {
+                    0
+                };
+                let label = action
+                    .parameters
+                    .states
+                    .as_deref()
+                    .and_then(|s| s.get(idx))
+                    .map(|s| s.label.clone());
+                Some(ButtonStateEntry {
+                    button_id: btn.id.clone(),
+                    state: if is_playing_button {
+                        ButtonVisualState::Live
+                    } else if idx > 0 {
+                        ButtonVisualState::Active
+                    } else {
+                        ButtonVisualState::Idle
+                    },
+                    detail: label,
+                    toggle_index: Some(idx),
+                    playing: if is_playing_button { Some(true) } else { None },
+                })
+            }
+            ActionType::Soundboard => {
+                let path_key = action
+                    .parameters
+                    .audio_path
+                    .as_deref()
+                    .and_then(|raw| validate_audio_path(raw).ok())
+                    .map(|p| normalize_audio_key(&p));
+                let playing = is_playing_button
+                    || path_key
+                        .as_deref()
+                        .is_some_and(|k| playing_audio_keys.contains(k));
+                Some(ButtonStateEntry {
+                    button_id: btn.id.clone(),
+                    state: if playing {
+                        ButtonVisualState::Live
+                    } else {
+                        ButtonVisualState::Idle
+                    },
+                    detail: None,
+                    toggle_index: None,
+                    playing: Some(playing),
+                })
+            }
+            _ => {
+                if is_playing_button {
+                    Some(ButtonStateEntry {
+                        button_id: btn.id.clone(),
+                        state: ButtonVisualState::Live,
+                        detail: None,
+                        toggle_index: None,
+                        playing: Some(true),
+                    })
+                } else {
+                    None
+                }
+            }
         };
 
         if let Some(item) = entry {
@@ -1619,6 +1784,7 @@ mod tests {
                         row: 0,
                         col: 0,
                         action_id: Some("act-live".to_string()),
+                        secondary_action_id: None,
                     },
                     ButtonItem {
                         id: "btn-rec".to_string(),
@@ -1628,6 +1794,7 @@ mod tests {
                         row: 0,
                         col: 1,
                         action_id: Some("act-rec".to_string()),
+                        secondary_action_id: None,
                     },
                     ButtonItem {
                         id: "btn-scene".to_string(),
@@ -1637,6 +1804,7 @@ mod tests {
                         row: 1,
                         col: 0,
                         action_id: Some("act-scene".to_string()),
+                        secondary_action_id: None,
                     },
                     ButtonItem {
                         id: "btn-obs-mic".to_string(),
@@ -1646,6 +1814,7 @@ mod tests {
                         row: 1,
                         col: 1,
                         action_id: Some("act-obs-mic".to_string()),
+                        secondary_action_id: None,
                     },
                 ],
             }],
@@ -1710,7 +1879,7 @@ mod tests {
             current_scene: Some("Gaming".to_string()),
             muted_inputs,
         };
-        let payload = compute_button_states(&cfg, Some(false), &obs);
+        let payload = compute_button_states(&cfg, Some(false), &obs, &HashMap::new(), &HashSet::new());
         let state_of = |id: &str| {
             payload
                 .states
@@ -1722,6 +1891,94 @@ mod tests {
         assert_eq!(state_of("btn-rec"), Some(ButtonVisualState::Idle));
         assert_eq!(state_of("btn-scene"), Some(ButtonVisualState::Active));
         assert_eq!(state_of("btn-obs-mic"), Some(ButtonVisualState::Muted));
+    }
+
+    #[tokio::test]
+    async fn toggle_action_advances_state_and_syncs_button_states() {
+        use crate::config::{ActionParameters, ActionTarget, SequenceStepAction, ToggleStateItem};
+
+        let (runtime, cfg_path, dev_path, obs_path) = test_runtime("toggle-sync");
+        runtime
+            .config_store()
+            .commit_update(None, |prev| {
+                let mut next = prev.clone();
+                next.actions.push(ActionConfig {
+                    id: "act-toggle-1".to_string(),
+                    name: "Cycle Ping".to_string(),
+                    target: ActionTarget::WindowsHost,
+                    enabled: true,
+                    action_type: ActionType::Toggle,
+                    parameters: ActionParameters {
+                        states: Some(vec![
+                            ToggleStateItem {
+                                label: "One".to_string(),
+                                icon: Some("zap".to_string()),
+                                color: Some("#0A84FF".to_string()),
+                                actions: vec![SequenceStepAction {
+                                    action_type: ActionType::HostPing,
+                                    parameters: ActionParameters::default(),
+                                }],
+                            },
+                            ToggleStateItem {
+                                label: "Two".to_string(),
+                                icon: Some("star".to_string()),
+                                color: Some("#30D158".to_string()),
+                                actions: vec![SequenceStepAction {
+                                    action_type: ActionType::HostPing,
+                                    parameters: ActionParameters::default(),
+                                }],
+                            },
+                        ]),
+                        ..Default::default()
+                    },
+                });
+                next.profiles[0].pages[0].buttons[0].action_id = Some("act-toggle-1".to_string());
+                Ok(next)
+            })
+            .await
+            .expect("commit toggle");
+
+        let mut session = DeviceSession::unpaired("sock-1");
+        let (_dev_id, token) = pair_test_session(&runtime, &mut session).await;
+
+        let cfg = runtime.config_store().get().await;
+        let btn_id = cfg.profiles[0].pages[0].buttons[0].id.clone();
+        assert_eq!(runtime.get_toggle_index(&btn_id).await, 0);
+
+        let req = ActionRequestPayload {
+            button_id: btn_id.clone(),
+            action_id: "act-toggle-1".to_string(),
+            source_revision: cfg.revision,
+            device_token: token,
+        };
+        let res = validate_and_execute_action_async(
+            &session,
+            &cfg,
+            &req,
+            "m-toggle-1",
+            None,
+            None,
+            runtime.get_toggle_index(&btn_id).await,
+        )
+        .await;
+        assert_eq!(res.status, ActionStatus::Succeeded);
+        assert!(runtime
+            .advance_toggle_index_if_applicable(&cfg, &btn_id, "act-toggle-1")
+            .await);
+        assert_eq!(runtime.get_toggle_index(&btn_id).await, 1);
+
+        let payload = runtime.current_button_states_payload().await;
+        let entry = payload
+            .states
+            .iter()
+            .find(|s| s.button_id == btn_id)
+            .expect("toggle state entry");
+        assert_eq!(entry.toggle_index, Some(1));
+        assert_eq!(entry.detail.as_deref(), Some("Two"));
+
+        let _ = std::fs::remove_file(cfg_path);
+        let _ = std::fs::remove_file(dev_path);
+        let _ = std::fs::remove_file(obs_path);
     }
 
     #[tokio::test]

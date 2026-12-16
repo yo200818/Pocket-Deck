@@ -1936,3 +1936,117 @@ textarea.input {
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
+
+.cap-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.52);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+}
+
+.cap.is-playing {
+  animation: soundPulse 1.3s ease-in-out infinite;
+}
+
+@keyframes soundPulse {
+  0%,
+  100% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.16),
+      inset 0 0 0 1px color-mix(in srgb, var(--c) 65%, transparent),
+      0 0 0 2px color-mix(in srgb, var(--c) 35%, transparent),
+      0 6px 16px -4px color-mix(in srgb, var(--c) 50%, transparent);
+  }
+  50% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.24),
+      inset 0 0 0 1.5px color-mix(in srgb, var(--c) 90%, #ffffff),
+      0 0 0 4px color-mix(in srgb, var(--c) 45%, transparent),
+      0 8px 20px -2px color-mix(in srgb, var(--c) 65%, transparent);
+  }
+}
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #d1d1d6;
+  cursor: pointer;
+  user-select: none;
+}
+
+.check-row input[type="checkbox"] {
+  accent-color: #ffffff;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+}
+
+.sound-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sound-row .field {
+  flex: 1;
+  min-width: 0;
+}
+
+.toggle-style-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.toggle-colors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.toggle-color-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: transparent;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 10px;
+}
+
+.toggle-color-dot.active {
+  outline: 2px solid rgba(255, 255, 255, 0.85);
+  outline-offset: 2px;
+}
+
+.toggle-subaction {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.28);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.toggle-subaction > .seq-step-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

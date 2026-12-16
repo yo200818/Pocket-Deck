@@ -233,6 +233,10 @@ pub struct ButtonStateEntry {
     pub state: ButtonVisualState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playing: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

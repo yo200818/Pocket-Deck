@@ -16,6 +16,9 @@ pub const MAX_TEXT_SNIPPET_CHARS: usize = 1000;
 pub const MAX_ICON_DATA_URL_LEN: usize = 131_072;
 pub const MAX_SEQUENCE_STEPS: usize = 32;
 pub const MAX_SEQUENCE_DELAY_MS: u32 = 10_000;
+pub const MIN_TOGGLE_STATES: usize = 2;
+pub const MAX_TOGGLE_STATES: usize = 16;
+pub const MAX_TOGGLE_ACTIONS_PER_STATE: usize = 16;
 pub const CONFIG_FILE_NAME: &str = "deck-config.json";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -34,12 +37,34 @@ pub enum ActionType {
     KeyboardShortcut,
     LaunchApp,
     TypeText,
+    TextSnippet,
+    Soundboard,
+    StopAudio,
+    Toggle,
     Sequence,
     Folder,
     ObsToggleStream,
     ObsToggleRecord,
     ObsSetScene,
     ObsToggleMute,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioPlaybackMode {
+    Overlap,
+    Restart,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleStateItem {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    pub actions: Vec<SequenceStepAction>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,6 +110,16 @@ pub struct ActionParameters {
     pub app_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub press_enter: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_mode: Option<AudioPlaybackMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub states: Option<Vec<ToggleStateItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scene_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +162,8 @@ pub struct ButtonItem {
     pub row: u16,
     pub col: u16,
     pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_action_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -432,6 +469,43 @@ pub fn validate_app_path(raw: &str) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
+pub fn validate_audio_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_APP_PATH_LEN {
+        return Err(format!(
+            "Audio file path must be between 1 and {MAX_APP_PATH_LEN} characters"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c == '"' || c == '\'')
+    {
+        return Err("Audio file path must not contain quotes or control characters".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("Audio file path must be an absolute path".to_string());
+    }
+    if path
+        .components()
+        .any(|comp| matches!(comp, std::path::Component::ParentDir))
+    {
+        return Err("Audio file path must not contain '..' traversal segments".to_string());
+    }
+    let is_supported_audio = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("mp3")
+                || ext.eq_ignore_ascii_case("wav")
+                || ext.eq_ignore_ascii_case("ogg")
+        });
+    if !is_supported_audio || path.file_name().is_none() {
+        return Err("Audio file path must target an .mp3, .wav, or .ogg file".to_string());
+    }
+    Ok(path.to_path_buf())
+}
+
 /// Validates a bounded text snippet for Unicode keyboard injection.
 pub fn validate_text_snippet(raw: &str) -> Result<(), String> {
     if raw.is_empty() {
@@ -497,13 +571,20 @@ fn validate_leaf_action(
     action_type: ActionType,
     params: &ActionParameters,
 ) -> Result<(), String> {
-    if params.steps.is_some() || params.grid.is_some() || params.buttons.is_some() {
+    if params.steps.is_some()
+        || params.grid.is_some()
+        || params.buttons.is_some()
+        || params.states.is_some()
+    {
         return Err(format!(
-            "Action '{context}' contains sequence or folder parameters not allowed for this type"
+            "Action '{context}' contains sequence, toggle, or folder parameters not allowed for this type"
         ));
     }
 
     let has_obs_params = params.scene_name.is_some() || params.input_name.is_some();
+    let has_audio_params =
+        params.audio_path.is_some() || params.volume.is_some() || params.playback_mode.is_some();
+    let has_text_params = params.text.is_some() || params.press_enter.is_some();
 
     match action_type {
         ActionType::HostPing => {
@@ -511,7 +592,8 @@ fn validate_leaf_action(
                 || params.control.is_some()
                 || params.shortcut.is_some()
                 || params.app_path.is_some()
-                || params.text.is_some()
+                || has_text_params
+                || has_audio_params
                 || has_obs_params
             {
                 return Err(format!(
@@ -526,7 +608,8 @@ fn validate_leaf_action(
             if params.control.is_some()
                 || params.shortcut.is_some()
                 || params.app_path.is_some()
-                || params.text.is_some()
+                || has_text_params
+                || has_audio_params
                 || has_obs_params
             {
                 return Err(format!(
@@ -545,7 +628,8 @@ fn validate_leaf_action(
                 || params.url.is_some()
                 || params.shortcut.is_some()
                 || params.app_path.is_some()
-                || params.text.is_some()
+                || has_text_params
+                || has_audio_params
                 || has_obs_params
             {
                 return Err(format!(
@@ -567,7 +651,8 @@ fn validate_leaf_action(
             if params.url.is_some()
                 || params.control.is_some()
                 || params.app_path.is_some()
-                || params.text.is_some()
+                || has_text_params
+                || has_audio_params
                 || has_obs_params
             {
                 return Err(format!(
@@ -590,7 +675,8 @@ fn validate_leaf_action(
             if params.url.is_some()
                 || params.control.is_some()
                 || params.shortcut.is_some()
-                || params.text.is_some()
+                || has_text_params
+                || has_audio_params
                 || has_obs_params
             {
                 return Err(format!(
@@ -599,28 +685,79 @@ fn validate_leaf_action(
             }
             validate_app_path(app_path)?;
         }
-        ActionType::TypeText => {
+        ActionType::TypeText | ActionType::TextSnippet => {
             if target != ActionTarget::WindowsHost {
                 return Err(format!(
-                    "Action '{context}' (type_text) must target windows_host"
+                    "Action '{context}' (text) must target windows_host"
                 ));
             }
             let Some(text) = params.text.as_deref() else {
                 return Err(format!(
-                    "Action '{context}' (type_text) requires parameters.text"
+                    "Action '{context}' requires parameters.text"
                 ));
             };
             if params.url.is_some()
                 || params.control.is_some()
                 || params.shortcut.is_some()
                 || params.app_path.is_some()
+                || has_audio_params
                 || has_obs_params
             {
                 return Err(format!(
-                    "Action '{context}' (type_text) contains unsupported parameters"
+                    "Action '{context}' contains unsupported parameters"
                 ));
             }
             validate_text_snippet(text)?;
+        }
+        ActionType::Soundboard => {
+            if target != ActionTarget::WindowsHost {
+                return Err(format!(
+                    "Action '{context}' (soundboard) must target windows_host"
+                ));
+            }
+            let Some(audio_path) = params.audio_path.as_deref() else {
+                return Err(format!(
+                    "Action '{context}' (soundboard) requires parameters.audio_path"
+                ));
+            };
+            if params.url.is_some()
+                || params.control.is_some()
+                || params.shortcut.is_some()
+                || params.app_path.is_some()
+                || has_text_params
+                || has_obs_params
+            {
+                return Err(format!(
+                    "Action '{context}' (soundboard) contains unsupported parameters"
+                ));
+            }
+            validate_audio_path(audio_path)?;
+            if let Some(vol) = params.volume {
+                if vol > 100 {
+                    return Err(format!(
+                        "Action '{context}' (soundboard) volume ({vol}) must be between 0 and 100"
+                    ));
+                }
+            }
+        }
+        ActionType::StopAudio => {
+            if target != ActionTarget::WindowsHost {
+                return Err(format!(
+                    "Action '{context}' (stop_audio) must target windows_host"
+                ));
+            }
+            if params.url.is_some()
+                || params.control.is_some()
+                || params.shortcut.is_some()
+                || params.app_path.is_some()
+                || has_text_params
+                || has_audio_params
+                || has_obs_params
+            {
+                return Err(format!(
+                    "Action '{context}' (stop_audio) does not accept extra parameters"
+                ));
+            }
         }
         ActionType::ObsToggleStream | ActionType::ObsToggleRecord => {
             if target != ActionTarget::WindowsHost {
@@ -632,7 +769,8 @@ fn validate_leaf_action(
                 || params.control.is_some()
                 || params.shortcut.is_some()
                 || params.app_path.is_some()
-                || params.text.is_some()
+                || has_text_params
+                || has_audio_params
                 || has_obs_params
             {
                 return Err(format!(
@@ -655,7 +793,8 @@ fn validate_leaf_action(
                 || params.control.is_some()
                 || params.shortcut.is_some()
                 || params.app_path.is_some()
-                || params.text.is_some()
+                || has_text_params
+                || has_audio_params
                 || params.input_name.is_some()
             {
                 return Err(format!(
@@ -679,7 +818,8 @@ fn validate_leaf_action(
                 || params.control.is_some()
                 || params.shortcut.is_some()
                 || params.app_path.is_some()
-                || params.text.is_some()
+                || has_text_params
+                || has_audio_params
                 || params.scene_name.is_some()
             {
                 return Err(format!(
@@ -688,9 +828,9 @@ fn validate_leaf_action(
             }
             validate_obs_target_name(input_name, "parameters.input_name")?;
         }
-        ActionType::Sequence | ActionType::Folder => {
+        ActionType::Sequence | ActionType::Folder | ActionType::Toggle => {
             return Err(format!(
-                "Action '{context}' cannot nest sequence or folder as a leaf step"
+                "Action '{context}' cannot nest sequence, toggle, or folder as a leaf step"
             ));
         }
     }
@@ -708,6 +848,96 @@ pub fn validate_action(action: &ActionConfig) -> Result<(), String> {
     }
 
     match action.action_type {
+        ActionType::Toggle => {
+            if action.target != ActionTarget::WindowsHost {
+                return Err(format!(
+                    "Action '{}' (toggle) must target windows_host",
+                    action.id
+                ));
+            }
+            if action.parameters.url.is_some()
+                || action.parameters.control.is_some()
+                || action.parameters.shortcut.is_some()
+                || action.parameters.app_path.is_some()
+                || action.parameters.text.is_some()
+                || action.parameters.press_enter.is_some()
+                || action.parameters.audio_path.is_some()
+                || action.parameters.volume.is_some()
+                || action.parameters.playback_mode.is_some()
+                || action.parameters.scene_name.is_some()
+                || action.parameters.input_name.is_some()
+                || action.parameters.steps.is_some()
+                || action.parameters.grid.is_some()
+                || action.parameters.buttons.is_some()
+            {
+                return Err(format!(
+                    "Action '{}' (toggle) contains unsupported parameters",
+                    action.id
+                ));
+            }
+            let Some(states) = action.parameters.states.as_deref() else {
+                return Err(format!(
+                    "Action '{}' (toggle) requires parameters.states",
+                    action.id
+                ));
+            };
+            if states.len() < MIN_TOGGLE_STATES || states.len() > MAX_TOGGLE_STATES {
+                return Err(format!(
+                    "Action '{}' (toggle) must define {MIN_TOGGLE_STATES}..={MAX_TOGGLE_STATES} states",
+                    action.id
+                ));
+            }
+            for (s_idx, state) in states.iter().enumerate() {
+                let s_label = state.label.trim();
+                if s_label.is_empty() || s_label.len() > 64 {
+                    return Err(format!(
+                        "Action '{}' state {} label must be 1..=64 chars",
+                        action.id,
+                        s_idx + 1
+                    ));
+                }
+                if let Some(color) = state.color.as_deref() {
+                    if !is_valid_hex_color(color) {
+                        return Err(format!(
+                            "Action '{}' state {} has invalid color '{color}'; expected #RRGGBB",
+                            action.id,
+                            s_idx + 1
+                        ));
+                    }
+                }
+                if let Some(icon) = state.icon.as_deref() {
+                    if let Err(err) = validate_button_icon(icon) {
+                        return Err(format!(
+                            "Action '{}' state {} has invalid icon: {err}",
+                            action.id,
+                            s_idx + 1
+                        ));
+                    }
+                }
+                if state.actions.is_empty() || state.actions.len() > MAX_TOGGLE_ACTIONS_PER_STATE {
+                    return Err(format!(
+                        "Action '{}' state {} must contain 1..={MAX_TOGGLE_ACTIONS_PER_STATE} sub-actions",
+                        action.id,
+                        s_idx + 1
+                    ));
+                }
+                for (a_idx, sub) in state.actions.iter().enumerate() {
+                    if matches!(
+                        sub.action_type,
+                        ActionType::Sequence | ActionType::Folder | ActionType::Toggle
+                    ) {
+                        return Err(format!(
+                            "Action '{}' state {} sub-action {} cannot be a sequence, toggle, or folder",
+                            action.id,
+                            s_idx + 1,
+                            a_idx + 1
+                        ));
+                    }
+                    let ctx = format!("{} state {} action {}", action.id, s_idx + 1, a_idx + 1);
+                    validate_leaf_action(&ctx, action.target, sub.action_type, &sub.parameters)?;
+                }
+            }
+        }
         ActionType::Sequence => {
             if action.target != ActionTarget::WindowsHost {
                 return Err(format!(
@@ -720,6 +950,11 @@ pub fn validate_action(action: &ActionConfig) -> Result<(), String> {
                 || action.parameters.shortcut.is_some()
                 || action.parameters.app_path.is_some()
                 || action.parameters.text.is_some()
+                || action.parameters.press_enter.is_some()
+                || action.parameters.audio_path.is_some()
+                || action.parameters.volume.is_some()
+                || action.parameters.playback_mode.is_some()
+                || action.parameters.states.is_some()
                 || action.parameters.scene_name.is_some()
                 || action.parameters.input_name.is_some()
                 || action.parameters.grid.is_some()
@@ -753,10 +988,10 @@ pub fn validate_action(action: &ActionConfig) -> Result<(), String> {
                 }
                 if matches!(
                     step.action.action_type,
-                    ActionType::Sequence | ActionType::Folder
+                    ActionType::Sequence | ActionType::Folder | ActionType::Toggle
                 ) {
                     return Err(format!(
-                        "Action '{}' step {} cannot be a sequence or folder",
+                        "Action '{}' step {} cannot be a sequence, toggle, or folder",
                         action.id,
                         idx + 1
                     ));
@@ -776,6 +1011,11 @@ pub fn validate_action(action: &ActionConfig) -> Result<(), String> {
                 || action.parameters.shortcut.is_some()
                 || action.parameters.app_path.is_some()
                 || action.parameters.text.is_some()
+                || action.parameters.press_enter.is_some()
+                || action.parameters.audio_path.is_some()
+                || action.parameters.volume.is_some()
+                || action.parameters.playback_mode.is_some()
+                || action.parameters.states.is_some()
                 || action.parameters.scene_name.is_some()
                 || action.parameters.input_name.is_some()
                 || action.parameters.steps.is_some()
@@ -862,6 +1102,14 @@ fn validate_button_collection<'a>(
                 ));
             }
         }
+        if let Some(secondary_id) = button.secondary_action_id.as_deref() {
+            if !action_ids.contains(secondary_id) {
+                return Err(format!(
+                    "Button '{}' references unknown secondary action '{}'",
+                    button.id, secondary_id
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -885,10 +1133,13 @@ fn check_folder_cycle<'a>(
     if let Some(action) = actions_by_id.get(folder_id) {
         if let Some(buttons) = action.parameters.buttons.as_deref() {
             for btn in buttons {
-                if let Some(child_action_id) = btn.action_id.as_deref() {
-                    if let Some(child_action) = actions_by_id.get(child_action_id) {
+                for aid in [btn.action_id.as_deref(), btn.secondary_action_id.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(child_action) = actions_by_id.get(aid) {
                         if child_action.action_type == ActionType::Folder {
-                            check_folder_cycle(child_action_id, actions_by_id, visit_state)?;
+                            check_folder_cycle(aid, actions_by_id, visit_state)?;
                         }
                     }
                 }
@@ -1188,6 +1439,7 @@ pub fn default_config() -> DeckConfig {
                         row: 0,
                         col: 0,
                         action_id: Some("act-ping".to_string()),
+                        secondary_action_id: None,
                     },
                     ButtonItem {
                         id: "btn-vol-up".to_string(),
@@ -1197,6 +1449,7 @@ pub fn default_config() -> DeckConfig {
                         row: 0,
                         col: 1,
                         action_id: Some("act-vol-up".to_string()),
+                        secondary_action_id: None,
                     },
                     ButtonItem {
                         id: "btn-mute".to_string(),
@@ -1206,6 +1459,7 @@ pub fn default_config() -> DeckConfig {
                         row: 0,
                         col: 2,
                         action_id: Some("act-mute".to_string()),
+                        secondary_action_id: None,
                     },
                     ButtonItem {
                         id: "btn-play".to_string(),
@@ -1215,6 +1469,7 @@ pub fn default_config() -> DeckConfig {
                         row: 1,
                         col: 0,
                         action_id: Some("act-play-pause".to_string()),
+                        secondary_action_id: None,
                     },
                     ButtonItem {
                         id: "btn-next".to_string(),
@@ -1224,6 +1479,7 @@ pub fn default_config() -> DeckConfig {
                         row: 1,
                         col: 1,
                         action_id: Some("act-next-track".to_string()),
+                        secondary_action_id: None,
                     },
                     ButtonItem {
                         id: "btn-docs".to_string(),
@@ -1233,6 +1489,7 @@ pub fn default_config() -> DeckConfig {
                         row: 1,
                         col: 2,
                         action_id: Some("act-open-docs".to_string()),
+                        secondary_action_id: None,
                     },
                 ],
             }],
@@ -1336,7 +1593,8 @@ pub fn collect_referenced_action_ids(config: &DeckConfig) -> HashSet<String> {
         .iter()
         .flat_map(|p| p.pages.iter())
         .flat_map(|pg| pg.buttons.iter())
-        .filter_map(|b| b.action_id.clone())
+        .flat_map(|b| [b.action_id.clone(), b.secondary_action_id.clone()])
+        .flatten()
         .collect();
 
     while let Some(action_id) = stack.pop() {
@@ -1347,7 +1605,10 @@ pub fn collect_referenced_action_ids(config: &DeckConfig) -> HashSet<String> {
             if action.action_type == ActionType::Folder {
                 if let Some(buttons) = action.parameters.buttons.as_deref() {
                     for btn in buttons {
-                        if let Some(child_id) = btn.action_id.as_ref() {
+                        for child_id in [&btn.action_id, &btn.secondary_action_id]
+                            .into_iter()
+                            .flatten()
+                        {
                             if !referenced.contains(child_id) {
                                 stack.push(child_id.clone());
                             }
@@ -1361,7 +1622,7 @@ pub fn collect_referenced_action_ids(config: &DeckConfig) -> HashSet<String> {
     referenced
 }
 
-/// Returns true if an action (or any step in a sequence action) toggles the microphone mute state.
+/// Returns true if an action (or any step/state in a sequence/toggle action) toggles the microphone mute state.
 pub fn action_contains_mic_mute(action: &ActionConfig) -> bool {
     match action.action_type {
         ActionType::SystemControl => action.parameters.control == Some(SystemControlKind::MicMute),
@@ -1374,6 +1635,17 @@ pub fn action_contains_mic_mute(action: &ActionConfig) -> bool {
             .any(|step| {
                 step.action.action_type == ActionType::SystemControl
                     && step.action.parameters.control == Some(SystemControlKind::MicMute)
+            }),
+        ActionType::Toggle => action
+            .parameters
+            .states
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .flat_map(|st| st.actions.iter())
+            .any(|sub| {
+                sub.action_type == ActionType::SystemControl
+                    && sub.parameters.control == Some(SystemControlKind::MicMute)
             }),
         _ => false,
     }
@@ -1388,7 +1660,8 @@ fn collect_profile_action_ids(
         .pages
         .iter()
         .flat_map(|pg| pg.buttons.iter())
-        .filter_map(|b| b.action_id.clone())
+        .flat_map(|b| [b.action_id.clone(), b.secondary_action_id.clone()])
+        .flatten()
         .collect();
 
     while let Some(action_id) = stack.pop() {
@@ -1399,7 +1672,10 @@ fn collect_profile_action_ids(
             if action.action_type == ActionType::Folder {
                 if let Some(buttons) = action.parameters.buttons.as_deref() {
                     for btn in buttons {
-                        if let Some(child_id) = btn.action_id.as_ref() {
+                        for child_id in [&btn.action_id, &btn.secondary_action_id]
+                            .into_iter()
+                            .flatten()
+                        {
                             if !referenced.contains(child_id) {
                                 stack.push(child_id.clone());
                             }
@@ -1513,6 +1789,11 @@ pub fn import_profile_from_json(
                         btn.action_id = Some(mapped_aid.clone());
                     }
                 }
+                if let Some(said) = btn.secondary_action_id.as_ref() {
+                    if let Some(mapped_said) = action_id_map.get(said) {
+                        btn.secondary_action_id = Some(mapped_said.clone());
+                    }
+                }
             }
         }
         remapped_actions.push(action);
@@ -1528,6 +1809,11 @@ pub fn import_profile_from_json(
                 if let Some(aid) = btn.action_id.as_ref() {
                     if let Some(mapped_aid) = action_id_map.get(aid) {
                         btn.action_id = Some(mapped_aid.clone());
+                    }
+                }
+                if let Some(said) = btn.secondary_action_id.as_ref() {
+                    if let Some(mapped_said) = action_id_map.get(said) {
+                        btn.secondary_action_id = Some(mapped_said.clone());
                     }
                 }
             }
@@ -1931,6 +2217,7 @@ mod tests {
                     row: 0,
                     col: 1,
                     action_id: Some("act-seq".to_string()),
+                    secondary_action_id: None,
                 }]),
                 ..Default::default()
             },
@@ -1974,6 +2261,7 @@ mod tests {
                     row: 0,
                     col: 1,
                     action_id: Some("act-ping".to_string()),
+                    secondary_action_id: None,
                 }]),
                 ..Default::default()
             },
@@ -1990,6 +2278,7 @@ mod tests {
             row: 2,
             col: 0,
             action_id: Some("act-folder".to_string()),
+            secondary_action_id: None,
         });
 
         let exported = build_exported_profile_config(&cfg, "default").expect("export profile");
@@ -2012,6 +2301,101 @@ mod tests {
         bad_export.profiles[0].pages[0].grid.columns = 99;
         let bad_json = serde_json::to_string(&bad_export).unwrap();
         assert!(import_profile_from_json(&cfg, &bad_json).is_err());
+    }
+
+    #[test]
+    fn validates_toggle_soundboard_stop_audio_and_text_snippet_actions() {
+        let mut cfg = default_config();
+        cfg.actions.push(ActionConfig {
+            id: "act-toggle".to_string(),
+            name: "Mute Cycle".to_string(),
+            target: ActionTarget::WindowsHost,
+            enabled: true,
+            action_type: ActionType::Toggle,
+            parameters: ActionParameters {
+                states: Some(vec![
+                    ToggleStateItem {
+                        label: "Live".to_string(),
+                        icon: Some("mic".to_string()),
+                        color: Some("#30D158".to_string()),
+                        actions: vec![SequenceStepAction {
+                            action_type: ActionType::HostPing,
+                            parameters: ActionParameters::default(),
+                        }],
+                    },
+                    ToggleStateItem {
+                        label: "Muted".to_string(),
+                        icon: Some("mute".to_string()),
+                        color: Some("#FF453A".to_string()),
+                        actions: vec![SequenceStepAction {
+                            action_type: ActionType::StopAudio,
+                            parameters: ActionParameters::default(),
+                        }],
+                    },
+                ]),
+                ..Default::default()
+            },
+        });
+        cfg.actions.push(ActionConfig {
+            id: "act-sfx".to_string(),
+            name: "Airhorn".to_string(),
+            target: ActionTarget::WindowsHost,
+            enabled: true,
+            action_type: ActionType::Soundboard,
+            parameters: ActionParameters {
+                audio_path: Some(r"C:\Sounds\horn.mp3".to_string()),
+                volume: Some(85),
+                playback_mode: Some(AudioPlaybackMode::Restart),
+                ..Default::default()
+            },
+        });
+        cfg.actions.push(ActionConfig {
+            id: "act-snip".to_string(),
+            name: "Greeting".to_string(),
+            target: ActionTarget::WindowsHost,
+            enabled: true,
+            action_type: ActionType::TextSnippet,
+            parameters: ActionParameters {
+                text: Some("Hello world".to_string()),
+                press_enter: Some(true),
+                ..Default::default()
+            },
+        });
+        assert!(validate_config(&cfg).is_ok());
+
+        let bad_audio = ActionConfig {
+            id: "act-bad-sfx".to_string(),
+            name: "Bad".to_string(),
+            target: ActionTarget::WindowsHost,
+            enabled: true,
+            action_type: ActionType::Soundboard,
+            parameters: ActionParameters {
+                audio_path: Some(r"C:\Sounds\..\bad.exe".to_string()),
+                ..Default::default()
+            },
+        };
+        assert!(validate_action(&bad_audio).is_err());
+
+        let bad_toggle = ActionConfig {
+            id: "act-bad-toggle".to_string(),
+            name: "Bad Toggle".to_string(),
+            target: ActionTarget::WindowsHost,
+            enabled: true,
+            action_type: ActionType::Toggle,
+            parameters: ActionParameters {
+                states: Some(vec![ToggleStateItem {
+                    label: "Only One".to_string(),
+                    icon: None,
+                    color: None,
+                    actions: vec![SequenceStepAction {
+                        action_type: ActionType::HostPing,
+                        parameters: ActionParameters::default(),
+                    }],
+                }]),
+                ..Default::default()
+            },
+        };
+        assert!(validate_action(&bad_toggle).is_err());
     }
 
     #[test]

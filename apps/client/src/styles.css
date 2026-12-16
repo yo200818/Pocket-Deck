@@ -239,6 +239,9 @@ button {
   --c: #8e8e93;
   position: relative;
   overflow: hidden;
+  -webkit-touch-callout: none;
+  user-select: none;
+  -webkit-user-select: none;
   width: var(--key);
   height: var(--key);
   padding: 0 8px;
@@ -296,9 +299,25 @@ button {
   pointer-events: none;
 }
 
-.key > :not(.key-dot) {
+.key > :not(.key-dot):not(.key-toggle-pill) {
   position: relative;
   z-index: 1;
+}
+
+.key-toggle-pill {
+  position: absolute;
+  z-index: 2;
+  top: 8px;
+  left: 9px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.48);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 9.5px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.85);
+  letter-spacing: 0.02em;
+  pointer-events: none;
 }
 
 .key-dot {
@@ -433,6 +452,28 @@ button {
 }
 
 /* Live OBS stream / record crimson frosted glow */
+.key.is-playing {
+  animation: keySoundPulse 1.3s ease-in-out infinite;
+}
+
+@keyframes keySoundPulse {
+  0%,
+  100% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.18),
+      inset 0 0 0 1px color-mix(in srgb, var(--c) 65%, transparent),
+      0 0 0 2px color-mix(in srgb, var(--c) 35%, transparent),
+      0 6px 16px -4px color-mix(in srgb, var(--c) 50%, transparent);
+  }
+  50% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.28),
+      inset 0 0 0 1.5px color-mix(in srgb, var(--c) 90%, #ffffff),
+      0 0 0 4px color-mix(in srgb, var(--c) 45%, transparent),
+      0 8px 22px -2px color-mix(in srgb, var(--c) 68%, transparent);
+  }
+}
+
 .key.is-live {
   background: linear-gradient(
     180deg,
@@ -891,6 +932,87 @@ button {
   font-size: 14px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 2px 6px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(48, 209, 88, 0.12);
+  border: 1px solid rgba(48, 209, 88, 0.34);
+  flex: none;
+}
+
+.update-banner-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.update-banner-copy strong {
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.update-banner-copy span {
+  font-size: 11.5px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.update-progress-track {
+  margin-top: 4px;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  background: var(--green);
+  transition: width 0.15s ease;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.update-banner-btn {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.update-banner-btn.primary {
+  border-color: transparent;
+  background: var(--green);
+  color: #0b140d;
+}
+
+.update-pct {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--green);
+  min-width: 36px;
+  text-align: right;
 }
 
 @media (prefers-reduced-motion: reduce) {

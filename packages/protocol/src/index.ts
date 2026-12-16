@@ -4,6 +4,9 @@ export const MAX_GRID_COLUMNS = 8;
 export const MAX_GRID_ROWS = 8;
 export const MAX_SEQUENCE_STEPS = 32;
 export const MAX_SEQUENCE_DELAY_MS = 10000;
+export const MIN_TOGGLE_STATES = 2;
+export const MAX_TOGGLE_STATES = 16;
+export const MAX_TOGGLE_ACTIONS_PER_STATE = 16;
 
 export { DeckIcon } from "./DeckIcon";
 
@@ -16,6 +19,10 @@ export type ActionType =
   | "keyboard_shortcut"
   | "launch_app"
   | "type_text"
+  | "text_snippet"
+  | "soundboard"
+  | "stop_audio"
+  | "toggle"
   | "sequence"
   | "folder"
   | "obs_toggle_stream"
@@ -23,7 +30,9 @@ export type ActionType =
   | "obs_set_scene"
   | "obs_toggle_mute";
 
-export type LeafActionType = Exclude<ActionType, "sequence" | "folder">;
+export type LeafActionType = Exclude<ActionType, "sequence" | "folder" | "toggle">;
+
+export type AudioPlaybackMode = "overlap" | "restart";
 
 export type SystemControlKind =
   | "volume_up"
@@ -45,12 +54,24 @@ export interface SequenceStep {
   delay_ms: number;
 }
 
+export interface ToggleStateItem {
+  label: string;
+  icon?: string | null;
+  color?: string | null;
+  actions: SequenceStepAction[];
+}
+
 export interface ActionParameters {
   url?: string;
   control?: SystemControlKind;
   shortcut?: string;
   app_path?: string;
   text?: string;
+  press_enter?: boolean;
+  audio_path?: string;
+  volume?: number;
+  playback_mode?: AudioPlaybackMode;
+  states?: ToggleStateItem[];
   scene_name?: string;
   input_name?: string;
   steps?: SequenceStep[];
@@ -80,6 +101,7 @@ export interface ButtonItem {
   row: number;
   col: number;
   action_id: string | null;
+  secondary_action_id?: string | null;
 }
 
 export interface Page {
@@ -225,6 +247,8 @@ export interface ButtonStateEntry {
   button_id: string;
   state: ButtonVisualState;
   detail?: string | null;
+  toggle_index?: number | null;
+  playing?: boolean | null;
 }
 
 export interface ButtonStatePayload {
@@ -280,6 +304,8 @@ export const DECK_ICONS: readonly DeckIconDefinition[] = [
   { id: "coffee", label: "Break" },
   { id: "layers", label: "Layers" },
   { id: "file", label: "File" },
+  { id: "repeat", label: "Toggle" },
+  { id: "stop", label: "Stop Audio" },
 ] as const;
 
 export const DECK_COLORS: readonly string[] = [

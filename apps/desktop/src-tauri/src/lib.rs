@@ -13,14 +13,16 @@ mod obs;
 mod pairing;
 mod protocol;
 mod server;
+mod soundboard;
 
 use config::{
     action_contains_mic_mute, build_exported_profile_config, collect_referenced_action_ids,
-    import_profile_from_json, write_atomic_json, ActionConfig, ButtonItem, ConfigStore,
+    import_profile_from_json, write_atomic_json, ActionConfig, ActionType, ButtonItem, ConfigStore,
     DeckConfig, GridConfig, CONFIG_FILE_NAME,
 };
 use obs::{ObsClient, ObsStatusSnapshot, OBS_SETTINGS_FILE_NAME};
 use pairing::{PairedDeviceInfo, PairedDeviceStore, PAIRED_DEVICES_FILE_NAME};
+use protocol::ButtonStatePayload;
 use server::{PairingInfoSnapshot, ServerRuntime, ServerStatusSnapshot};
 
 async fn commit_and_broadcast<F>(
@@ -83,6 +85,20 @@ async fn pick_executable() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+async fn pick_audio_file() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(actions::pick_audio_file)
+        .await
+        .map_err(|err| format!("Audio file picker failed: {err}"))?
+}
+
+#[tauri::command]
+async fn get_button_states(
+    runtime: State<'_, Arc<ServerRuntime>>,
+) -> Result<ButtonStatePayload, String> {
+    Ok(runtime.current_button_states_payload().await)
+}
+
+#[tauri::command]
 async fn extract_app_icon(app_path: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || actions::extract_app_icon(&app_path))
         .await
@@ -132,17 +148,41 @@ async fn save_obs_settings(
 async fn test_action(
     runtime: State<'_, Arc<ServerRuntime>>,
     action: ActionConfig,
+    button_id: Option<String>,
 ) -> Result<String, String> {
-    let revision = runtime.config_store().revision().await;
+    let cfg = runtime.config_store().get().await;
+    let revision = cfg.revision;
     let is_mic_mute = action_contains_mic_mute(&action);
+    let is_toggle = action.action_type == ActionType::Toggle;
+    let toggle_index = match button_id.as_deref() {
+        Some(bid) => runtime.get_toggle_index(bid).await,
+        None => 0,
+    };
+    let action_id = action.id.clone();
     let outcome = actions::test_allowlisted_action_async(
         action,
         revision,
         Some(Arc::clone(runtime.obs_client())),
+        Some(Arc::clone(runtime.soundboard())),
+        button_id.clone(),
+        toggle_index,
     )
     .await;
-    if outcome.is_ok() && is_mic_mute {
-        runtime.broadcast_host_state().await;
+    if outcome.is_ok() {
+        let mut should_broadcast = is_mic_mute;
+        if is_toggle {
+            if let Some(bid) = button_id.as_deref() {
+                if runtime
+                    .advance_toggle_index_if_applicable(&cfg, bid, &action_id)
+                    .await
+                {
+                    should_broadcast = true;
+                }
+            }
+        }
+        if should_broadcast {
+            runtime.broadcast_host_state().await;
+        }
     }
     outcome
 }
@@ -346,11 +386,10 @@ async fn delete_button(
             .find(|pg| pg.id == page_id)
             .ok_or_else(|| format!("Page '{page_id}' not found"))?;
 
-        let removed_action_id = page
-            .buttons
-            .iter()
-            .find(|b| b.id == button_id)
-            .and_then(|b| b.action_id.clone());
+        let removed_btn = page.buttons.iter().find(|b| b.id == button_id);
+        let removed_action_id = removed_btn.and_then(|b| b.action_id.clone());
+        let removed_secondary_action_id =
+            removed_btn.and_then(|b| b.secondary_action_id.clone());
 
         let before = page.buttons.len();
         page.buttons.retain(|b| b.id != button_id);
@@ -358,10 +397,15 @@ async fn delete_button(
             return Err(format!("Button '{button_id}' not found"));
         }
 
+        let referenced = collect_referenced_action_ids(&next);
         if let Some(action_id) = removed_action_id {
-            let still_referenced = collect_referenced_action_ids(&next).contains(&action_id);
-            if !still_referenced {
+            if !referenced.contains(&action_id) {
                 next.actions.retain(|a| a.id != action_id);
+            }
+        }
+        if let Some(sec_id) = removed_secondary_action_id {
+            if !referenced.contains(&sec_id) {
+                next.actions.retain(|a| a.id != sec_id);
             }
         }
         Ok(next)
@@ -490,6 +534,8 @@ pub fn run() {
             get_obs_status,
             save_obs_settings,
             pick_executable,
+            pick_audio_file,
+            get_button_states,
             extract_app_icon,
             fetch_site_favicon,
             start_shortcut_recording,

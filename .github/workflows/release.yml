@@ -282,6 +282,8 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/release-android"
@@ -320,6 +322,22 @@ jobs:
             "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose PocketDeck-android-universal.apk
 
             mv PocketDeck-android-universal.apk "${OUT_DIR}/PocketDeck-android-universal.apk"
+
+            APK_URL="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}/PocketDeck-android-universal.apk" \
+            TAURI_CONF="${GITHUB_WORKSPACE}/apps/client/src-tauri/tauri.conf.json" \
+            OUT_MANIFEST="${OUT_DIR}/android-latest.json" \
+            node -e '
+              const fs = require("node:fs");
+              const conf = JSON.parse(fs.readFileSync(process.env.TAURI_CONF, "utf8"));
+              const manifest = {
+                version: conf.version,
+                notes: `PocketDeck Mobile ${process.env.RELEASE_TAG}`,
+                pub_date: new Date().toISOString(),
+                url: process.env.APK_URL,
+              };
+              fs.writeFileSync(process.env.OUT_MANIFEST, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+            '
+            cat "${OUT_DIR}/android-latest.json"
           else
             echo "::notice::ANDROID_KEYSTORE_BASE64 is not set; staging unsigned release APK."
             cp "${UNSIGNED_APK}" "${OUT_DIR}/PocketDeck-android-universal-unsigned.apk"
@@ -329,7 +347,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: android-release-assets
-          path: ${{ runner.temp }}/release-android/*.apk
+          path: ${{ runner.temp }}/release-android/*
           retention-days: 1
 
   release:
