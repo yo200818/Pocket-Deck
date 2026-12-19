@@ -225,8 +225,10 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
@@ -424,7 +426,7 @@ class PocketDeckAndroidBridge(
             candidate.disconnect()
             if (location.isNullOrBlank() || !location.startsWith("https://")) {
               respond(false, code, null, "Invalid HTTPS redirect (HTTP \$code) from update server.")
-              return
+              return@thread
             }
             currentUrl = location
           } else {
@@ -436,14 +438,16 @@ class PocketDeckAndroidBridge(
         val activeConn = conn
         if (activeConn == null) {
           respond(false, 0, null, "Too many redirects while checking for updates.")
-          return
+          return@thread
         }
 
         try {
           val statusCode = activeConn.responseCode
           if (statusCode !in 200..299) {
             val errDetail = try {
-              activeConn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }?.trim()?.take(240)
+              activeConn.errorStream?.let { stream ->
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+              }?.trim()?.take(240)
             } catch (_: Exception) {
               null
             }
@@ -452,13 +456,16 @@ class PocketDeckAndroidBridge(
             } else if (!errDetail.isNullOrBlank()) {
               "HTTP \$statusCode — \$errDetail"
             } else {
-              "HTTP \$statusCode — \${activeConn.responseMessage ?: "Request failed"}"
+              val reason = activeConn.responseMessage?.takeIf { it.isNotBlank() } ?: "Request failed"
+              "HTTP \$statusCode — \$reason"
             }
             respond(false, statusCode, null, msg)
-            return
+            return@thread
           }
 
-          val body = activeConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+          val body = BufferedReader(InputStreamReader(activeConn.inputStream, Charsets.UTF_8)).use {
+            it.readText()
+          }
           respond(true, statusCode, body, null)
         } finally {
           activeConn.disconnect()
