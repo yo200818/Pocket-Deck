@@ -281,6 +281,7 @@ export function useDeckSocket() {
     useState<SystemTelemetryPayload | null>(null);
   const [audioMixerState, setAudioMixerState] =
     useState<AudioMixerStatePayload | null>(null);
+  const [audioMixerError, setAudioMixerError] = useState<string | null>(null);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
 
   const hostRef = useRef<string | null>(initialHost);
@@ -419,6 +420,7 @@ export function useDeckSocket() {
     setActiveAppTheme(null);
     setSystemTelemetry(null);
     setAudioMixerState(null);
+    setAudioMixerError(null);
     setPairedDeviceName(null);
     setPairingState("needs_pin");
     setPairingError(reason);
@@ -657,6 +659,9 @@ export function useDeckSocket() {
               setPairingState("needs_pin");
               setPairingError(msg);
               setLastEvent(msg);
+            } else if (err?.code === "audio_device_switch_failed") {
+              setAudioMixerError(msg);
+              setLastEvent(formatted);
             } else {
               if (!pairedOnSocketRef.current) {
                 serverPairingErrorRef.current = formatted;
@@ -934,18 +939,20 @@ export function useDeckSocket() {
   );
 
   const setAppVolume = useCallback(
-    (id: string, pid: number, volume: number) => {
+    (id: string, pid: number, volume: number, skipOptimistic = false) => {
       const clamped = Math.max(0, Math.min(1, volume));
-      setAudioMixerState((prev) =>
-        prev
-          ? {
-              ...prev,
-              sessions: prev.sessions.map((s) =>
-                s.id === id ? { ...s, volume: clamped } : s,
-              ),
-            }
-          : prev,
-      );
+      if (!skipOptimistic) {
+        setAudioMixerState((prev) =>
+          prev
+            ? {
+                ...prev,
+                sessions: prev.sessions.map((s) =>
+                  s.id === id ? { ...s, volume: clamped } : s,
+                ),
+              }
+            : prev,
+        );
+      }
       return sendEnvelope("SET_APP_VOLUME", { id, pid, volume: clamped });
     },
     [sendEnvelope],
@@ -969,24 +976,31 @@ export function useDeckSocket() {
   );
 
   const setMasterVolume = useCallback(
-    (target: "output" | "mic", volume?: number, muted?: boolean) => {
+    (
+      target: "output" | "mic",
+      volume?: number,
+      muted?: boolean,
+      skipOptimistic = false,
+    ) => {
       const clamped =
         typeof volume === "number" ? Math.max(0, Math.min(1, volume)) : undefined;
-      setAudioMixerState((prev) => {
-        if (!prev) return prev;
-        if (target === "mic") {
+      if (!skipOptimistic) {
+        setAudioMixerState((prev) => {
+          if (!prev) return prev;
+          if (target === "mic") {
+            return {
+              ...prev,
+              micVolume: clamped ?? prev.micVolume,
+              micMuted: muted ?? prev.micMuted,
+            };
+          }
           return {
             ...prev,
-            micVolume: clamped ?? prev.micVolume,
-            micMuted: muted ?? prev.micMuted,
+            masterVolume: clamped ?? prev.masterVolume,
+            masterMuted: muted ?? prev.masterMuted,
           };
-        }
-        return {
-          ...prev,
-          masterVolume: clamped ?? prev.masterVolume,
-          masterMuted: muted ?? prev.masterMuted,
-        };
-      });
+        });
+      }
       return sendEnvelope("SET_MASTER_VOLUME", {
         target,
         ...(clamped !== undefined ? { volume: clamped } : {}),
@@ -996,8 +1010,13 @@ export function useDeckSocket() {
     [sendEnvelope],
   );
 
+  const clearAudioMixerError = useCallback(() => {
+    setAudioMixerError(null);
+  }, []);
+
   const setDefaultAudioDevice = useCallback(
     (deviceId: string, dataFlow: AudioDataFlow) => {
+      setAudioMixerError(null);
       setAudioMixerState((prev) => {
         if (!prev) return prev;
         if (dataFlow === "capture") {
@@ -1050,6 +1069,7 @@ export function useDeckSocket() {
     activeAppTheme,
     systemTelemetry,
     audioMixerState,
+    audioMixerError,
     submitPinPairing,
     switchHostConnection,
     unpairLocalDevice,
@@ -1061,6 +1081,7 @@ export function useDeckSocket() {
     setAppMute,
     setMasterVolume,
     setDefaultAudioDevice,
+    clearAudioMixerError,
     sendMediaControl,
     reconnectNow,
   };

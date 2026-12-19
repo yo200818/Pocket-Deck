@@ -1320,6 +1320,37 @@ button {
   color: #ff6961;
 }
 
+.hw-error-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(255, 69, 58, 0.12);
+  border: 1px solid rgba(255, 69, 58, 0.38);
+  color: #ff8c86;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.hw-error-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.hw-error-dismiss {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: #ff8c86;
+  padding: 2px;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+
 /* ---------- Hardware Audio Device Switcher ---------- */
 .device-switch-grid {
   display: grid;
@@ -1597,8 +1628,10 @@ button {
 }
 
 .mixer-slider-fill {
+  width: var(--pct, 0%);
   height: 100%;
   border-radius: inherit;
+  background: var(--fill, #3b82f6);
 }
 
 .mixer-slider {

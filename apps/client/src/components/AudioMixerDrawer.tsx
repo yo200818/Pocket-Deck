@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   DeckIcon,
   type AudioDataFlow,
@@ -7,16 +7,28 @@ import {
   type MediaControlCommand,
 } from "@pocketdeck/protocol";
 
-const SLIDER_THROTTLE_MS = 55;
-const SLIDER_RELEASE_LOCK_MS = 400;
+const SLIDER_THROTTLE_MS = 40;
+const SLIDER_RELEASE_LOCK_MS = 600;
 
 interface AudioMixerDrawerProps {
   mixer: AudioMixerStatePayload | null;
+  mixerError: string | null;
   connected: boolean;
-  onMasterChange: (target: "output" | "mic", volume?: number, muted?: boolean) => void;
-  onAppVolume: (id: string, pid: number, volume: number) => void;
+  onMasterChange: (
+    target: "output" | "mic",
+    volume?: number,
+    muted?: boolean,
+    skipOptimistic?: boolean,
+  ) => void;
+  onAppVolume: (
+    id: string,
+    pid: number,
+    volume: number,
+    skipOptimistic?: boolean,
+  ) => void;
   onAppMute: (id: string, pid: number, muted: boolean) => void;
   onSelectDevice: (deviceId: string, dataFlow: AudioDataFlow) => void;
+  onClearError: () => void;
   onMediaControl: (command: MediaControlCommand) => void;
   onHaptic: (ms?: number) => void;
 }
@@ -43,11 +55,13 @@ function appIconForSession(exeName: string): string {
 
 export function AudioMixerDrawer({
   mixer,
+  mixerError,
   connected,
   onMasterChange,
   onAppVolume,
   onAppMute,
   onSelectDevice,
+  onClearError,
   onMediaControl,
   onHaptic,
 }: AudioMixerDrawerProps) {
@@ -206,6 +220,19 @@ export function AudioMixerDrawer({
               </span>
             </button>
           </div>
+          {mixerError && (
+            <div className="hw-error-banner" role="alert">
+              <span className="hw-error-text">{mixerError}</span>
+              <button
+                type="button"
+                className="hw-error-dismiss"
+                aria-label="Dismiss audio error"
+                onClick={onClearError}
+              >
+                <DeckIcon name="x" size={14} />
+              </button>
+            </div>
+          )}
         </div>
 
         {/* MASTER & APP VOLUMES */}
@@ -233,11 +260,11 @@ export function AudioMixerDrawer({
               onDragChange={(key, pct) => {
                 setLocalPct((prev) => ({ ...prev, [key]: pct }));
                 scheduleThrottled(key, () =>
-                  onMasterChange("output", pct / 100, undefined),
+                  onMasterChange("output", pct / 100, undefined, true),
                 );
               }}
               onDragEnd={(key, pct) =>
-                endDrag(key, pct, (v) => onMasterChange("output", v, undefined))
+                endDrag(key, pct, (v) => onMasterChange("output", v, undefined, true))
               }
               onMuteToggle={() => {
                 onHaptic(10);
@@ -261,11 +288,11 @@ export function AudioMixerDrawer({
               onDragChange={(key, pct) => {
                 setLocalPct((prev) => ({ ...prev, [key]: pct }));
                 scheduleThrottled(key, () =>
-                  onMasterChange("mic", pct / 100, undefined),
+                  onMasterChange("mic", pct / 100, undefined, true),
                 );
               }}
               onDragEnd={(key, pct) =>
-                endDrag(key, pct, (v) => onMasterChange("mic", v, undefined))
+                endDrag(key, pct, (v) => onMasterChange("mic", v, undefined, true))
               }
               onMuteToggle={() => {
                 onHaptic(10);
@@ -296,11 +323,11 @@ export function AudioMixerDrawer({
                   onDragChange={(key, pct) => {
                     setLocalPct((prev) => ({ ...prev, [key]: pct }));
                     scheduleThrottled(key, () =>
-                      onAppVolume(sess.id, sess.pid, pct / 100),
+                      onAppVolume(sess.id, sess.pid, pct / 100, true),
                     );
                   }}
                   onDragEnd={(key, pct) =>
-                    endDrag(key, pct, (v) => onAppVolume(sess.id, sess.pid, v))
+                    endDrag(key, pct, (v) => onAppVolume(sess.id, sess.pid, v, true))
                   }
                   onMuteToggle={() => {
                     onHaptic(10);
@@ -494,12 +521,12 @@ function MixerStripRow({
           <DeckIcon name={muted ? "mute" : icon === "mic" ? "mic" : "volume"} size={15} />
         </button>
       </div>
-      <div className="mixer-slider-wrap">
+      <div
+        className="mixer-slider-wrap"
+        style={{ "--pct": `${pct}%`, "--fill": fillColor } as CSSProperties}
+      >
         <div className="mixer-slider-track" aria-hidden="true">
-          <div
-            className="mixer-slider-fill"
-            style={{ width: `${pct}%`, background: fillColor }}
-          />
+          <div className="mixer-slider-fill" />
         </div>
         <input
           type="range"

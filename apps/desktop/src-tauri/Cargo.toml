@@ -1,6 +1,6 @@
 [package]
 name = "pocketdeck-desktop"
-version = "1.2.1"
+version = "1.2.2"
 description = "PocketDeck desktop host"
 edition = "2021"
 
@@ -35,6 +35,11 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+com-policy-config = "0.6.0"
+windows_policy = { package = "windows", version = "0.61", features = [
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+] }
 windows = { version = "0.62", features = [
   "Foundation",
   "Media_Control",

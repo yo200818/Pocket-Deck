@@ -321,9 +321,9 @@ class PocketDeckAndroidBridge(
         @Suppress("DEPRECATION")
         pm.getPackageInfo(activity.packageName, 0)
       }
-      info.versionName ?: "1.2.1"
+      info.versionName ?: "1.2.2"
     } catch (_: Exception) {
-      "1.2.1"
+      "1.2.2"
     }
   }
 

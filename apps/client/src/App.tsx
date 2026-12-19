@@ -750,6 +750,7 @@ export function App() {
     activeAppTheme,
     systemTelemetry,
     audioMixerState,
+    audioMixerError,
     submitPinPairing,
     switchHostConnection,
     unpairLocalDevice,
@@ -760,6 +761,7 @@ export function App() {
     setAppMute,
     setMasterVolume,
     setDefaultAudioDevice,
+    clearAudioMixerError,
     sendMediaControl,
     reconnectNow,
   } = useDeckSocket();
@@ -798,12 +800,12 @@ export function App() {
   const appVersion = useMemo(() => {
     if (isAndroidNative && window.PocketDeckAndroid?.getAppVersion) {
       try {
-        return window.PocketDeckAndroid.getAppVersion() || "1.2.1";
+        return window.PocketDeckAndroid.getAppVersion() || "1.2.2";
       } catch {
-        return "1.2.1";
+        return "1.2.2";
       }
     }
-    return "1.2.1";
+    return "1.2.2";
   }, [isAndroidNative]);
 
   // Notify host to poll audio mixer every 1s only while the mixer drawer is open.
@@ -2196,11 +2198,13 @@ export function App() {
       ) : mixerDrawerOpen && pairingState === "paired" ? (
         <AudioMixerDrawer
           mixer={audioMixerState}
+          mixerError={audioMixerError}
           connected={connectionState === "connected"}
           onMasterChange={setMasterVolume}
           onAppVolume={setAppVolume}
           onAppMute={setAppMute}
           onSelectDevice={setDefaultAudioDevice}
+          onClearError={clearAudioMixerError}
           onMediaControl={sendMediaControl}
           onHaptic={fireHaptic}
         />

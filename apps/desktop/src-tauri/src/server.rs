@@ -1190,16 +1190,11 @@ async fn handle_client_text(
                     "Invalid SET_APP_VOLUME payload",
                 )];
             };
-            let id = req.id.clone();
-            let pid = req.pid;
             let vol = req.volume.clamp(0.0, 1.0);
-            let _ = tokio::task::spawn_blocking(move || {
-                audio_mixer::set_app_audio(id.as_deref(), pid, Some(vol), None)
-            })
-            .await;
-            let snapshot = runtime.broadcast_mixer_state_now().await;
-            let rev = runtime.config_store.revision().await;
-            vec![ProtocolEnvelope::audio_mixer_state(rev, &snapshot)]
+            // Non-blocking enqueue into the coalescing Core Audio worker thread —
+            // never block the WebSocket loop or trigger a full mixer snapshot storm on drag ticks.
+            audio_mixer::enqueue_app_volume(req.id, req.pid, vol);
+            Vec::new()
         }
         MessageType::SetAppMute => {
             let Ok(req) = serde_json::from_value::<SetAppMutePayload>(envelope.payload) else {
@@ -1238,6 +1233,16 @@ async fn handle_client_text(
                 .is_some_and(|t| t.eq_ignore_ascii_case("mic"));
             let vol = req.volume.map(|v| v.clamp(0.0, 1.0));
             let muted = req.muted;
+
+            // Pure volume drag ticks go straight to the coalescing worker thread with zero
+            // Tokio blocking or full-snapshot overhead.
+            if muted.is_none() {
+                if let Some(v) = vol {
+                    audio_mixer::enqueue_master_volume(is_mic, v);
+                }
+                return Vec::new();
+            }
+
             let _ = tokio::task::spawn_blocking(move || {
                 audio_mixer::set_master_audio(is_mic, vol, muted)
             })
