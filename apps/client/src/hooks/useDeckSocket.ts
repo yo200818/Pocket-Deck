@@ -4,6 +4,8 @@ import {
   applyConfigPatch,
   type ActionRequestPayload,
   type ActionResultPayload,
+  type ActiveAppThemePayload,
+  type AudioMixerStatePayload,
   type ButtonStateEntry,
   type ButtonStatePayload,
   type ConfigPatchPayload,
@@ -11,6 +13,7 @@ import {
   type DeckConfig,
   type ErrorPayload,
   type HostStatePayload,
+  type MediaControlCommand,
   type MessageType,
   type ObsLiveState,
   type PairRequestPayload,
@@ -18,6 +21,7 @@ import {
   type ProtocolEnvelope,
   type SyncCheckRequestPayload,
   type SyncCheckResponsePayload,
+  type SystemTelemetryPayload,
 } from "@pocketdeck/protocol";
 
 export type ConnectionState = "connecting" | "connected" | "disconnected";
@@ -270,6 +274,12 @@ export function useDeckSocket() {
   const [buttonStates, setButtonStates] = useState<
     Record<string, ButtonStateEntry>
   >({});
+  const [activeAppTheme, setActiveAppTheme] =
+    useState<ActiveAppThemePayload | null>(null);
+  const [systemTelemetry, setSystemTelemetry] =
+    useState<SystemTelemetryPayload | null>(null);
+  const [audioMixerState, setAudioMixerState] =
+    useState<AudioMixerStatePayload | null>(null);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
 
   const hostRef = useRef<string | null>(initialHost);
@@ -405,6 +415,9 @@ export function useDeckSocket() {
     setHostMicMuted(null);
     setObsState(null);
     setButtonStates({});
+    setActiveAppTheme(null);
+    setSystemTelemetry(null);
+    setAudioMixerState(null);
     setPairedDeviceName(null);
     setPairingState("needs_pin");
     setPairingError(reason);
@@ -606,6 +619,27 @@ export function useDeckSocket() {
             }
             if (payload?.obs !== undefined) {
               setObsState(payload.obs ?? null);
+            }
+            break;
+          }
+          case "ACTIVE_APP_THEME": {
+            const payload = parsed.payload as ActiveAppThemePayload;
+            if (payload?.accentHex) {
+              setActiveAppTheme(payload);
+            }
+            break;
+          }
+          case "SYSTEM_TELEMETRY": {
+            const payload = parsed.payload as SystemTelemetryPayload;
+            if (typeof payload?.cpuPercent === "number") {
+              setSystemTelemetry(payload);
+            }
+            break;
+          }
+          case "AUDIO_MIXER_STATE": {
+            const payload = parsed.payload as AudioMixerStatePayload;
+            if (payload && Array.isArray(payload.sessions)) {
+              setAudioMixerState(payload);
             }
             break;
           }
@@ -890,6 +924,82 @@ export function useDeckSocket() {
     [sendSyncCheck],
   );
 
+  const setMixerOpen = useCallback(
+    (open: boolean) => {
+      if (!pairedOnSocketRef.current) return null;
+      return sendEnvelope("REQUEST_AUDIO_MIXER", { open });
+    },
+    [sendEnvelope],
+  );
+
+  const setAppVolume = useCallback(
+    (id: string, pid: number, volume: number) => {
+      const clamped = Math.max(0, Math.min(1, volume));
+      setAudioMixerState((prev) =>
+        prev
+          ? {
+              ...prev,
+              sessions: prev.sessions.map((s) =>
+                s.id === id ? { ...s, volume: clamped } : s,
+              ),
+            }
+          : prev,
+      );
+      return sendEnvelope("SET_APP_VOLUME", { id, pid, volume: clamped });
+    },
+    [sendEnvelope],
+  );
+
+  const setAppMute = useCallback(
+    (id: string, pid: number, muted: boolean) => {
+      setAudioMixerState((prev) =>
+        prev
+          ? {
+              ...prev,
+              sessions: prev.sessions.map((s) =>
+                s.id === id ? { ...s, muted } : s,
+              ),
+            }
+          : prev,
+      );
+      return sendEnvelope("SET_APP_MUTE", { id, pid, muted });
+    },
+    [sendEnvelope],
+  );
+
+  const setMasterVolume = useCallback(
+    (target: "output" | "mic", volume?: number, muted?: boolean) => {
+      const clamped =
+        typeof volume === "number" ? Math.max(0, Math.min(1, volume)) : undefined;
+      setAudioMixerState((prev) => {
+        if (!prev) return prev;
+        if (target === "mic") {
+          return {
+            ...prev,
+            micVolume: clamped ?? prev.micVolume,
+            micMuted: muted ?? prev.micMuted,
+          };
+        }
+        return {
+          ...prev,
+          masterVolume: clamped ?? prev.masterVolume,
+          masterMuted: muted ?? prev.masterMuted,
+        };
+      });
+      return sendEnvelope("SET_MASTER_VOLUME", {
+        target,
+        ...(clamped !== undefined ? { volume: clamped } : {}),
+        ...(muted !== undefined ? { muted } : {}),
+      });
+    },
+    [sendEnvelope],
+  );
+
+  const sendMediaControl = useCallback(
+    (command: MediaControlCommand) => sendEnvelope("MEDIA_CONTROL", { command }),
+    [sendEnvelope],
+  );
+
   const reconnectNow = useCallback(() => {
     attemptRef.current = 0;
     connect();
@@ -910,12 +1020,20 @@ export function useDeckSocket() {
     hostMicMuted,
     obsState,
     buttonStates,
+    activeAppTheme,
+    systemTelemetry,
+    audioMixerState,
     submitPinPairing,
     switchHostConnection,
     unpairLocalDevice,
     triggerAction,
     measureLatency,
     requestFullSnapshot,
+    setMixerOpen,
+    setAppVolume,
+    setAppMute,
+    setMasterVolume,
+    sendMediaControl,
     reconnectNow,
   };
 }

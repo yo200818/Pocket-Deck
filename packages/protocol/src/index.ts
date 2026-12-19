@@ -28,9 +28,27 @@ export type ActionType =
   | "obs_toggle_stream"
   | "obs_toggle_record"
   | "obs_set_scene"
-  | "obs_toggle_mute";
+  | "obs_toggle_mute"
+  | "system_monitor"
+  | "webhook"
+  | "run_script";
 
-export type LeafActionType = Exclude<ActionType, "sequence" | "folder" | "toggle">;
+export type LeafActionType = Exclude<
+  ActionType,
+  "sequence" | "folder" | "toggle" | "system_monitor"
+>;
+
+export type MonitorMetricKind =
+  | "cpu"
+  | "ram"
+  | "gpu"
+  | "disk"
+  | "network"
+  | "clock";
+
+export type WebhookMethod = "GET" | "POST" | "PUT";
+
+export type MediaControlCommand = "play_pause" | "next" | "prev" | "stop";
 
 export type AudioPlaybackMode = "overlap" | "restart";
 
@@ -77,6 +95,13 @@ export interface ActionParameters {
   steps?: SequenceStep[];
   grid?: GridConfig;
   buttons?: ButtonItem[];
+  monitor_metric?: MonitorMetricKind;
+  webhook_url?: string;
+  webhook_method?: WebhookMethod;
+  webhook_headers?: Record<string, string>;
+  webhook_body?: string;
+  script_path?: string;
+  script_args?: string;
 }
 
 export interface ActionConfig {
@@ -138,6 +163,14 @@ export type MessageType =
   | "PONG"
   | "HOST_STATE"
   | "BUTTON_STATE"
+  | "ACTIVE_APP_THEME"
+  | "SYSTEM_TELEMETRY"
+  | "AUDIO_MIXER_STATE"
+  | "REQUEST_AUDIO_MIXER"
+  | "SET_APP_VOLUME"
+  | "SET_APP_MUTE"
+  | "SET_MASTER_VOLUME"
+  | "MEDIA_CONTROL"
   | "ERROR";
 
 export interface ProtocolEnvelope<T = unknown> {
@@ -261,6 +294,78 @@ export interface HostStatePayload {
   obs?: ObsLiveState | null;
 }
 
+export interface ActiveAppThemePayload {
+  appName: string;
+  exeName: string;
+  accentHex: string;
+  secondaryHex: string;
+  bgTintHex: string;
+}
+
+export interface SystemTelemetryPayload {
+  cpuPercent: number;
+  ramUsedGb: number;
+  ramTotalGb: number;
+  ramPercent: number;
+  gpuPercent: number | null;
+  diskPercent: number;
+  networkUpKbps: number;
+  networkDownKbps: number;
+  uptimeSeconds: number;
+}
+
+export interface AudioSessionInfo {
+  id: string;
+  name: string;
+  exeName: string;
+  pid: number;
+  volume: number;
+  muted: boolean;
+}
+
+export interface MediaTrackInfo {
+  title: string;
+  artist: string;
+  album?: string | null;
+  appName?: string | null;
+  isPlaying: boolean;
+}
+
+export interface AudioMixerStatePayload {
+  masterVolume: number;
+  masterMuted: boolean;
+  micVolume: number;
+  micMuted: boolean;
+  sessions: AudioSessionInfo[];
+  media?: MediaTrackInfo | null;
+}
+
+export interface RequestAudioMixerPayload {
+  open: boolean;
+}
+
+export interface SetAppVolumePayload {
+  id?: string;
+  pid?: number;
+  volume: number;
+}
+
+export interface SetAppMutePayload {
+  id?: string;
+  pid?: number;
+  muted: boolean;
+}
+
+export interface SetMasterVolumePayload {
+  target?: "output" | "mic";
+  volume?: number;
+  muted?: boolean;
+}
+
+export interface MediaControlPayload {
+  command: MediaControlCommand;
+}
+
 export interface ErrorPayload {
   code: string;
   message: string;
@@ -306,6 +411,24 @@ export const DECK_ICONS: readonly DeckIconDefinition[] = [
   { id: "file", label: "File" },
   { id: "repeat", label: "Toggle" },
   { id: "stop", label: "Stop Audio" },
+  { id: "activity", label: "Monitor" },
+  { id: "cpu", label: "CPU" },
+  { id: "clock", label: "Clock" },
+  { id: "webhook", label: "Webhook" },
+  { id: "script", label: "Script" },
+  { id: "wand", label: "Auto-Page" },
+] as const;
+
+export const MONITOR_METRIC_OPTIONS: readonly {
+  value: MonitorMetricKind;
+  label: string;
+}[] = [
+  { value: "cpu", label: "CPU Usage" },
+  { value: "ram", label: "RAM Usage" },
+  { value: "gpu", label: "GPU Usage" },
+  { value: "disk", label: "Disk Usage" },
+  { value: "network", label: "Network Speed" },
+  { value: "clock", label: "Digital Clock" },
 ] as const;
 
 export const DECK_COLORS: readonly string[] = [

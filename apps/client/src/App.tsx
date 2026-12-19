@@ -17,7 +17,10 @@ import {
   type ButtonStateEntry,
   type ButtonVisualState,
   type ObsLiveState,
+  type SystemTelemetryPayload,
 } from "@pocketdeck/protocol";
+import { AudioMixerDrawer } from "./components/AudioMixerDrawer";
+import { SystemMonitorTile } from "./components/SystemMonitorTile";
 import {
   detectDefaultDeviceName,
   parseHostInput,
@@ -93,6 +96,26 @@ const MOBILE_GRID_PRESETS: Record<
 
 const GRID_PRESET_STORAGE_KEY = "pocketdeck:grid_preset:v1";
 const HAPTICS_STORAGE_KEY = "pocketdeck:haptics_enabled:v1";
+const DYNAMIC_COLORS_STORAGE_KEY = "pocketdeck:dynamic_colors:v1";
+
+function loadDynamicColorsEnabled(): boolean {
+  try {
+    return window.localStorage.getItem(DYNAMIC_COLORS_STORAGE_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function persistDynamicColorsEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(
+      DYNAMIC_COLORS_STORAGE_KEY,
+      enabled ? "true" : "false",
+    );
+  } catch {
+    // Ignore storage write errors.
+  }
+}
 
 function loadGridPreset(): MobileGridPresetId {
   try {
@@ -246,6 +269,12 @@ function formatActionTypeLabel(action?: ActionConfig): string {
       return "OBS Scene";
     case "obs_toggle_mute":
       return "OBS Audio Mute";
+    case "system_monitor":
+      return "Live System Monitor";
+    case "webhook":
+      return "HTTP Webhook";
+    case "run_script":
+      return "Run Script";
   }
 }
 
@@ -295,13 +324,28 @@ function formatActionTargetSummary(action?: ActionConfig): string {
       return action.parameters.scene_name || "No OBS scene configured";
     case "obs_toggle_mute":
       return action.parameters.input_name || "No OBS input configured";
+    case "system_monitor":
+      return `Live ${(action.parameters.monitor_metric ?? "cpu").toUpperCase()} telemetry tile`;
+    case "webhook":
+      return `${action.parameters.webhook_method ?? "POST"} ${action.parameters.webhook_url || "No URL"}`;
+    case "run_script":
+      return action.parameters.script_path || "No script configured";
   }
 }
 
 function HeaderIcon({
   kind,
 }: {
-  kind: "sun" | "sun-dim" | "max" | "min" | "wifi-off" | "update" | "settings" | "close";
+  kind:
+    | "sun"
+    | "sun-dim"
+    | "max"
+    | "min"
+    | "wifi-off"
+    | "update"
+    | "settings"
+    | "sliders"
+    | "close";
 }) {
   return (
     <svg
@@ -323,6 +367,19 @@ function HeaderIcon({
         <>
           <path d="M18 6 6 18" />
           <path d="m6 6 12 12" />
+        </>
+      )}
+      {kind === "sliders" && (
+        <>
+          <line x1="4" x2="4" y1="21" y2="14" />
+          <line x1="4" x2="4" y1="10" y2="3" />
+          <line x1="12" x2="12" y1="21" y2="12" />
+          <line x1="12" x2="12" y1="8" y2="3" />
+          <line x1="20" x2="20" y1="21" y2="16" />
+          <line x1="20" x2="20" y1="12" y2="3" />
+          <line x1="2" x2="6" y1="14" y2="14" />
+          <line x1="10" x2="14" y1="8" y2="8" />
+          <line x1="18" x2="22" y1="16" y2="16" />
         </>
       )}
       {kind === "update" && (
@@ -447,6 +504,7 @@ interface DeckTileProps {
   index: number;
   serverEntry: ButtonStateEntry | undefined;
   obsState: ObsLiveState | null;
+  telemetry: SystemTelemetryPayload | null;
   toggleState: ToggleVisualState;
   visualStatus: "pending" | "succeeded" | "failed" | "rejected" | undefined;
   isFlashing: boolean;
@@ -469,6 +527,7 @@ const DeckTile = memo(function DeckTile({
   index,
   serverEntry,
   obsState,
+  telemetry,
   toggleState,
   visualStatus,
   isFlashing,
@@ -480,7 +539,8 @@ const DeckTile = memo(function DeckTile({
   onTileKeyboardClick,
 }: DeckTileProps) {
   const isLocalFolder = action?.type === "folder";
-  const disabled = isLocalFolder
+  const isMonitorTile = action?.type === "system_monitor";
+  const disabled = isLocalFolder || isMonitorTile
     ? !action?.enabled
     : !connectionConnected || !action || !action.enabled;
 
@@ -612,8 +672,19 @@ const DeckTile = memo(function DeckTile({
           {toggleIndex + 1}/{toggleStatesList.length}
         </span>
       )}
-      <DeckIcon name={effectiveIcon} size={32} />
-      <span className="label">{displayLabel}</span>
+      {isMonitorTile ? (
+        <SystemMonitorTile
+          metric={action?.parameters.monitor_metric ?? "cpu"}
+          telemetry={telemetry}
+          accent={effectiveColor}
+          label={displayLabel}
+        />
+      ) : (
+        <>
+          <DeckIcon name={effectiveIcon} size={32} />
+          <span className="label">{displayLabel}</span>
+        </>
+      )}
     </button>
   );
 });
@@ -633,11 +704,19 @@ export function App() {
     hostMicMuted,
     obsState,
     buttonStates,
+    activeAppTheme,
+    systemTelemetry,
+    audioMixerState,
     submitPinPairing,
     switchHostConnection,
     unpairLocalDevice,
     triggerAction,
     measureLatency,
+    setMixerOpen,
+    setAppVolume,
+    setAppMute,
+    setMasterVolume,
+    sendMediaControl,
     reconnectNow,
   } = useDeckSocket();
 
@@ -659,8 +738,12 @@ export function App() {
   const [isPortrait, setIsPortrait] = useState<boolean>(getIsPortrait);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [mixerDrawerOpen, setMixerDrawerOpen] = useState<boolean>(false);
   const [gridPreset, setGridPreset] = useState<MobileGridPresetId>(loadGridPreset);
   const [hapticsEnabled, setHapticsEnabled] = useState<boolean>(loadHapticsEnabled);
+  const [dynamicColorsEnabled, setDynamicColorsEnabled] = useState<boolean>(
+    loadDynamicColorsEnabled,
+  );
   const [peekTarget, setPeekTarget] = useState<PeekState | null>(null);
   const [toggleStates, setToggleStates] = useState<
     Record<string, ToggleVisualState>
@@ -671,13 +754,24 @@ export function App() {
   const appVersion = useMemo(() => {
     if (isAndroidNative && window.PocketDeckAndroid?.getAppVersion) {
       try {
-        return window.PocketDeckAndroid.getAppVersion() || "1.1.1";
+        return window.PocketDeckAndroid.getAppVersion() || "1.2.0";
       } catch {
-        return "1.1.1";
+        return "1.2.0";
       }
     }
-    return "1.1.1";
+    return "1.2.0";
   }, [isAndroidNative]);
+
+  // Notify host to poll audio mixer every 1s only while the mixer drawer is open.
+  useEffect(() => {
+    if (pairingState !== "paired" || connectionState !== "connected") return;
+    setMixerOpen(mixerDrawerOpen);
+    return () => {
+      if (mixerDrawerOpen) {
+        setMixerOpen(false);
+      }
+    };
+  }, [connectionState, mixerDrawerOpen, pairingState, setMixerOpen]);
 
   const fireHaptic = useCallback(
     (ms = 10) => {
@@ -1292,6 +1386,9 @@ export function App() {
         pushFolder(action.id);
         return;
       }
+      if (action?.type === "system_monitor") {
+        return;
+      }
       if (!getStatefulControlKind(action)) {
         setMomentaryFlashId(button.id);
         if (flashTimerRef.current !== null) {
@@ -1538,21 +1635,37 @@ export function App() {
   const showInstallHint = !isStandaloneDisplay() && !isNativeShell;
   const headerTitle = settingsOpen
     ? "Settings"
-    : pairingState === "paired"
-      ? (activeFolder?.label ??
-          activePage?.name ??
-          activeProfile?.name ??
-          "PocketDeck")
-      : "PocketDeck";
+    : mixerDrawerOpen
+      ? "Sound Mixer"
+      : pairingState === "paired"
+        ? (activeFolder?.label ??
+            activePage?.name ??
+            activeProfile?.name ??
+            "PocketDeck")
+        : "PocketDeck";
   const headerSubtitle =
-    !settingsOpen && pairingState === "paired" && activeProfile
+    !settingsOpen && !mixerDrawerOpen && pairingState === "paired" && activeProfile
       ? activeFolder && activePage
         ? `${activeProfile.name} · ${activePage.name}`
-        : activeProfile.name
+        : dynamicColorsEnabled && activeAppTheme?.appName
+          ? `${activeProfile.name} · ${activeAppTheme.appName}`
+          : activeProfile.name
       : null;
 
+  const dynamicThemeStyle: CSSProperties =
+    dynamicColorsEnabled && activeAppTheme
+      ? ({
+          "--accent": activeAppTheme.accentHex,
+          "--accent-glow": `color-mix(in srgb, ${activeAppTheme.accentHex} 38%, transparent)`,
+          "--surface-tint": activeAppTheme.bgTintHex,
+        } as CSSProperties)
+      : {};
+
   return (
-    <div className="app">
+    <div
+      className={`app${dynamicColorsEnabled && activeAppTheme ? " has-app-theme" : ""}`}
+      style={dynamicThemeStyle}
+    >
       <header className="header">
         <div className="title-wrap">
           <h1
@@ -1663,6 +1776,23 @@ export function App() {
           </button>
         )}
 
+        {pairingState === "paired" && (
+          <button
+            type="button"
+            className="ctl"
+            aria-pressed={mixerDrawerOpen}
+            aria-label={mixerDrawerOpen ? "Close sound mixer" : "Open sound mixer"}
+            title={mixerDrawerOpen ? "Close sound mixer" : "Sound Mixer"}
+            onClick={() => {
+              fireHaptic(8);
+              setSettingsOpen(false);
+              setMixerDrawerOpen((open) => !open);
+            }}
+          >
+            <HeaderIcon kind={mixerDrawerOpen ? "close" : "sliders"} />
+          </button>
+        )}
+
         <button
           type="button"
           className="ctl"
@@ -1670,6 +1800,7 @@ export function App() {
           aria-label={settingsOpen ? "Close settings" : "Settings"}
           title={settingsOpen ? "Close settings" : "Settings"}
           onClick={() => {
+            setMixerDrawerOpen(false);
             setSettingsOpen((open) => {
               const next = !open;
               if (next && connectionState === "connected") {
@@ -1779,6 +1910,29 @@ export function App() {
 
             <div className="settings-section">
               <h2 className="settings-heading">Behavior & Display</h2>
+              <div className="settings-row">
+                <div className="settings-row-copy">
+                  <strong>Dynamic App Colors</strong>
+                  <span>
+                    Smoothly shift deck accent &amp; glow to match the active Windows app.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={dynamicColorsEnabled}
+                  className={`settings-switch${dynamicColorsEnabled ? " on" : ""}`}
+                  onClick={() => {
+                    fireHaptic(8);
+                    const next = !dynamicColorsEnabled;
+                    setDynamicColorsEnabled(next);
+                    persistDynamicColorsEnabled(next);
+                  }}
+                >
+                  <span className="settings-switch-thumb" />
+                </button>
+              </div>
+
               <div className="settings-row">
                 <div className="settings-row-copy">
                   <strong>Haptic Feedback</strong>
@@ -1941,6 +2095,16 @@ export function App() {
             </div>
           </div>
         </section>
+      ) : mixerDrawerOpen && pairingState === "paired" ? (
+        <AudioMixerDrawer
+          mixer={audioMixerState}
+          connected={connectionState === "connected"}
+          onMasterChange={setMasterVolume}
+          onAppVolume={setAppVolume}
+          onAppMute={setAppMute}
+          onMediaControl={sendMediaControl}
+          onHaptic={fireHaptic}
+        />
       ) : pairingState !== "paired" ? (
         <section className="pair-gate" aria-label="Device Pairing">
           <div className="pair-card">
@@ -2200,6 +2364,7 @@ export function App() {
                         index={index}
                         serverEntry={buttonStates[button.id]}
                         obsState={obsState}
+                        telemetry={systemTelemetry}
                         toggleState={toggleState}
                         visualStatus={visualStatus}
                         isFlashing={isFlashing}

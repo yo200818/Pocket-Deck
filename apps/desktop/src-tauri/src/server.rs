@@ -26,17 +26,25 @@ use crate::config::{
     action_contains_mic_mute, validate_audio_path, ActionConfig, ActionType, ButtonItem,
     ConfigPatchPayload, ConfigStore, DeckConfig, SystemControlKind,
 };
+use crate::audio_mixer;
 use crate::mdns::MdnsAdvertiser;
 use crate::obs::ObsClient;
 use crate::pairing::{
     render_qr_svg, PairedDeviceInfo, PairedDeviceStore, PairingPinManager, PinVerifyOutcome,
 };
+use crate::profile_generator::{
+    insert_generated_page, should_auto_create_for_exe, StudioSettingsStore,
+};
 use crate::protocol::{
-    ActionRequestPayload, ActionStatus, ButtonStateEntry, ButtonStatePayload, ButtonVisualState,
-    MessageType, ObsLiveState, PairRequestPayload, PairResultPayload, ProtocolEnvelope,
-    SyncCheckRequestPayload, PROTOCOL_VERSION,
+    ActionRequestPayload, ActionStatus, ActiveAppThemePayload, AudioMixerStatePayload,
+    ButtonStateEntry, ButtonStatePayload, ButtonVisualState, MediaControlPayload, MessageType,
+    ObsLiveState, PairRequestPayload, PairResultPayload, ProtocolEnvelope,
+    RequestAudioMixerPayload, SetAppMutePayload, SetAppVolumePayload, SetMasterVolumePayload,
+    SyncCheckRequestPayload, SystemTelemetryPayload, PROTOCOL_VERSION,
 };
 use crate::soundboard::{normalize_audio_key, SoundboardManager};
+use crate::telemetry::TelemetryCollector;
+use crate::theme_extractor::AppThemeCache;
 
 pub const SERVER_PORT: u16 = 9420;
 pub const BIND_ADDRESS: &str = "0.0.0.0:9420";
@@ -85,8 +93,16 @@ pub struct ServerRuntime {
     config_store: Arc<ConfigStore>,
     device_store: Arc<PairedDeviceStore>,
     obs_client: Arc<ObsClient>,
+    theme_cache: Arc<AppThemeCache>,
+    settings_store: Arc<StudioSettingsStore>,
     soundboard: Arc<SoundboardManager>,
     toggle_indices: RwLock<HashMap<String, usize>>,
+    current_theme: RwLock<Option<ActiveAppThemePayload>>,
+    latest_telemetry: RwLock<Option<SystemTelemetryPayload>>,
+    latest_mixer: RwLock<Option<AudioMixerStatePayload>>,
+    mixer_subscribers: AtomicUsize,
+    mixer_notify: Arc<Notify>,
+    client_connected_notify: Arc<Notify>,
     pin_manager: Mutex<PairingPinManager>,
     deduplicator: Arc<ActionDeduplicator>,
     patch_history: RwLock<VecDeque<ConfigPatchPayload>>,
@@ -116,6 +132,8 @@ impl ServerRuntime {
         config_store: Arc<ConfigStore>,
         device_store: Arc<PairedDeviceStore>,
         obs_client: Arc<ObsClient>,
+        theme_cache: Arc<AppThemeCache>,
+        settings_store: Arc<StudioSettingsStore>,
     ) -> Result<Arc<Self>, String> {
         let (shutdown_tx, _) = watch::channel(false);
         let (server_stopped_tx, _) = watch::channel(true);
@@ -131,8 +149,16 @@ impl ServerRuntime {
             config_store,
             device_store,
             obs_client,
+            theme_cache,
+            settings_store,
             soundboard,
             toggle_indices: RwLock::new(HashMap::new()),
+            current_theme: RwLock::new(None),
+            latest_telemetry: RwLock::new(None),
+            latest_mixer: RwLock::new(None),
+            mixer_subscribers: AtomicUsize::new(0),
+            mixer_notify: Arc::new(Notify::new()),
+            client_connected_notify: Arc::new(Notify::new()),
             pin_manager: Mutex::new(pin_manager),
             deduplicator: ActionDeduplicator::new(),
             patch_history: RwLock::new(VecDeque::with_capacity(PATCH_HISTORY_LIMIT)),
@@ -157,6 +183,54 @@ impl ServerRuntime {
 
     pub fn soundboard(&self) -> &Arc<SoundboardManager> {
         &self.soundboard
+    }
+
+    pub fn theme_cache(&self) -> &Arc<AppThemeCache> {
+        &self.theme_cache
+    }
+
+    pub fn settings_store(&self) -> &Arc<StudioSettingsStore> {
+        &self.settings_store
+    }
+
+    pub async fn current_theme(&self) -> Option<ActiveAppThemePayload> {
+        self.current_theme.read().await.clone()
+    }
+
+    pub async fn latest_telemetry(&self) -> Option<SystemTelemetryPayload> {
+        self.latest_telemetry.read().await.clone()
+    }
+
+    pub async fn broadcast_mixer_state_now(&self) -> AudioMixerStatePayload {
+        let payload = tokio::task::spawn_blocking(audio_mixer::snapshot_mixer_state)
+            .await
+            .unwrap_or_default();
+        *self.latest_mixer.write().await = Some(payload.clone());
+        let rev = self.config_store.revision().await;
+        let _ = self
+            .broadcast_tx
+            .send(ProtocolEnvelope::audio_mixer_state(rev, &payload));
+        if let Some(app_handle) = self.app_handle.read().await.as_ref() {
+            let _ = app_handle.emit("audio-mixer-state-changed", &payload);
+        }
+        payload
+    }
+
+    pub fn set_client_mixer_subscription(&self, subscribed: bool) {
+        if subscribed {
+            self.mixer_subscribers.fetch_add(1, Ordering::AcqRel);
+            self.mixer_notify.notify_waiters();
+        } else {
+            let _ = self
+                .mixer_subscribers
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        }
+    }
+
+    pub fn notify_config_or_settings_changed(&self) {
+        self.config_changed_notify.notify_waiters();
     }
 
     pub async fn get_toggle_index(&self, button_id: &str) -> usize {
@@ -406,10 +480,22 @@ impl ServerRuntime {
             }
         });
 
-        // Spawn lightweight foreground window profile auto-switcher (polls every 750ms only when configured).
+        // Spawn lightweight foreground window watcher (active-app theming, profile auto-switch, optional auto-create).
         let rt_watcher = Arc::clone(self);
         tokio::spawn(async move {
             rt_watcher.run_foreground_window_watcher().await;
+        });
+
+        // Spawn lightweight resource telemetry task (polls every 1.5s only while a client is connected).
+        let rt_telemetry = Arc::clone(self);
+        tokio::spawn(async move {
+            rt_telemetry.run_telemetry_loop().await;
+        });
+
+        // Spawn on-demand audio mixer + SMTC task (polls every 1s only while a mixer view is open).
+        let rt_mixer = Arc::clone(self);
+        tokio::spawn(async move {
+            rt_mixer.run_audio_mixer_loop().await;
         });
 
         let listener = match TcpListener::bind(BIND_ADDRESS).await {
@@ -542,26 +628,50 @@ impl ServerRuntime {
                 .profiles
                 .iter()
                 .any(|p| p.auto_switch_exe.as_deref().is_some_and(|s| !s.trim().is_empty()));
+            let auto_create = self.settings_store.get().auto_create_page_for_new_apps;
+            let has_clients = self.active_clients.load(Ordering::Acquire) > 0;
 
-            if !has_rules {
+            if !has_rules && !auto_create && !has_clients {
                 last_fg_exe = None;
                 tokio::select! {
                     _ = shutdown_rx.wait_for(|v| *v) => break,
                     _ = self.config_changed_notify.notified() => continue,
+                    _ = self.client_connected_notify.notified() => continue,
                 }
             }
 
-            let fg_exe = tokio::task::spawn_blocking(crate::actions::get_foreground_process_exe_name)
+            let fg_info = tokio::task::spawn_blocking(crate::actions::get_foreground_process_info)
                 .await
                 .ok()
                 .flatten();
 
-            if let Some(exe_name) = fg_exe {
+            if let Some((exe_name, full_path)) = fg_info {
                 let changed = last_fg_exe
                     .as_deref()
                     .is_none_or(|prev| !prev.eq_ignore_ascii_case(&exe_name));
                 if changed {
                     last_fg_exe = Some(exe_name.clone());
+
+                    // 1. Resolve & broadcast Dynamic Per-App Dashboard Color Theme.
+                    let theme_cache = Arc::clone(&self.theme_cache);
+                    let exe_for_theme = exe_name.clone();
+                    let path_for_theme = full_path.clone();
+                    if let Ok(theme) = tokio::task::spawn_blocking(move || {
+                        theme_cache.resolve_theme(&exe_for_theme, Some(&path_for_theme))
+                    })
+                    .await
+                    {
+                        *self.current_theme.write().await = Some(theme.clone());
+                        let rev = config.revision;
+                        let _ = self
+                            .broadcast_tx
+                            .send(ProtocolEnvelope::active_app_theme(rev, &theme));
+                        if let Some(app_handle) = self.app_handle.read().await.as_ref() {
+                            let _ = app_handle.emit("active-app-theme-changed", &theme);
+                        }
+                    }
+
+                    // 2. Auto-switch to existing matching profile, or auto-create if enabled.
                     if let Some(target_profile_id) = match_auto_switch_profile(&config, &exe_name) {
                         if config.active_profile_id != target_profile_id {
                             if let Ok((updated, patch)) = self
@@ -576,6 +686,31 @@ impl ServerRuntime {
                                 self.publish_config_update(&updated, patch).await;
                             }
                         }
+                    } else if auto_create && should_auto_create_for_exe(&exe_name) {
+                        let theme_cache = Arc::clone(&self.theme_cache);
+                        let exe_clone = exe_name.clone();
+                        let path_clone = full_path.clone();
+                        let base_cfg = config.clone();
+                        let created = tokio::task::spawn_blocking(move || {
+                            insert_generated_page(
+                                &base_cfg,
+                                &exe_clone,
+                                Some(&path_clone),
+                                None,
+                                true,
+                                &theme_cache,
+                            )
+                        })
+                        .await;
+                        if let Ok(Ok((next_cfg, _pid, _pgid))) = created {
+                            if let Ok((updated, patch)) = self
+                                .config_store
+                                .commit_update(Some(config.revision), move |_| Ok(next_cfg))
+                                .await
+                            {
+                                self.publish_config_update(&updated, patch).await;
+                            }
+                        }
                     }
                 }
             }
@@ -583,10 +718,75 @@ impl ServerRuntime {
             tokio::select! {
                 _ = shutdown_rx.wait_for(|v| *v) => break,
                 _ = self.config_changed_notify.notified() => {
-                    // Re-evaluate immediately when profile rules change.
+                    // Re-evaluate immediately when profile rules or settings change.
                     last_fg_exe = None;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(750)) => {}
+            }
+        }
+    }
+
+    async fn run_telemetry_loop(&self) {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let mut collector: Option<TelemetryCollector> = None;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if self.active_clients.load(Ordering::Acquire) == 0 {
+                collector = None;
+                tokio::select! {
+                    _ = shutdown_rx.wait_for(|v| *v) => break,
+                    _ = self.client_connected_notify.notified() => continue,
+                }
+            }
+
+            let mut coll = collector.take().unwrap_or_else(TelemetryCollector::new);
+            let sample_res = tokio::task::spawn_blocking(move || {
+                let sample = coll.sample();
+                (coll, sample)
+            })
+            .await;
+
+            if let Ok((coll_back, sample)) = sample_res {
+                collector = Some(coll_back);
+                *self.latest_telemetry.write().await = Some(sample.clone());
+                let rev = self.config_store.revision().await;
+                let _ = self
+                    .broadcast_tx
+                    .send(ProtocolEnvelope::system_telemetry(rev, &sample));
+                if let Some(app_handle) = self.app_handle.read().await.as_ref() {
+                    let _ = app_handle.emit("system-telemetry-changed", &sample);
+                }
+            }
+
+            tokio::select! {
+                _ = shutdown_rx.wait_for(|v| *v) => break,
+                _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+            }
+        }
+    }
+
+    async fn run_audio_mixer_loop(&self) {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if self.mixer_subscribers.load(Ordering::Acquire) == 0 {
+                tokio::select! {
+                    _ = shutdown_rx.wait_for(|v| *v) => break,
+                    _ = self.mixer_notify.notified() => continue,
+                }
+            }
+
+            let _ = self.broadcast_mixer_state_now().await;
+
+            tokio::select! {
+                _ = shutdown_rx.wait_for(|v| *v) => break,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
     }
@@ -599,6 +799,7 @@ struct ClientGuard {
 impl ClientGuard {
     async fn connect(runtime: Arc<ServerRuntime>) -> Self {
         runtime.active_clients.fetch_add(1, Ordering::AcqRel);
+        runtime.client_connected_notify.notify_waiters();
         runtime.emit_status().await;
         Self { runtime }
     }
@@ -738,10 +939,27 @@ async fn send_envelope(socket: &mut WebSocket, envelope: &ProtocolEnvelope) -> R
 async fn handle_socket(mut socket: WebSocket, runtime: Arc<ServerRuntime>) {
     let _guard = ClientGuard::connect(Arc::clone(&runtime)).await;
     let mut session = DeviceSession::unpaired(Uuid::new_v4().to_string());
+    let mut mixer_subscribed = false;
     let mut shutdown_rx = runtime.shutdown_tx.subscribe();
     let mut broadcast_rx = runtime.broadcast_tx.subscribe();
     let mut revoked_rx = runtime.revoked_tx.subscribe();
     let (action_tx, mut action_rx) = tokio::sync::mpsc::channel::<Vec<ProtocolEnvelope>>(32);
+
+    struct MixerSubGuard {
+        runtime: Arc<ServerRuntime>,
+        active: bool,
+    }
+    impl Drop for MixerSubGuard {
+        fn drop(&mut self) {
+            if self.active {
+                self.runtime.set_client_mixer_subscription(false);
+            }
+        }
+    }
+    let mut mixer_guard = MixerSubGuard {
+        runtime: Arc::clone(&runtime),
+        active: false,
+    };
 
     loop {
         tokio::select! {
@@ -806,11 +1024,28 @@ async fn handle_socket(mut socket: WebSocket, runtime: Arc<ServerRuntime>) {
                             let tx = action_tx.clone();
                             let text_owned = text.to_string();
                             tokio::spawn(async move {
-                                let responses = handle_client_text(&rt, &mut sess, &text_owned).await;
+                                let mut ignored_mixer_sub = false;
+                                let responses = handle_client_text(
+                                    &rt,
+                                    &mut sess,
+                                    &mut ignored_mixer_sub,
+                                    &text_owned,
+                                )
+                                .await;
                                 let _ = tx.send(responses).await;
                             });
                         } else {
-                            let responses = handle_client_text(&runtime, &mut session, &text).await;
+                            let responses = handle_client_text(
+                                &runtime,
+                                &mut session,
+                                &mut mixer_subscribed,
+                                &text,
+                            )
+                            .await;
+                            if mixer_subscribed != mixer_guard.active {
+                                runtime.set_client_mixer_subscription(mixer_subscribed);
+                                mixer_guard.active = mixer_subscribed;
+                            }
                             for envelope in responses {
                                 if send_envelope(&mut socket, &envelope).await.is_err() {
                                     return;
@@ -835,6 +1070,7 @@ async fn handle_socket(mut socket: WebSocket, runtime: Arc<ServerRuntime>) {
 async fn handle_client_text(
     runtime: &Arc<ServerRuntime>,
     session: &mut DeviceSession,
+    mixer_subscribed: &mut bool,
     text: &str,
 ) -> Vec<ProtocolEnvelope> {
     let envelope = match serde_json::from_str::<ProtocolEnvelope>(text) {
@@ -904,6 +1140,12 @@ async fn handle_client_text(
             let button_payload =
                 compute_button_states(&config, mic_muted, &obs_state, &toggle_map, &playing_keys);
             responses.push(ProtocolEnvelope::button_state(config.revision, &button_payload));
+            if let Some(theme) = runtime.current_theme().await {
+                responses.push(ProtocolEnvelope::active_app_theme(config.revision, &theme));
+            }
+            if let Some(telemetry) = runtime.latest_telemetry().await {
+                responses.push(ProtocolEnvelope::system_telemetry(config.revision, &telemetry));
+            }
             responses
         }
         MessageType::ActionRequest => {
@@ -917,6 +1159,111 @@ async fn handle_client_text(
                 )];
             };
             handle_action_request(runtime, session, &envelope.message_id, &req).await
+        }
+        MessageType::RequestAudioMixer => {
+            let Ok(req) = serde_json::from_value::<RequestAudioMixerPayload>(envelope.payload) else {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid REQUEST_AUDIO_MIXER payload",
+                )];
+            };
+            *mixer_subscribed = req.open;
+            if req.open {
+                let snapshot = runtime.broadcast_mixer_state_now().await;
+                let rev = runtime.config_store.revision().await;
+                vec![ProtocolEnvelope::audio_mixer_state(rev, &snapshot)]
+            } else {
+                Vec::new()
+            }
+        }
+        MessageType::SetAppVolume => {
+            let Ok(req) = serde_json::from_value::<SetAppVolumePayload>(envelope.payload) else {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid SET_APP_VOLUME payload",
+                )];
+            };
+            let id = req.id.clone();
+            let pid = req.pid;
+            let vol = req.volume.clamp(0.0, 1.0);
+            let _ = tokio::task::spawn_blocking(move || {
+                audio_mixer::set_app_audio(id.as_deref(), pid, Some(vol), None)
+            })
+            .await;
+            let snapshot = runtime.broadcast_mixer_state_now().await;
+            let rev = runtime.config_store.revision().await;
+            vec![ProtocolEnvelope::audio_mixer_state(rev, &snapshot)]
+        }
+        MessageType::SetAppMute => {
+            let Ok(req) = serde_json::from_value::<SetAppMutePayload>(envelope.payload) else {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid SET_APP_MUTE payload",
+                )];
+            };
+            let id = req.id.clone();
+            let pid = req.pid;
+            let muted = req.muted;
+            let _ = tokio::task::spawn_blocking(move || {
+                audio_mixer::set_app_audio(id.as_deref(), pid, None, Some(muted))
+            })
+            .await;
+            let snapshot = runtime.broadcast_mixer_state_now().await;
+            let rev = runtime.config_store.revision().await;
+            vec![ProtocolEnvelope::audio_mixer_state(rev, &snapshot)]
+        }
+        MessageType::SetMasterVolume => {
+            let Ok(req) = serde_json::from_value::<SetMasterVolumePayload>(envelope.payload) else {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid SET_MASTER_VOLUME payload",
+                )];
+            };
+            let is_mic = req
+                .target
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("mic"));
+            let vol = req.volume.map(|v| v.clamp(0.0, 1.0));
+            let muted = req.muted;
+            let _ = tokio::task::spawn_blocking(move || {
+                audio_mixer::set_master_audio(is_mic, vol, muted)
+            })
+            .await;
+            let snapshot = runtime.broadcast_mixer_state_now().await;
+            let rev = runtime.config_store.revision().await;
+            if is_mic {
+                runtime.broadcast_host_state().await;
+            }
+            vec![ProtocolEnvelope::audio_mixer_state(rev, &snapshot)]
+        }
+        MessageType::MediaControl => {
+            let Ok(req) = serde_json::from_value::<MediaControlPayload>(envelope.payload) else {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid MEDIA_CONTROL payload",
+                )];
+            };
+            let cmd = req.command;
+            let _ = tokio::task::spawn_blocking(move || audio_mixer::send_media_control(cmd)).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let snapshot = runtime.broadcast_mixer_state_now().await;
+            let rev = runtime.config_store.revision().await;
+            vec![ProtocolEnvelope::audio_mixer_state(rev, &snapshot)]
         }
         MessageType::Ping => {
             let rev = runtime.config_store.revision().await;
@@ -1436,7 +1783,15 @@ mod tests {
         let device_store =
             Arc::new(PairedDeviceStore::load_or_init(devices_path.clone()).expect("init devices"));
         let obs_client = ObsClient::load_or_init(obs_path.clone()).expect("init obs");
-        let runtime = ServerRuntime::new(store, device_store, obs_client).expect("runtime");
+        let theme_cache = Arc::new(AppThemeCache::load_or_init(
+            base.join(format!("{name}-themes-{id}.json")),
+        ));
+        let settings_store = Arc::new(StudioSettingsStore::load_or_init(
+            base.join(format!("{name}-settings-{id}.json")),
+        ));
+        let runtime =
+            ServerRuntime::new(store, device_store, obs_client, theme_cache, settings_store)
+                .expect("runtime");
         (runtime, config_path, devices_path, obs_path)
     }
 
@@ -1456,7 +1811,8 @@ mod tests {
             }
         })
         .to_string();
-        let res = handle_client_text(runtime, session, &pair_req).await;
+        let mut mixer_sub = false;
+        let res = handle_client_text(runtime, session, &mut mixer_sub, &pair_req).await;
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].message_type, MessageType::PairResult);
         let payload: PairResultPayload =
@@ -1530,7 +1886,8 @@ mod tests {
                 "payload": payload
             })
             .to_string();
-            let res = handle_client_text(&runtime, &mut session, &raw).await;
+            let mut mixer_sub = false;
+            let res = handle_client_text(&runtime, &mut session, &mut mixer_sub, &raw).await;
             assert_eq!(res.len(), 1);
             assert_eq!(res[0].message_type, MessageType::Error);
             assert_eq!(res[0].payload["code"], "pairing_required");
@@ -1561,7 +1918,8 @@ mod tests {
             }
         })
         .to_string();
-        let res = handle_client_text(&runtime, &mut session, &bad_action).await;
+        let mut mixer_sub = false;
+        let res = handle_client_text(&runtime, &mut session, &mut mixer_sub, &bad_action).await;
         assert_eq!(res[0].message_type, MessageType::ActionResult);
         let bad_payload: ActionResultPayload =
             serde_json::from_value(res[0].payload.clone()).expect("payload");
@@ -1578,7 +1936,9 @@ mod tests {
             "payload": { "device_token": token.clone() }
         })
         .to_string();
-        let reauth = handle_client_text(&runtime, &mut session2, &reconnect_req).await;
+        let mut mixer_sub2 = false;
+        let reauth =
+            handle_client_text(&runtime, &mut session2, &mut mixer_sub2, &reconnect_req).await;
         assert_eq!(reauth[0].message_type, MessageType::PairResult);
         assert_eq!(reauth[0].payload["paired"], true);
 
@@ -1597,7 +1957,9 @@ mod tests {
             }
         })
         .to_string();
-        let revoked_res = handle_client_text(&runtime, &mut session2, &action_after_revoke).await;
+        let revoked_res =
+            handle_client_text(&runtime, &mut session2, &mut mixer_sub2, &action_after_revoke)
+                .await;
         let revoked_payload: ActionResultPayload =
             serde_json::from_value(revoked_res[0].payload.clone()).expect("payload");
         assert_eq!(revoked_payload.status, ActionStatus::Rejected);
@@ -1705,7 +2067,8 @@ mod tests {
         })
         .to_string();
 
-        let first = handle_client_text(&runtime, &mut session, &req).await;
+        let mut mixer_sub = false;
+        let first = handle_client_text(&runtime, &mut session, &mut mixer_sub, &req).await;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].message_type, MessageType::ActionResult);
         let first_payload: ActionResultPayload =
@@ -1713,7 +2076,7 @@ mod tests {
         assert_eq!(first_payload.status, ActionStatus::Succeeded);
         assert!(!first_payload.deduplicated);
 
-        let second = handle_client_text(&runtime, &mut session, &req).await;
+        let second = handle_client_text(&runtime, &mut session, &mut mixer_sub, &req).await;
         assert_eq!(second.len(), 1);
         let second_payload: ActionResultPayload =
             serde_json::from_value(second[0].payload.clone()).expect("payload");

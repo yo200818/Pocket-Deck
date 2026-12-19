@@ -317,6 +317,13 @@ fn validate_action_request_preamble<'a>(
         ));
     }
 
+    if action.action_type == ActionType::SystemMonitor {
+        return Err(reject(
+            "monitor_not_executable",
+            format!("System monitor '{}' renders live telemetry on the client", action.id),
+        ));
+    }
+
     if action.target != ActionTarget::WindowsHost {
         return Err(reject(
             "invalid_target",
@@ -436,6 +443,9 @@ pub async fn test_allowlisted_action_async(
     if action.action_type == ActionType::Folder {
         return Err("Folder keys navigate locally on the mobile deck".to_string());
     }
+    if action.action_type == ActionType::SystemMonitor {
+        return Err("System monitor tiles display live host telemetry on the deck".to_string());
+    }
     if action.target != ActionTarget::WindowsHost {
         return Err(format!(
             "Action '{}' is not targeted at windows_host",
@@ -483,6 +493,9 @@ fn sequence_step_label(action_type: ActionType) -> &'static str {
         ActionType::ObsToggleRecord => "obs_toggle_record",
         ActionType::ObsSetScene => "obs_set_scene",
         ActionType::ObsToggleMute => "obs_toggle_mute",
+        ActionType::SystemMonitor => "system_monitor",
+        ActionType::Webhook => "webhook",
+        ActionType::RunScript => "run_script",
     }
 }
 
@@ -753,6 +766,42 @@ fn execute_leaf_action(
         | ActionType::ObsToggleMute => {
             Err("OBS actions must be executed asynchronously via ObsClient".to_string())
         }
+        ActionType::SystemMonitor => {
+            Err("System monitor tiles render live telemetry on the client".to_string())
+        }
+        ActionType::Webhook => {
+            let url = parameters
+                .webhook_url
+                .as_deref()
+                .ok_or_else(|| "Missing webhook_url".to_string())?;
+            validate_http_url(url)?;
+            let method = parameters
+                .webhook_method
+                .unwrap_or(crate::config::WebhookMethod::Post);
+            if let Some(headers) = parameters.webhook_headers.as_ref() {
+                crate::config::validate_webhook_headers(headers)?;
+            }
+            if let Some(body) = parameters.webhook_body.as_deref() {
+                crate::config::validate_webhook_body(body)?;
+            }
+            platform::execute_webhook(
+                url.trim(),
+                method,
+                parameters.webhook_headers.as_ref(),
+                parameters.webhook_body.as_deref(),
+            )
+        }
+        ActionType::RunScript => {
+            let script_path = parameters
+                .script_path
+                .as_deref()
+                .ok_or_else(|| "Missing script_path".to_string())?;
+            let path = crate::config::validate_script_path(script_path)?;
+            if let Some(args) = parameters.script_args.as_deref() {
+                crate::config::validate_script_args(args)?;
+            }
+            platform::run_script(&path, parameters.script_args.as_deref())
+        }
     }
 }
 
@@ -767,6 +816,14 @@ pub fn pick_executable() -> Result<Option<String>, String> {
 
 pub fn pick_audio_file() -> Result<Option<String>, String> {
     platform::pick_audio_file()
+}
+
+pub fn pick_script_file() -> Result<Option<String>, String> {
+    platform::pick_script_file()
+}
+
+pub fn send_system_control_sync(control: SystemControlKind) -> Result<String, String> {
+    platform::send_system_control(control)
 }
 
 pub fn pick_open_json_file() -> Result<Option<String>, String> {
@@ -785,6 +842,10 @@ pub fn extract_app_icon(app_path: &str) -> Result<String, String> {
     platform::extract_app_icon(&path)
 }
 
+pub fn extract_app_icon_rgba(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), String> {
+    platform::extract_app_icon_rgba(path)
+}
+
 pub fn fetch_site_favicon(url: &str) -> Result<String, String> {
     validate_http_url(url)?;
     platform::fetch_site_favicon(url.trim())
@@ -794,8 +855,17 @@ pub fn is_default_microphone_muted() -> Option<bool> {
     platform::is_default_microphone_muted()
 }
 
+#[allow(dead_code)]
 pub fn get_foreground_process_exe_name() -> Option<String> {
-    platform::get_foreground_process_exe_name()
+    platform::get_foreground_process_info().map(|(exe, _path)| exe)
+}
+
+pub fn get_foreground_process_info() -> Option<(String, String)> {
+    platform::get_foreground_process_info()
+}
+
+pub fn enumerate_running_windowed_apps() -> Vec<(String, String)> {
+    platform::enumerate_running_windowed_apps()
 }
 
 pub fn start_shortcut_recording(app: tauri::AppHandle) -> Result<(), String> {
@@ -1165,6 +1235,12 @@ mod platform {
         fn KillTimer(hwnd: isize, u_id_event: usize) -> i32;
         fn GetForegroundWindow() -> isize;
         fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindowTextLengthW(hwnd: isize) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -1185,14 +1261,8 @@ mod platform {
         fn CloseHandle(h_object: isize) -> i32;
     }
 
-    pub fn get_foreground_process_exe_name() -> Option<String> {
+    fn query_process_image_path(pid: u32) -> Option<String> {
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd == 0 {
-            return None;
-        }
-        let mut pid: u32 = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         if pid == 0 {
             return None;
         }
@@ -1216,11 +1286,56 @@ mod platform {
         if ok == 0 || len == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        Path::new(&full)
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    pub fn get_foreground_process_info() -> Option<(String, String)> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd == 0 {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let full = query_process_image_path(pid)?;
+        let exe = Path::new(&full)
             .file_name()
             .and_then(|n| n.to_str())
-            .map(str::to_string)
+            .map(str::to_string)?;
+        Some((exe, full))
+    }
+
+    pub fn enumerate_running_windowed_apps() -> Vec<(String, String)> {
+        use std::collections::HashMap;
+        unsafe extern "system" fn enum_proc(hwnd: isize, l_param: isize) -> i32 {
+            if IsWindowVisible(hwnd) == 0 || GetWindowTextLengthW(hwnd) <= 0 {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return 1;
+            }
+            let map = &mut *(l_param as *mut HashMap<String, (String, String)>);
+            if let Some(full) = query_process_image_path(pid) {
+                let exe_opt = Path::new(&full)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| (s.to_ascii_lowercase(), s.to_string()));
+                if let Some((lower, exe_name)) = exe_opt {
+                    if lower.ends_with(".exe") {
+                        map.entry(lower).or_insert((exe_name, full));
+                    }
+                }
+            }
+            1
+        }
+        let mut map: HashMap<String, (String, String)> = HashMap::new();
+        unsafe {
+            EnumWindows(enum_proc, (&mut map as *mut _) as isize);
+        }
+        let mut out: Vec<(String, String)> = map.into_values().collect();
+        out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        out
     }
 
     #[link(name = "winhttp")]
@@ -1976,6 +2091,278 @@ mod platform {
         Ok(Some(selected_path))
     }
 
+    pub fn pick_script_file() -> Result<Option<String>, String> {
+        let Some(selected_path) = run_file_dialog_w(
+            false,
+            "Scripts (*.ps1;*.bat;*.py)\0*.ps1;*.bat;*.py\0All files (*.*)\0*.*\0\0",
+            "Select a local script file\0",
+            "",
+            None,
+            OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        )?
+        else {
+            return Ok(None);
+        };
+        let validated = crate::config::validate_script_path(&selected_path)?;
+        if !validated.is_file() {
+            return Err("Choose an existing .ps1, .bat, or .py script file".to_string());
+        }
+        Ok(Some(selected_path))
+    }
+
+    fn split_args_safely(raw: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut quote_char = '"';
+        for ch in raw.chars() {
+            if in_quotes {
+                if ch == quote_char {
+                    in_quotes = false;
+                } else {
+                    cur.push(ch);
+                }
+            } else if ch == '"' || ch == '\'' {
+                in_quotes = true;
+                quote_char = ch;
+            } else if ch.is_whitespace() {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            args.push(cur);
+        }
+        args
+    }
+
+    pub fn run_script(path: &Path, args: Option<&str>) -> Result<String, String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if !path.is_file() {
+            return Err(format!("Script file not found: {}", path.display()));
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let parsed_args = args
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(split_args_safely)
+            .unwrap_or_default();
+
+        let mut cmd = match ext.as_str() {
+            "ps1" => {
+                let mut c = Command::new("powershell.exe");
+                c.arg("-NoProfile")
+                    .arg("-NonInteractive")
+                    .arg("-ExecutionPolicy")
+                    .arg("Bypass")
+                    .arg("-File")
+                    .arg(path);
+                for a in &parsed_args {
+                    c.arg(a);
+                }
+                c
+            }
+            "bat" => {
+                let mut c = Command::new("cmd.exe");
+                c.arg("/C").arg(path);
+                for a in &parsed_args {
+                    c.arg(a);
+                }
+                c
+            }
+            "py" => {
+                let mut c = Command::new("python.exe");
+                c.arg(path);
+                for a in &parsed_args {
+                    c.arg(a);
+                }
+                c
+            }
+            _ => return Err("Only .ps1, .bat, or .py scripts are supported".to_string()),
+        };
+
+        if let Some(parent) = path.parent() {
+            cmd.current_dir(parent);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|err| format!("Failed to start script {}: {err}", path.display()))?;
+
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("script");
+        Ok(format!("Executed {name}"))
+    }
+
+    pub fn execute_webhook(
+        url: &str,
+        method: crate::config::WebhookMethod,
+        headers: Option<&std::collections::BTreeMap<String, String>>,
+        body: Option<&str>,
+    ) -> Result<String, String> {
+        const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+        const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+        const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+        const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+        const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+        struct HandleGuard(*mut core::ffi::c_void);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { WinHttpCloseHandle(self.0) };
+                }
+            }
+        }
+
+        let (https, host, port, path) = super::parse_http_url_parts(url)?;
+        let verb = match method {
+            crate::config::WebhookMethod::Get => "GET",
+            crate::config::WebhookMethod::Post => "POST",
+            crate::config::WebhookMethod::Put => "PUT",
+        };
+        let agent_w: Vec<u16> = "PocketDeck/1.2\0".encode_utf16().collect();
+        let mut session = unsafe {
+            WinHttpOpen(
+                agent_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        if session.is_null() {
+            session = unsafe {
+                WinHttpOpen(
+                    agent_w.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+        }
+        if session.is_null() {
+            return Err("Failed to initialize WinHTTP session".to_string());
+        }
+        let _session_guard = HandleGuard(session);
+        unsafe {
+            WinHttpSetTimeouts(session, 3500, 3500, 4000, 5000);
+        }
+
+        let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+        let conn = unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) };
+        if conn.is_null() {
+            return Err(format!("Webhook failed to connect to {host}:{port}"));
+        }
+        let _conn_guard = HandleGuard(conn);
+
+        let verb_w: Vec<u16> = verb.encode_utf16().chain(std::iter::once(0)).collect();
+        let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let flags = if https { WINHTTP_FLAG_SECURE } else { 0 };
+        let req = unsafe {
+            WinHttpOpenRequest(
+                conn,
+                verb_w.as_ptr(),
+                path_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                flags,
+            )
+        };
+        if req.is_null() {
+            return Err("Webhook failed to open HTTP request".to_string());
+        }
+        let _req_guard = HandleGuard(req);
+
+        let body_bytes = match method {
+            crate::config::WebhookMethod::Get => &[][..],
+            _ => body.unwrap_or("").as_bytes(),
+        };
+
+        let mut header_lines = String::new();
+        let mut has_content_type = false;
+        if let Some(map) = headers {
+            for (k, v) in map {
+                if k.eq_ignore_ascii_case("content-type") {
+                    has_content_type = true;
+                }
+                header_lines.push_str(k.trim());
+                header_lines.push_str(": ");
+                header_lines.push_str(v);
+                header_lines.push_str("\r\n");
+            }
+        }
+        if !body_bytes.is_empty() && !has_content_type {
+            header_lines.push_str("Content-Type: application/json\r\n");
+        }
+        let headers_w: Vec<u16> = header_lines.encode_utf16().collect();
+        let (headers_ptr, headers_len) = if headers_w.is_empty() {
+            (std::ptr::null(), 0)
+        } else {
+            (headers_w.as_ptr(), headers_w.len() as u32)
+        };
+
+        let body_ptr = if body_bytes.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            body_bytes.as_ptr() as *mut core::ffi::c_void
+        };
+        let sent = unsafe {
+            WinHttpSendRequest(
+                req,
+                headers_ptr,
+                headers_len,
+                body_ptr,
+                body_bytes.len() as u32,
+                body_bytes.len() as u32,
+                0,
+            )
+        };
+        if sent == 0 {
+            return Err(format!("Webhook {verb} request failed to send"));
+        }
+        let recv = unsafe { WinHttpReceiveResponse(req, std::ptr::null_mut()) };
+        if recv == 0 {
+            return Err("Webhook did not receive a response".to_string());
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
+        let ok_status = unsafe {
+            WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                (&mut status_code as *mut u32).cast(),
+                &mut status_size,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok_status == 0 {
+            return Err("Webhook could not read HTTP status code".to_string());
+        }
+        if !(200..300).contains(&status_code) {
+            return Err(format!("Webhook returned HTTP {status_code}"));
+        }
+        Ok(format!("{verb} {host} → HTTP {status_code}"))
+    }
+
     pub fn pick_open_json_file() -> Result<Option<String>, String> {
         run_file_dialog_w(
             false,
@@ -1999,7 +2386,7 @@ mod platform {
         )
     }
 
-    pub fn extract_app_icon(path: &Path) -> Result<String, String> {
+    pub fn extract_app_icon_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         const ICON_SIZE: i32 = 48;
         const DI_MASK: u32 = 0x0002;
         const DI_NORMAL: u32 = 0x0003;
@@ -2057,7 +2444,12 @@ mod platform {
         let _icon_guard = IconGuard(hicon);
 
         let rgba = render_hicon_to_rgba(hicon, ICON_SIZE, DI_NORMAL, DI_MASK)?;
-        super::encode_rgba_png_data_url(ICON_SIZE as u32, ICON_SIZE as u32, &rgba)
+        Ok((ICON_SIZE as u32, ICON_SIZE as u32, rgba))
+    }
+
+    pub fn extract_app_icon(path: &Path) -> Result<String, String> {
+        let (w, h, rgba) = extract_app_icon_rgba(path)?;
+        super::encode_rgba_png_data_url(w, h, &rgba)
     }
 
     fn render_hicon_to_rgba(
@@ -2682,12 +3074,33 @@ mod platform {
         Err("The native audio picker is only supported on Windows".to_string())
     }
 
+    pub fn pick_script_file() -> Result<Option<String>, String> {
+        Err("The native script picker is only supported on Windows".to_string())
+    }
+
+    pub fn run_script(_path: &Path, _args: Option<&str>) -> Result<String, String> {
+        Err("run_script host dispatch is only supported on Windows".to_string())
+    }
+
+    pub fn execute_webhook(
+        _url: &str,
+        _method: crate::config::WebhookMethod,
+        _headers: Option<&std::collections::BTreeMap<String, String>>,
+        _body: Option<&str>,
+    ) -> Result<String, String> {
+        Err("webhook host dispatch is only supported on Windows".to_string())
+    }
+
     pub fn pick_open_json_file() -> Result<Option<String>, String> {
         Err("The native file picker is only supported on Windows".to_string())
     }
 
     pub fn pick_save_json_file(_default_name: &str) -> Result<Option<String>, String> {
         Err("The native file picker is only supported on Windows".to_string())
+    }
+
+    pub fn extract_app_icon_rgba(_path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+        Err("Executable icon extraction is only supported on Windows".to_string())
     }
 
     pub fn extract_app_icon(_path: &Path) -> Result<String, String> {
@@ -2706,8 +3119,12 @@ mod platform {
         None
     }
 
-    pub fn get_foreground_process_exe_name() -> Option<String> {
+    pub fn get_foreground_process_info() -> Option<(String, String)> {
         None
+    }
+
+    pub fn enumerate_running_windowed_apps() -> Vec<(String, String)> {
+        Vec::new()
     }
 
     pub fn stop_shortcut_recording() {}

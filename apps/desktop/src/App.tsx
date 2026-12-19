@@ -3,13 +3,22 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { DeckIcon, type DeckConfig } from "@pocketdeck/protocol";
+import {
+  DeckIcon,
+  type ActiveAppThemePayload,
+  type DeckConfig,
+} from "@pocketdeck/protocol";
+import { AutoPageModal, type GeneratePageResult } from "./components/AutoPageModal";
 import { DeckEditor, type ImportProfileResult } from "./components/DeckEditor";
 import {
   PairingPanel,
   type PairedDeviceInfo,
   type PairingInfo,
 } from "./components/PairingPanel";
+
+interface StudioSettings {
+  auto_create_page_for_new_apps: boolean;
+}
 
 interface ServerStatus {
   status: "starting" | "running" | "stopped" | "error";
@@ -69,6 +78,12 @@ export function App() {
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [pairOpen, setPairOpen] = useState(false);
   const [obsOpen, setObsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [autoPageOpen, setAutoPageOpen] = useState(false);
+  const [activeTheme, setActiveTheme] = useState<ActiveAppThemePayload | null>(null);
+  const [studioSettings, setStudioSettings] = useState<StudioSettings>({
+    auto_create_page_for_new_apps: false,
+  });
   const [obsStatus, setObsStatus] = useState<ObsStatusSnapshot>(INITIAL_OBS_STATUS);
   const [obsPortInput, setObsPortInput] = useState<string>("4455");
   const [obsPasswordInput, setObsPasswordInput] = useState<string>("");
@@ -140,19 +155,25 @@ export function App() {
 
   const refreshState = useCallback(async () => {
     try {
-      const [nextStatus, nextConfig, nextPairing, nextDevices, nextObs] =
+      const [nextStatus, nextConfig, nextPairing, nextDevices, nextObs, nextTheme, nextSettings] =
         await Promise.all([
           invoke<ServerStatus>("get_server_status"),
           invoke<DeckConfig>("get_config"),
           invoke<PairingInfo>("get_pairing_info"),
           invoke<PairedDeviceInfo[]>("list_paired_devices"),
           invoke<ObsStatusSnapshot>("get_obs_status"),
+          invoke<ActiveAppThemePayload | null>("get_active_app_theme").catch(() => null),
+          invoke<StudioSettings>("get_studio_settings").catch(() => ({
+            auto_create_page_for_new_apps: false,
+          })),
         ]);
       setServerStatus(nextStatus);
       setConfig(nextConfig);
       setPairingInfo(nextPairing);
       setPairedDevices(nextDevices);
       setObsStatus(nextObs);
+      setActiveTheme(nextTheme);
+      setStudioSettings(nextSettings);
       setObsPortInput(String(nextObs.port));
       setObsPasswordInput(nextObs.password);
       setObsEnabledInput(nextObs.enabled);
@@ -191,6 +212,12 @@ export function App() {
         setObsStatus(event.payload);
       },
     );
+    const unlistenTheme = listen<ActiveAppThemePayload>(
+      "active-app-theme-changed",
+      (event) => {
+        setActiveTheme(event.payload);
+      },
+    );
 
     const intervalId = window.setInterval(() => {
       void invoke<ServerStatus>("get_server_status")
@@ -210,20 +237,22 @@ export function App() {
       void unlistenPairing.then((unlisten) => unlisten());
       void unlistenDevices.then((unlisten) => unlisten());
       void unlistenObs.then((unlisten) => unlisten());
+      void unlistenTheme.then((unlisten) => unlisten());
     };
   }, [clearToastTimer, refreshState]);
 
   useEffect(() => {
-    if (!pairOpen && !obsOpen) return;
+    if (!pairOpen && !obsOpen && !settingsOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setPairOpen(false);
         setObsOpen(false);
+        setSettingsOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [obsOpen, pairOpen]);
+  }, [obsOpen, pairOpen, settingsOpen]);
 
   const handleRegeneratePin = async () => {
     setBusyPin(true);
@@ -418,6 +447,34 @@ export function App() {
     }
   };
 
+  const handleToggleAutoCreate = async (nextVal: boolean) => {
+    const nextSettings = {
+      ...studioSettings,
+      auto_create_page_for_new_apps: nextVal,
+    };
+    setStudioSettings(nextSettings);
+    try {
+      const saved = await invoke<StudioSettings>("save_studio_settings", {
+        settings: nextSettings,
+      });
+      setStudioSettings(saved);
+      toast(
+        nextVal
+          ? "Auto-Create Page for new apps enabled"
+          : "Auto-Create Page for new apps disabled",
+      );
+    } catch (err) {
+      toast(`Settings save failed: ${String(err)}`, false);
+    }
+  };
+
+  const handleAutoPageGenerated = (res: GeneratePageResult, appName: string) => {
+    handleConfigUpdated(
+      res.config,
+      `Generated "${appName}" page · synced to devices`,
+    );
+  };
+
   const hostEndpoint = `${serverStatus.lan_ip}:9420`;
   const serverLabel =
     serverStatus.status === "running"
@@ -428,9 +485,20 @@ export function App() {
           ? "Server Error"
           : "Server Stopped";
   const hasConnected = serverStatus.active_clients > 0;
+  const activeProfileObj = config
+    ? config.profiles.find((p) => p.id === config.active_profile_id) ??
+      config.profiles[0]
+    : null;
 
   return (
-    <div className="app">
+    <div
+      className="app"
+      style={
+        activeTheme
+          ? ({ "--active-app-accent": activeTheme.accentHex } as React.CSSProperties)
+          : undefined
+      }
+    >
       <header className="topbar">
         <div className="brand">
           <div className="app-icon" aria-hidden="true">
@@ -452,6 +520,35 @@ export function App() {
         </div>
 
         <div className="top-actions">
+          {activeTheme && (
+            <span
+              className="active-app-chip"
+              title={`Active app theme: ${activeTheme.appName} (${activeTheme.accentHex})`}
+            >
+              <span
+                className="swatch-dot"
+                style={{ background: activeTheme.accentHex }}
+                aria-hidden="true"
+              />
+              {activeTheme.appName}
+            </span>
+          )}
+
+          <button
+            type="button"
+            className="pill-btn"
+            onClick={() => {
+              setObsOpen(false);
+              setPairOpen(false);
+              setSettingsOpen(false);
+              setAutoPageOpen(true);
+            }}
+            title="Auto-generate a ready-to-edit page for any running or installed app"
+          >
+            <DeckIcon name="wand" size={14} />
+            Generate Basic Page
+          </button>
+
           <button
             type="button"
             className="pill-btn"
@@ -459,6 +556,7 @@ export function App() {
             aria-haspopup="dialog"
             onClick={() => {
               setPairOpen(false);
+              setSettingsOpen(false);
               setObsOpen((open) => !open);
             }}
             title={
@@ -511,6 +609,22 @@ export function App() {
 
           <button
             type="button"
+            className="icon-btn"
+            aria-expanded={settingsOpen}
+            aria-haspopup="dialog"
+            aria-label="Studio settings"
+            title="Studio Settings"
+            onClick={() => {
+              setObsOpen(false);
+              setPairOpen(false);
+              setSettingsOpen((open) => !open);
+            }}
+          >
+            <DeckIcon name="settings" size={16} />
+          </button>
+
+          <button
+            type="button"
             className={`icon-btn${checking || installingUpdate ? " spin" : ""}`}
             onClick={() => void handleCheckUpdates()}
             disabled={checking || installingUpdate}
@@ -524,6 +638,54 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {settingsOpen && (
+        <>
+          <div className="scrim" onClick={() => setSettingsOpen(false)} />
+          <div
+            className="popover obs-popover"
+            role="dialog"
+            aria-label="PocketDeck Studio Settings"
+          >
+            <div className="pop-head">
+              <h2>Studio Settings</h2>
+              <button
+                type="button"
+                className="icon-btn sm"
+                onClick={() => setSettingsOpen(false)}
+                aria-label="Close Studio settings"
+              >
+                <DeckIcon name="x" size={14} />
+              </button>
+            </div>
+            <div className="obs-form">
+              <label className="obs-toggle">
+                <input
+                  type="checkbox"
+                  checked={studioSettings.auto_create_page_for_new_apps}
+                  onChange={(e) => void handleToggleAutoCreate(e.target.checked)}
+                />
+                <span>Auto-Create Page for New Apps</span>
+              </label>
+              <p className="hint" style={{ margin: 0 }}>
+                Automatically creates a basic deck profile with smart shortcuts,
+                app icon, and brand color when you open a known or new app with
+                no profile yet.
+              </p>
+            </div>
+          </div>
+        </>
+      )}
+
+      {autoPageOpen && activeProfileObj && (
+        <AutoPageModal
+          activeProfileId={activeProfileObj.id}
+          activeProfileName={activeProfileObj.name}
+          onClose={() => setAutoPageOpen(false)}
+          onGenerated={handleAutoPageGenerated}
+          onError={(msg) => toast(msg, false)}
+        />
+      )}
 
       {serverStatus.error && (
         <div className="error-banner" role="alert">

@@ -23,6 +23,7 @@ import {
   MAX_TOGGLE_ACTIONS_PER_STATE,
   MAX_TOGGLE_STATES,
   MIN_TOGGLE_STATES,
+  MONITOR_METRIC_OPTIONS,
   SYSTEM_CONTROL_OPTIONS,
   type ActionConfig,
   type ActionParameters,
@@ -34,17 +35,21 @@ import {
   type DeckConfig,
   type GridConfig,
   type LeafActionType,
+  type MonitorMetricKind,
   type Page,
   type Profile,
   type SequenceStep,
   type SystemControlKind,
+  type SystemTelemetryPayload,
   type ToggleStateItem,
+  type WebhookMethod,
 } from "@pocketdeck/protocol";
 import {
   ColorWheelPicker,
   loadSavedSwatches,
   persistSavedSwatches,
 } from "./ColorWheelPicker";
+import { SystemMonitorTile } from "./SystemMonitorTile";
 
 export interface ImportProfileResult {
   config: DeckConfig;
@@ -118,7 +123,10 @@ interface StarterPreset {
     | "stop_audio"
     | "sequence"
     | "folder"
-    | "obs";
+    | "obs"
+    | "monitor"
+    | "webhook"
+    | "script";
   label: string;
   icon: string;
   targetType: ActionType;
@@ -365,6 +373,63 @@ const STARTER_PRESETS: readonly StarterPreset[] = [
       },
     }),
   },
+  {
+    id: "monitor",
+    label: "Monitor",
+    icon: "activity",
+    targetType: "system_monitor",
+    make: (actionId) => ({
+      label: "CPU",
+      icon: "cpu",
+      color: "#64D2FF",
+      action: {
+        id: actionId,
+        name: "System Monitor",
+        target: "client_local",
+        enabled: true,
+        type: "system_monitor",
+        parameters: { monitor_metric: "cpu" },
+      },
+    }),
+  },
+  {
+    id: "webhook",
+    label: "Webhook",
+    icon: "webhook",
+    targetType: "webhook",
+    make: (actionId) => ({
+      label: "Webhook",
+      icon: "webhook",
+      color: "#BF5AF2",
+      action: {
+        id: actionId,
+        name: "HTTP Webhook",
+        target: "windows_host",
+        enabled: true,
+        type: "webhook",
+        parameters: { webhook_url: "https://", webhook_method: "POST" },
+      },
+    }),
+  },
+  {
+    id: "script",
+    label: "Script",
+    icon: "script",
+    targetType: "run_script",
+    make: (actionId) => ({
+      label: "Script",
+      icon: "script",
+      color: "#30D158",
+      action: {
+        id: actionId,
+        name: "Run Script",
+        target: "windows_host",
+        enabled: true,
+        type: "run_script",
+        parameters: { script_path: "" },
+      },
+    }),
+  },
 ];
 
 type InspectorActionTab =
@@ -377,6 +442,9 @@ type InspectorActionTab =
   | "stop_audio"
   | "toggle"
   | "obs"
+  | "system_monitor"
+  | "webhook"
+  | "run_script"
   | "sequence"
   | "folder";
 
@@ -409,6 +477,24 @@ const ACTION_TABS: readonly {
     short: "OBS",
     name: "OBS Studio Control",
     icon: "live",
+  },
+  {
+    id: "system_monitor",
+    short: "Monitor",
+    name: "Live System Monitor",
+    icon: "activity",
+  },
+  {
+    id: "webhook",
+    short: "Webhook",
+    name: "HTTP Webhook Request",
+    icon: "webhook",
+  },
+  {
+    id: "run_script",
+    short: "Script",
+    name: "Run Local Script",
+    icon: "script",
   },
   {
     id: "sequence",
@@ -450,6 +536,8 @@ const SEQUENCE_STEP_TYPES: readonly {
   { type: "obs_toggle_record", label: "OBS: Toggle Record" },
   { type: "obs_set_scene", label: "OBS: Set Scene" },
   { type: "obs_toggle_mute", label: "OBS: Toggle Mute" },
+  { type: "webhook", label: "HTTP Webhook" },
+  { type: "run_script", label: "Run Script" },
   { type: "host_ping", label: "Host Ping" },
 ];
 
@@ -605,6 +693,10 @@ function defaultParametersForLeafType(type: LeafActionType): ActionParameters {
       return { scene_name: "" };
     case "obs_toggle_mute":
       return { input_name: "Mic/Aux" };
+    case "webhook":
+      return { webhook_url: "https://", webhook_method: "POST" as WebhookMethod };
+    case "run_script":
+      return { script_path: "" };
     case "obs_toggle_stream":
     case "obs_toggle_record":
     case "stop_audio":
@@ -1073,6 +1165,88 @@ function LeafActionParamsEditor({
     case "obs_toggle_stream":
     case "obs_toggle_record":
       return <p className="hint">Triggers OBS Studio WebSocket v5 command.</p>;
+    case "webhook":
+      return (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ display: "flex", gap: 6 }}>
+            <select
+              className="input"
+              style={{ width: 84 }}
+              aria-label={`${contextLabel} webhook method`}
+              value={parameters.webhook_method ?? "POST"}
+              onChange={(e) =>
+                onChange({ ...parameters, webhook_method: e.target.value as WebhookMethod })
+              }
+            >
+              <option value="GET">GET</option>
+              <option value="POST">POST</option>
+              <option value="PUT">PUT</option>
+            </select>
+            <input
+              className="input mono"
+              placeholder="https://homeassistant.local/api/..."
+              aria-label={`${contextLabel} webhook URL`}
+              value={parameters.webhook_url ?? ""}
+              onChange={(e) => onChange({ ...parameters, webhook_url: e.target.value })}
+            />
+          </div>
+          {(parameters.webhook_method ?? "POST") !== "GET" && (
+            <textarea
+              className="input mono"
+              rows={2}
+              placeholder='{"entity_id": "light.desk"}'
+              aria-label={`${contextLabel} webhook JSON body`}
+              value={parameters.webhook_body ?? ""}
+              onChange={(e) =>
+                onChange({
+                  ...parameters,
+                  webhook_body: e.target.value || undefined,
+                })
+              }
+            />
+          )}
+        </div>
+      );
+    case "run_script":
+      return (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ display: "flex", gap: 6 }}>
+            <input
+              className="input mono"
+              placeholder="C:\Scripts\my-action.ps1"
+              aria-label={`${contextLabel} script path`}
+              value={parameters.script_path ?? ""}
+              onChange={(e) => onChange({ ...parameters, script_path: e.target.value })}
+            />
+            <button
+              type="button"
+              className="icon-btn sm"
+              title="Browse script (.ps1, .bat, .py)"
+              onClick={() => {
+                void invoke<string | null>("pick_script_file")
+                  .then((picked) => {
+                    if (picked) onChange({ ...parameters, script_path: picked });
+                  })
+                  .catch((err) => onError(String(err)));
+              }}
+            >
+              <DeckIcon name="folder" size={13} />
+            </button>
+          </div>
+          <input
+            className="input mono"
+            placeholder="Optional arguments"
+            aria-label={`${contextLabel} script args`}
+            value={parameters.script_args ?? ""}
+            onChange={(e) =>
+              onChange({
+                ...parameters,
+                script_args: e.target.value || undefined,
+              })
+            }
+          />
+        </div>
+      );
     case "host_ping":
       return <p className="hint">Verifies host connection.</p>;
   }
@@ -1082,6 +1256,7 @@ function LeafActionParamsEditor({
 function Keycap({
   k,
   liveState,
+  telemetry,
   size,
   selected,
   dragging,
@@ -1092,6 +1267,7 @@ function Keycap({
 }: {
   k: ButtonDraft & { id: string };
   liveState?: ButtonStateEntry;
+  telemetry?: SystemTelemetryPayload | null;
   size: number;
   selected: boolean;
   dragging: boolean;
@@ -1102,6 +1278,7 @@ function Keycap({
 }) {
   const glyph = Math.round(size * 0.34);
   const fs = clamp(size * 0.12, 10, 13);
+  const isMonitor = k.action.type === "system_monitor";
   const toggleStates =
     k.action.type === "toggle" ? (k.action.parameters.states ?? []) : [];
   const toggleIdx =
@@ -1132,13 +1309,25 @@ function Keycap({
           {toggleIdx + 1}/{toggleStates.length}
         </span>
       )}
-      <span className="glyph">
-        <DeckIcon name={displayIcon} size={glyph} />
-      </span>
-      {displayLabel && (
-        <span className="lbl" style={{ fontSize: fs }}>
-          {displayLabel}
-        </span>
+      {isMonitor ? (
+        <SystemMonitorTile
+          metric={k.action.parameters.monitor_metric ?? "cpu"}
+          telemetry={telemetry ?? null}
+          accent={displayColor}
+          size={size}
+          label={displayLabel || (k.action.parameters.monitor_metric ?? "cpu").toUpperCase()}
+        />
+      ) : (
+        <>
+          <span className="glyph">
+            <DeckIcon name={displayIcon} size={glyph} />
+          </span>
+          {displayLabel && (
+            <span className="lbl" style={{ fontSize: fs }}>
+              {displayLabel}
+            </span>
+          )}
+        </>
       )}
     </button>
   );
@@ -1149,6 +1338,7 @@ function DeckStage({
   isFolder,
   effective,
   buttonStates,
+  telemetry,
   selected,
   setSelected,
   onSwap,
@@ -1158,6 +1348,7 @@ function DeckStage({
   isFolder: boolean;
   effective: (b: ButtonItem) => ButtonDraft & { id: string };
   buttonStates: Record<string, ButtonStateEntry>;
+  telemetry: SystemTelemetryPayload | null;
   selected: SlotPos | null;
   setSelected: (pos: SlotPos | null) => void;
   onSwap: (from: SlotPos, to: SlotPos) => void;
@@ -1281,6 +1472,7 @@ function DeckStage({
             <Keycap
               k={effective(k)}
               liveState={buttonStates[k.id]}
+              telemetry={telemetry}
               size={size}
               selected={isSel}
               dragging={dragFrom !== null && dragFrom.r === r && dragFrom.c === c}
@@ -1535,6 +1727,7 @@ export function DeckEditor({
   const [buttonStates, setButtonStates] = useState<
     Record<string, ButtonStateEntry>
   >({});
+  const [telemetry, setTelemetry] = useState<SystemTelemetryPayload | null>(null);
   const [discordPresetOpen, setDiscordPresetOpen] = useState<boolean>(false);
   const [discordChannelUrl, setDiscordChannelUrl] = useState<string>(
     "https://discord.com/channels/",
@@ -1566,8 +1759,18 @@ export function DeckEditor({
       "button-states-changed",
       (ev) => applyPayload(ev.payload),
     );
+    void invoke<SystemTelemetryPayload | null>("get_system_telemetry")
+      .then((snap) => {
+        if (snap) setTelemetry(snap);
+      })
+      .catch(() => {});
+    const unlistenTel = listen<SystemTelemetryPayload>(
+      "system-telemetry-changed",
+      (ev) => setTelemetry(ev.payload),
+    );
     return () => {
       void unlisten.then((fn) => fn());
+      void unlistenTel.then((fn) => fn());
     };
   }, []);
 
@@ -2745,6 +2948,38 @@ export function DeckEditor({
       });
       return;
     }
+    if (nextType === "system_monitor") {
+      patchSelectedAction({
+        type: "system_monitor",
+        target: "client_local",
+        parameters: { monitor_metric: prevParams.monitor_metric ?? "cpu" },
+      });
+      return;
+    }
+    if (nextType === "webhook") {
+      patchSelectedAction({
+        type: "webhook",
+        target: "windows_host",
+        parameters: {
+          webhook_url: prevParams.webhook_url || "https://",
+          webhook_method: prevParams.webhook_method ?? "POST",
+          ...(prevParams.webhook_headers ? { webhook_headers: prevParams.webhook_headers } : {}),
+          ...(prevParams.webhook_body ? { webhook_body: prevParams.webhook_body } : {}),
+        },
+      });
+      return;
+    }
+    if (nextType === "run_script") {
+      patchSelectedAction({
+        type: "run_script",
+        target: "windows_host",
+        parameters: {
+          script_path: prevParams.script_path || "",
+          ...(prevParams.script_args ? { script_args: prevParams.script_args } : {}),
+        },
+      });
+      return;
+    }
     if (nextType === "folder") {
       patchSelectedAction({
         type: "folder",
@@ -3283,6 +3518,7 @@ export function DeckEditor({
           isFolder={Boolean(activeFolder)}
           effective={effective}
           buttonStates={buttonStates}
+          telemetry={telemetry}
           selected={selected}
           setSelected={setSelected}
           onSwap={onSwap}
@@ -4329,6 +4565,199 @@ export function DeckEditor({
                   >
                     <DeckIcon name="plus" size={13} /> Add Step
                   </button>
+                </div>
+              )}
+
+              {eff.action.type === "system_monitor" && (
+                <div className="field">
+                  <label htmlFor="mon-metric">Live Metric</label>
+                  <select
+                    id="mon-metric"
+                    className="input"
+                    value={eff.action.parameters.monitor_metric ?? "cpu"}
+                    onChange={(e) => {
+                      const metric = e.target.value as MonitorMetricKind;
+                      patchSelectedAction({
+                        target: "client_local",
+                        parameters: { monitor_metric: metric },
+                      });
+                    }}
+                  >
+                    {MONITOR_METRIC_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="hint">
+                    Updates every 1.5s while a device is connected. Color shifts amber above 75% and red above 90%.
+                  </p>
+                </div>
+              )}
+
+              {eff.action.type === "webhook" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div className="field">
+                    <label htmlFor="wh-method">Method</label>
+                    <select
+                      id="wh-method"
+                      className="input"
+                      value={eff.action.parameters.webhook_method ?? "POST"}
+                      onChange={(e) =>
+                        patchSelectedAction({
+                          parameters: {
+                            ...eff.action.parameters,
+                            webhook_method: e.target.value as WebhookMethod,
+                          },
+                        })
+                      }
+                    >
+                      <option value="GET">GET</option>
+                      <option value="POST">POST</option>
+                      <option value="PUT">PUT</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="wh-url">Webhook URL</label>
+                    <input
+                      id="wh-url"
+                      className="input mono"
+                      placeholder="http://homeassistant.local:8123/api/services/light/toggle"
+                      value={eff.action.parameters.webhook_url ?? ""}
+                      onChange={(e) =>
+                        patchSelectedAction({
+                          parameters: {
+                            ...eff.action.parameters,
+                            webhook_url: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="wh-headers">Headers (JSON object, optional)</label>
+                    <textarea
+                      id="wh-headers"
+                      className="input mono"
+                      rows={2}
+                      placeholder='{"Authorization": "Bearer ..."}'
+                      value={
+                        eff.action.parameters.webhook_headers
+                          ? JSON.stringify(eff.action.parameters.webhook_headers)
+                          : ""
+                      }
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        if (!raw) {
+                          patchSelectedAction({
+                            parameters: {
+                              ...eff.action.parameters,
+                              webhook_headers: undefined,
+                            },
+                          });
+                          return;
+                        }
+                        try {
+                          const parsed = JSON.parse(raw) as Record<string, string>;
+                          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                            patchSelectedAction({
+                              parameters: {
+                                ...eff.action.parameters,
+                                webhook_headers: parsed,
+                              },
+                            });
+                          }
+                        } catch {
+                          // Allow user to finish typing valid JSON.
+                        }
+                      }}
+                    />
+                  </div>
+                  {(eff.action.parameters.webhook_method ?? "POST") !== "GET" && (
+                    <div className="field">
+                      <label htmlFor="wh-body">JSON Body (optional)</label>
+                      <textarea
+                        id="wh-body"
+                        className="input mono"
+                        rows={3}
+                        placeholder='{"entity_id": "light.studio"}'
+                        value={eff.action.parameters.webhook_body ?? ""}
+                        onChange={(e) =>
+                          patchSelectedAction({
+                            parameters: {
+                              ...eff.action.parameters,
+                              webhook_body: e.target.value || undefined,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {eff.action.type === "run_script" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div className="field">
+                    <label htmlFor="script-path">Script file (.ps1, .bat, .py)</label>
+                    <div className="auto-switch-row">
+                      <input
+                        id="script-path"
+                        className="input mono"
+                        placeholder="C:\Scripts\toggle-lights.ps1"
+                        value={eff.action.parameters.script_path ?? ""}
+                        onChange={(e) =>
+                          patchSelectedAction({
+                            parameters: {
+                              ...eff.action.parameters,
+                              script_path: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="icon-btn sm"
+                        title="Browse script file"
+                        onClick={() => {
+                          void invoke<string | null>("pick_script_file")
+                            .then((picked) => {
+                              if (picked) {
+                                patchSelectedAction({
+                                  parameters: {
+                                    ...eff.action.parameters,
+                                    script_path: picked,
+                                  },
+                                });
+                              }
+                            })
+                            .catch((err) => onToast(String(err), false));
+                        }}
+                      >
+                        <DeckIcon name="folder" size={13} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="script-args">Arguments (optional)</label>
+                    <input
+                      id="script-args"
+                      className="input mono"
+                      placeholder="--mode quiet"
+                      value={eff.action.parameters.script_args ?? ""}
+                      onChange={(e) =>
+                        patchSelectedAction({
+                          parameters: {
+                            ...eff.action.parameters,
+                            script_args: e.target.value || undefined,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <p className="hint">
+                    Runs silently in the background with no flashing console window. Only scripts configured on this PC can execute.
+                  </p>
                 </div>
               )}
 

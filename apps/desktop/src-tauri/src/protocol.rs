@@ -21,6 +21,14 @@ pub enum MessageType {
     Pong,
     HostState,
     ButtonState,
+    ActiveAppTheme,
+    SystemTelemetry,
+    AudioMixerState,
+    RequestAudioMixer,
+    SetAppVolume,
+    SetAppMute,
+    SetMasterVolume,
+    MediaControl,
     Error,
 }
 
@@ -118,6 +126,21 @@ impl ProtocolEnvelope {
     pub fn button_state(revision: u64, payload: &ButtonStatePayload) -> Self {
         Self::new(revision, MessageType::ButtonState, None, payload)
             .expect("ButtonStatePayload serialization cannot fail")
+    }
+
+    pub fn active_app_theme(revision: u64, payload: &ActiveAppThemePayload) -> Self {
+        Self::new(revision, MessageType::ActiveAppTheme, None, payload)
+            .expect("ActiveAppThemePayload serialization cannot fail")
+    }
+
+    pub fn system_telemetry(revision: u64, payload: &SystemTelemetryPayload) -> Self {
+        Self::new(revision, MessageType::SystemTelemetry, None, payload)
+            .expect("SystemTelemetryPayload serialization cannot fail")
+    }
+
+    pub fn audio_mixer_state(revision: u64, payload: &AudioMixerStatePayload) -> Self {
+        Self::new(revision, MessageType::AudioMixerState, None, payload)
+            .expect("AudioMixerStatePayload serialization cannot fail")
     }
 
     pub fn error(
@@ -251,6 +274,112 @@ pub struct HostStatePayload {
     pub mic_muted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub obs: Option<ObsLiveState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveAppThemePayload {
+    pub app_name: String,
+    pub exe_name: String,
+    pub accent_hex: String,
+    pub secondary_hex: String,
+    pub bg_tint_hex: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemTelemetryPayload {
+    pub cpu_percent: f32,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub ram_percent: f32,
+    pub gpu_percent: Option<f32>,
+    pub disk_percent: f32,
+    pub network_up_kbps: f32,
+    pub network_down_kbps: f32,
+    pub uptime_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSessionInfo {
+    pub id: String,
+    pub name: String,
+    pub exe_name: String,
+    pub pid: u32,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaTrackInfo {
+    pub title: String,
+    pub artist: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    pub is_playing: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioMixerStatePayload {
+    pub master_volume: f32,
+    pub master_muted: bool,
+    pub mic_volume: f32,
+    pub mic_muted: bool,
+    pub sessions: Vec<AudioSessionInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaTrackInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RequestAudioMixerPayload {
+    pub open: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetAppVolumePayload {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub volume: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetAppMutePayload {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetMasterVolumePayload {
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub volume: Option<f32>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaControlCommand {
+    PlayPause,
+    Next,
+    Prev,
+    Stop,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MediaControlPayload {
+    pub command: MediaControlCommand,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

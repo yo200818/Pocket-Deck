@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/hooks/usedecksocket.ts","./src/hooks/usewakelock.ts","./vite.config.ts","../../packages/protocol/src/deckicon.tsx","../../packages/protocol/src/index.ts"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/components/audiomixerdrawer.tsx","./src/components/systemmonitortile.tsx","./src/hooks/usedecksocket.ts","./src/hooks/usewakelock.ts","./vite.config.ts","../../packages/protocol/src/deckicon.tsx","../../packages/protocol/src/index.ts"],"version":"5.9.3"}

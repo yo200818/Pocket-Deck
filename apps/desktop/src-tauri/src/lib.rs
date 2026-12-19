@@ -7,13 +7,17 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, Tray
 use tauri::{Manager, RunEvent, State, WindowEvent};
 
 mod actions;
+mod audio_mixer;
 mod config;
 mod mdns;
 mod obs;
 mod pairing;
+mod profile_generator;
 mod protocol;
 mod server;
 mod soundboard;
+mod telemetry;
+mod theme_extractor;
 
 use config::{
     action_contains_mic_mute, build_exported_profile_config, collect_referenced_action_ids,
@@ -22,8 +26,16 @@ use config::{
 };
 use obs::{ObsClient, ObsStatusSnapshot, OBS_SETTINGS_FILE_NAME};
 use pairing::{PairedDeviceInfo, PairedDeviceStore, PAIRED_DEVICES_FILE_NAME};
-use protocol::ButtonStatePayload;
+use profile_generator::{
+    detect_template_kind, insert_generated_page, RunningAppInfo, StudioSettings,
+    StudioSettingsStore, STUDIO_SETTINGS_FILE_NAME,
+};
+use protocol::{
+    ActiveAppThemePayload, AudioMixerStatePayload, ButtonStatePayload, MediaControlCommand,
+    SystemTelemetryPayload,
+};
 use server::{PairingInfoSnapshot, ServerRuntime, ServerStatusSnapshot};
+use theme_extractor::{friendly_app_name, AppThemeCache, THEME_CACHE_FILE_NAME};
 
 async fn commit_and_broadcast<F>(
     runtime: &Arc<ServerRuntime>,
@@ -89,6 +101,187 @@ async fn pick_audio_file() -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(actions::pick_audio_file)
         .await
         .map_err(|err| format!("Audio file picker failed: {err}"))?
+}
+
+#[tauri::command]
+async fn pick_script_file() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(actions::pick_script_file)
+        .await
+        .map_err(|err| format!("Script file picker failed: {err}"))?
+}
+
+#[tauri::command]
+async fn get_active_app_theme(
+    runtime: State<'_, Arc<ServerRuntime>>,
+) -> Result<Option<ActiveAppThemePayload>, String> {
+    Ok(runtime.current_theme().await)
+}
+
+#[tauri::command]
+async fn get_studio_settings(
+    runtime: State<'_, Arc<ServerRuntime>>,
+) -> Result<StudioSettings, String> {
+    Ok(runtime.settings_store().get())
+}
+
+#[tauri::command]
+async fn save_studio_settings(
+    runtime: State<'_, Arc<ServerRuntime>>,
+    settings: StudioSettings,
+) -> Result<StudioSettings, String> {
+    let saved = runtime.settings_store().set(settings)?;
+    runtime.notify_config_or_settings_changed();
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn list_running_apps(
+    runtime: State<'_, Arc<ServerRuntime>>,
+) -> Result<Vec<RunningAppInfo>, String> {
+    let theme_cache = Arc::clone(runtime.theme_cache());
+    tokio::task::spawn_blocking(move || {
+        actions::enumerate_running_windowed_apps()
+            .into_iter()
+            .map(|(exe_name, full_path)| {
+                let theme = theme_cache.resolve_theme(&exe_name, Some(&full_path));
+                let kind = detect_template_kind(&exe_name);
+                RunningAppInfo {
+                    display_name: friendly_app_name(&exe_name),
+                    accent_hex: theme.accent_hex,
+                    template_kind: kind.as_str().to_string(),
+                    exe_name,
+                    full_path,
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|err| format!("Failed to enumerate running apps: {err}"))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeneratePageResult {
+    config: DeckConfig,
+    profile_id: String,
+    page_id: String,
+}
+
+#[tauri::command]
+async fn generate_basic_page(
+    runtime: State<'_, Arc<ServerRuntime>>,
+    exe_path: String,
+    target_profile_id: Option<String>,
+    create_new_profile: bool,
+) -> Result<GeneratePageResult, String> {
+    let clean_path = config::validate_app_path(&exe_path)?;
+    let exe_name = clean_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Selected executable has no filename".to_string())?
+        .to_string();
+    let full_path = clean_path.to_string_lossy().to_string();
+    let theme_cache = Arc::clone(runtime.theme_cache());
+    let base_cfg = runtime.config_store().get().await;
+    let (next_cfg, profile_id, page_id) = tokio::task::spawn_blocking(move || {
+        insert_generated_page(
+            &base_cfg,
+            &exe_name,
+            Some(&full_path),
+            target_profile_id.as_deref(),
+            create_new_profile,
+            &theme_cache,
+        )
+    })
+    .await
+    .map_err(|err| format!("Page generator failed: {err}"))??;
+
+    let updated = commit_and_broadcast(&runtime, None, move |_| Ok(next_cfg)).await?;
+    Ok(GeneratePageResult {
+        config: updated,
+        profile_id,
+        page_id,
+    })
+}
+
+#[tauri::command]
+async fn get_system_telemetry(
+    runtime: State<'_, Arc<ServerRuntime>>,
+) -> Result<Option<SystemTelemetryPayload>, String> {
+    if let Some(latest) = runtime.latest_telemetry().await {
+        return Ok(Some(latest));
+    }
+    let sample = tokio::task::spawn_blocking(|| {
+        let mut coll = telemetry::TelemetryCollector::new();
+        coll.sample()
+    })
+    .await
+    .ok();
+    Ok(sample)
+}
+
+#[tauri::command]
+async fn get_audio_mixer_state() -> Result<AudioMixerStatePayload, String> {
+    tokio::task::spawn_blocking(audio_mixer::snapshot_mixer_state)
+        .await
+        .map_err(|err| format!("Audio mixer query failed: {err}"))
+}
+
+#[tauri::command]
+async fn set_audio_volume(
+    runtime: State<'_, Arc<ServerRuntime>>,
+    id: Option<String>,
+    pid: Option<u32>,
+    volume: f32,
+) -> Result<AudioMixerStatePayload, String> {
+    tokio::task::spawn_blocking(move || {
+        audio_mixer::set_app_audio(id.as_deref(), pid, Some(volume), None)
+    })
+    .await
+    .map_err(|err| format!("Volume update failed: {err}"))??;
+    Ok(runtime.broadcast_mixer_state_now().await)
+}
+
+#[tauri::command]
+async fn set_audio_mute(
+    runtime: State<'_, Arc<ServerRuntime>>,
+    id: Option<String>,
+    pid: Option<u32>,
+    muted: bool,
+) -> Result<AudioMixerStatePayload, String> {
+    tokio::task::spawn_blocking(move || {
+        audio_mixer::set_app_audio(id.as_deref(), pid, None, Some(muted))
+    })
+    .await
+    .map_err(|err| format!("Mute update failed: {err}"))??;
+    Ok(runtime.broadcast_mixer_state_now().await)
+}
+
+#[tauri::command]
+async fn set_master_audio(
+    runtime: State<'_, Arc<ServerRuntime>>,
+    is_mic: bool,
+    volume: Option<f32>,
+    muted: Option<bool>,
+) -> Result<AudioMixerStatePayload, String> {
+    tokio::task::spawn_blocking(move || audio_mixer::set_master_audio(is_mic, volume, muted))
+        .await
+        .map_err(|err| format!("Master audio update failed: {err}"))??;
+    if is_mic {
+        runtime.broadcast_host_state().await;
+    }
+    Ok(runtime.broadcast_mixer_state_now().await)
+}
+
+#[tauri::command]
+async fn media_control(
+    runtime: State<'_, Arc<ServerRuntime>>,
+    command: MediaControlCommand,
+) -> Result<AudioMixerStatePayload, String> {
+    tokio::task::spawn_blocking(move || audio_mixer::send_media_control(command))
+        .await
+        .map_err(|err| format!("Media control failed: {err}"))??;
+    Ok(runtime.broadcast_mixer_state_now().await)
 }
 
 #[tauri::command]
@@ -446,15 +639,23 @@ pub fn run() {
             );
             let obs_path = app_data_dir.join(OBS_SETTINGS_FILE_NAME);
             let obs_client = ObsClient::load_or_init(obs_path).map_err(std::io::Error::other)?;
+            let theme_cache_path = app_data_dir.join(THEME_CACHE_FILE_NAME);
+            let theme_cache = Arc::new(AppThemeCache::load_or_init(theme_cache_path));
+            let settings_path = app_data_dir.join(STUDIO_SETTINGS_FILE_NAME);
+            let settings_store = Arc::new(StudioSettingsStore::load_or_init(settings_path));
             let runtime = ServerRuntime::new(
                 Arc::clone(&config_store),
                 Arc::clone(&device_store),
                 Arc::clone(&obs_client),
+                Arc::clone(&theme_cache),
+                Arc::clone(&settings_store),
             )
             .map_err(std::io::Error::other)?;
             app.manage(config_store);
             app.manage(device_store);
             app.manage(obs_client);
+            app.manage(theme_cache);
+            app.manage(settings_store);
             app.manage(Arc::clone(&runtime));
 
             let open = MenuItem::with_id(app, "open", "Open PocketDeck", true, None::<&str>)?;
@@ -535,6 +736,18 @@ pub fn run() {
             save_obs_settings,
             pick_executable,
             pick_audio_file,
+            pick_script_file,
+            get_active_app_theme,
+            get_studio_settings,
+            save_studio_settings,
+            list_running_apps,
+            generate_basic_page,
+            get_system_telemetry,
+            get_audio_mixer_state,
+            set_audio_volume,
+            set_audio_mute,
+            set_master_audio,
+            media_control,
             get_button_states,
             extract_app_icon,
             fetch_site_favicon,

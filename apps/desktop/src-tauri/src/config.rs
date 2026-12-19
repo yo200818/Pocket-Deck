@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,9 @@ pub const MAX_SEQUENCE_DELAY_MS: u32 = 10_000;
 pub const MIN_TOGGLE_STATES: usize = 2;
 pub const MAX_TOGGLE_STATES: usize = 16;
 pub const MAX_TOGGLE_ACTIONS_PER_STATE: usize = 16;
+pub const MAX_WEBHOOK_BODY_BYTES: usize = 16_384;
+pub const MAX_WEBHOOK_HEADERS: usize = 20;
+pub const MAX_SCRIPT_ARGS_LEN: usize = 512;
 pub const CONFIG_FILE_NAME: &str = "deck-config.json";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,6 +50,28 @@ pub enum ActionType {
     ObsToggleRecord,
     ObsSetScene,
     ObsToggleMute,
+    SystemMonitor,
+    Webhook,
+    RunScript,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorMetricKind {
+    Cpu,
+    Ram,
+    Gpu,
+    Disk,
+    Network,
+    Clock,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum WebhookMethod {
+    Get,
+    Post,
+    Put,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,6 +155,20 @@ pub struct ActionParameters {
     pub grid: Option<GridConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buttons: Option<Vec<ButtonItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_metric: Option<MonitorMetricKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_method: Option<WebhookMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_headers: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_args: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -565,6 +604,86 @@ pub fn validate_auto_switch_exe(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Validates a strict allowlisted local script path (`.ps1`, `.bat`, or `.py`).
+pub fn validate_script_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_APP_PATH_LEN {
+        return Err(format!(
+            "Script path must be between 1 and {MAX_APP_PATH_LEN} characters"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c == '"' || c == '\'')
+    {
+        return Err("Script path must not contain quotes or control characters".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("Script path must be an absolute path".to_string());
+    }
+    if path
+        .components()
+        .any(|comp| matches!(comp, std::path::Component::ParentDir))
+    {
+        return Err("Script path must not contain '..' traversal segments".to_string());
+    }
+    let is_supported = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("ps1")
+                || ext.eq_ignore_ascii_case("bat")
+                || ext.eq_ignore_ascii_case("py")
+        });
+    if !is_supported || path.file_name().is_none() {
+        return Err("Script path must target a .ps1, .bat, or .py file".to_string());
+    }
+    Ok(path.to_path_buf())
+}
+
+pub fn validate_script_args(raw: &str) -> Result<(), String> {
+    if raw.len() > MAX_SCRIPT_ARGS_LEN {
+        return Err(format!(
+            "Script arguments must be at most {MAX_SCRIPT_ARGS_LEN} characters"
+        ));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("Script arguments must not contain control characters".to_string());
+    }
+    Ok(())
+}
+
+pub fn validate_webhook_headers(headers: &BTreeMap<String, String>) -> Result<(), String> {
+    if headers.len() > MAX_WEBHOOK_HEADERS {
+        return Err(format!(
+            "Webhook supports at most {MAX_WEBHOOK_HEADERS} custom headers"
+        ));
+    }
+    for (k, v) in headers {
+        let name = k.trim();
+        if name.is_empty() || name.len() > 128 {
+            return Err("Webhook header names must be between 1 and 128 characters".to_string());
+        }
+        if name.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':') {
+            return Err(format!("Invalid webhook header name '{name}'"));
+        }
+        if v.len() > 1024 || v.chars().any(|c| c.is_control()) {
+            return Err(format!("Invalid value for webhook header '{name}'"));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_webhook_body(body: &str) -> Result<(), String> {
+    if body.len() > MAX_WEBHOOK_BODY_BYTES {
+        return Err(format!(
+            "Webhook body exceeds {MAX_WEBHOOK_BODY_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_leaf_action(
     context: &str,
     target: ActionTarget,
@@ -585,6 +704,13 @@ fn validate_leaf_action(
     let has_audio_params =
         params.audio_path.is_some() || params.volume.is_some() || params.playback_mode.is_some();
     let has_text_params = params.text.is_some() || params.press_enter.is_some();
+    let has_webhook_params = params.webhook_url.is_some()
+        || params.webhook_method.is_some()
+        || params.webhook_headers.is_some()
+        || params.webhook_body.is_some();
+    let has_script_params = params.script_path.is_some() || params.script_args.is_some();
+    let has_monitor_params = params.monitor_metric.is_some();
+    let has_v12_extra = has_webhook_params || has_script_params || has_monitor_params;
 
     match action_type {
         ActionType::HostPing => {
@@ -833,8 +959,77 @@ fn validate_leaf_action(
                 "Action '{context}' cannot nest sequence, toggle, or folder as a leaf step"
             ));
         }
+        ActionType::SystemMonitor => {
+            return Err(format!(
+                "Action '{context}' (system_monitor) is a live display tile and cannot run as a step"
+            ));
+        }
+        ActionType::Webhook => {
+            if target != ActionTarget::WindowsHost {
+                return Err(format!(
+                    "Action '{context}' (webhook) must target windows_host"
+                ));
+            }
+            let Some(url) = params.webhook_url.as_deref() else {
+                return Err(format!(
+                    "Action '{context}' (webhook) requires parameters.webhook_url"
+                ));
+            };
+            if params.url.is_some()
+                || params.control.is_some()
+                || params.shortcut.is_some()
+                || params.app_path.is_some()
+                || has_text_params
+                || has_audio_params
+                || has_obs_params
+                || has_script_params
+                || has_monitor_params
+            {
+                return Err(format!(
+                    "Action '{context}' (webhook) contains unsupported parameters"
+                ));
+            }
+            validate_http_url(url)?;
+            if let Some(headers) = params.webhook_headers.as_ref() {
+                validate_webhook_headers(headers)?;
+            }
+            if let Some(body) = params.webhook_body.as_deref() {
+                validate_webhook_body(body)?;
+            }
+        }
+        ActionType::RunScript => {
+            if target != ActionTarget::WindowsHost {
+                return Err(format!(
+                    "Action '{context}' (run_script) must target windows_host"
+                ));
+            }
+            let Some(script_path) = params.script_path.as_deref() else {
+                return Err(format!(
+                    "Action '{context}' (run_script) requires parameters.script_path"
+                ));
+            };
+            if params.url.is_some()
+                || params.control.is_some()
+                || params.shortcut.is_some()
+                || params.app_path.is_some()
+                || has_text_params
+                || has_audio_params
+                || has_obs_params
+                || has_webhook_params
+                || has_monitor_params
+            {
+                return Err(format!(
+                    "Action '{context}' (run_script) contains unsupported parameters"
+                ));
+            }
+            validate_script_path(script_path)?;
+            if let Some(args) = params.script_args.as_deref() {
+                validate_script_args(args)?;
+            }
+        }
     }
 
+    let _ = has_v12_extra;
     Ok(())
 }
 
@@ -1038,6 +1233,41 @@ pub fn validate_action(action: &ActionConfig) -> Result<(), String> {
             if action.parameters.buttons.is_none() {
                 return Err(format!(
                     "Action '{}' (folder) requires parameters.buttons",
+                    action.id
+                ));
+            }
+        }
+        ActionType::SystemMonitor => {
+            if action.parameters.monitor_metric.is_none() {
+                return Err(format!(
+                    "Action '{}' (system_monitor) requires parameters.monitor_metric",
+                    action.id
+                ));
+            }
+            if action.parameters.url.is_some()
+                || action.parameters.control.is_some()
+                || action.parameters.shortcut.is_some()
+                || action.parameters.app_path.is_some()
+                || action.parameters.text.is_some()
+                || action.parameters.press_enter.is_some()
+                || action.parameters.audio_path.is_some()
+                || action.parameters.volume.is_some()
+                || action.parameters.playback_mode.is_some()
+                || action.parameters.states.is_some()
+                || action.parameters.scene_name.is_some()
+                || action.parameters.input_name.is_some()
+                || action.parameters.steps.is_some()
+                || action.parameters.grid.is_some()
+                || action.parameters.buttons.is_some()
+                || action.parameters.webhook_url.is_some()
+                || action.parameters.webhook_method.is_some()
+                || action.parameters.webhook_headers.is_some()
+                || action.parameters.webhook_body.is_some()
+                || action.parameters.script_path.is_some()
+                || action.parameters.script_args.is_some()
+            {
+                return Err(format!(
+                    "Action '{}' (system_monitor) contains unsupported parameters",
                     action.id
                 ));
             }
