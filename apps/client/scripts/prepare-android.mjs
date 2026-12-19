@@ -319,9 +319,9 @@ class PocketDeckAndroidBridge(
         @Suppress("DEPRECATION")
         pm.getPackageInfo(activity.packageName, 0)
       }
-      info.versionName ?: "1.2.0"
+      info.versionName ?: "1.2.1"
     } catch (_: Exception) {
-      "1.2.0"
+      "1.2.1"
     }
   }
 
@@ -373,6 +373,100 @@ class PocketDeckAndroidBridge(
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
       activity.startActivity(intent)
+    }
+  }
+
+  @JavascriptInterface
+  fun fetchUpdateManifest(urlString: String) {
+    if (!urlString.startsWith("https://github.com/yo200818/Pocket-Deck/")) {
+      val payload = JSONObject().apply {
+        put("ok", false)
+        put("status", 0)
+        put("error", "Blocked untrusted update manifest URL.")
+      }
+      webView.post {
+        webView.evaluateJavascript("window.__pocketdeckUpdateManifestResult && window.__pocketdeckUpdateManifestResult($payload);", null)
+      }
+      return
+    }
+
+    thread(name = "PocketDeckUpdateCheck") {
+      fun respond(ok: Boolean, status: Int, body: String? = null, error: String? = null) {
+        val payload = JSONObject().apply {
+          put("ok", ok)
+          put("status", status)
+          if (body != null) put("body", body)
+          if (error != null) put("error", error)
+        }
+        val script = "window.__pocketdeckUpdateManifestResult && window.__pocketdeckUpdateManifestResult($payload);"
+        webView.post {
+          webView.evaluateJavascript(script, null)
+        }
+      }
+
+      try {
+        var currentUrl = urlString
+        var conn: HttpURLConnection? = null
+        for (hop in 0..5) {
+          val candidate = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = true
+            useCaches = false
+            connectTimeout = 15_000
+            readTimeout = 20_000
+            setRequestProperty("User-Agent", "PocketDeck-Android-Updater")
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("Cache-Control", "no-cache")
+          }
+          val code = candidate.responseCode
+          if (code in 300..399) {
+            val location = candidate.getHeaderField("Location")
+            candidate.disconnect()
+            if (location.isNullOrBlank() || !location.startsWith("https://")) {
+              respond(false, code, null, "Invalid HTTPS redirect (HTTP \$code) from update server.")
+              return
+            }
+            currentUrl = location
+          } else {
+            conn = candidate
+            break
+          }
+        }
+
+        val activeConn = conn
+        if (activeConn == null) {
+          respond(false, 0, null, "Too many redirects while checking for updates.")
+          return
+        }
+
+        try {
+          val statusCode = activeConn.responseCode
+          if (statusCode !in 200..299) {
+            val errDetail = try {
+              activeConn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }?.trim()?.take(240)
+            } catch (_: Exception) {
+              null
+            }
+            val msg = if (statusCode == 404) {
+              "HTTP 404 — No published Android update manifest found yet."
+            } else if (!errDetail.isNullOrBlank()) {
+              "HTTP \$statusCode — \$errDetail"
+            } else {
+              "HTTP \$statusCode — \${activeConn.responseMessage ?: "Request failed"}"
+            }
+            respond(false, statusCode, null, msg)
+            return
+          }
+
+          val body = activeConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+          respond(true, statusCode, body, null)
+        } finally {
+          activeConn.disconnect()
+        }
+      } catch (err: Exception) {
+        val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+        respond(false, 0, null, "\${err.javaClass.simpleName}: \$detail")
+      }
     }
   }
 

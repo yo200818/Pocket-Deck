@@ -28,6 +28,7 @@ pub enum MessageType {
     SetAppVolume,
     SetAppMute,
     SetMasterVolume,
+    SetDefaultAudioDevice,
     MediaControl,
     Error,
 }
@@ -323,6 +324,21 @@ pub struct MediaTrackInfo {
     pub is_playing: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioDataFlow {
+    Render,
+    Capture,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioMixerStatePayload {
@@ -331,8 +347,19 @@ pub struct AudioMixerStatePayload {
     pub mic_volume: f32,
     pub mic_muted: bool,
     pub sessions: Vec<AudioSessionInfo>,
+    #[serde(default)]
+    pub output_devices: Vec<AudioDeviceInfo>,
+    #[serde(default)]
+    pub input_devices: Vec<AudioDeviceInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaTrackInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDefaultAudioDevicePayload {
+    pub device_id: String,
+    pub data_flow: AudioDataFlow,
 }
 
 #[derive(Debug, Clone, Deserialize)]

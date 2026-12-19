@@ -25,6 +25,10 @@ import {
   MIN_TOGGLE_STATES,
   MONITOR_METRIC_OPTIONS,
   SYSTEM_CONTROL_OPTIONS,
+  extractDominantAccentFromDataUrl,
+  getCachedIconAccent,
+  isAutoOrNeutralColor,
+  resolveBrandAccentForAction,
   type ActionConfig,
   type ActionParameters,
   type ActionType,
@@ -74,7 +78,7 @@ interface SlotPos {
 interface ButtonDraft {
   label: string;
   icon: string;
-  color: string;
+  color: string | null;
   action: ActionConfig;
   secondaryAction: ActionConfig | null;
   secondaryActionId: string | null;
@@ -133,7 +137,7 @@ interface StarterPreset {
   make: (actionId: string) => {
     label: string;
     icon: string;
-    color: string;
+    color: string | null;
     action: ActionConfig;
   };
 }
@@ -147,7 +151,7 @@ const STARTER_PRESETS: readonly StarterPreset[] = [
     make: (actionId) => ({
       label: "Website",
       icon: "globe",
-      color: "#0A84FF",
+      color: null,
       action: {
         id: actionId,
         name: "Open Website",
@@ -166,7 +170,7 @@ const STARTER_PRESETS: readonly StarterPreset[] = [
     make: (actionId) => ({
       label: "App",
       icon: "app",
-      color: "#AEAEB2",
+      color: null,
       action: {
         id: actionId,
         name: "Launch App",
@@ -709,7 +713,7 @@ function serializeDraftSnapshot(d: ButtonDraft): string {
   return JSON.stringify({
     label: d.label,
     icon: d.icon,
-    color: d.color.toUpperCase(),
+    color: d.color ? d.color.toUpperCase() : null,
     action: {
       type: d.action.type,
       enabled: d.action.enabled,
@@ -1077,8 +1081,9 @@ function LeafActionParamsEditor({
         <div className="input-row">
           <input
             className="input mono"
-            placeholder="C:\Program Files\App\app.exe"
+            placeholder="C:\App\app.exe, discord://, or shell:AppsFolder\..."
             aria-label={`${contextLabel} executable path`}
+            maxLength={1024}
             spellCheck={false}
             value={parameters.app_path ?? ""}
             onChange={(e) => onChange({ app_path: e.target.value })}
@@ -1252,6 +1257,42 @@ function LeafActionParamsEditor({
   }
 }
 
+function useAutoTileColor(
+  icon: string | null | undefined,
+  action: ActionConfig | undefined,
+  manualColor: string | null | undefined,
+): string {
+  const brandHint = useMemo(() => resolveBrandAccentForAction(action), [action]);
+  const [extracted, setExtracted] = useState<string | null>(() => {
+    const cached = getCachedIconAccent(icon);
+    return cached ?? null;
+  });
+
+  useEffect(() => {
+    if (!icon || !icon.startsWith("data:image/")) {
+      setExtracted(null);
+      return;
+    }
+    const cached = getCachedIconAccent(icon);
+    if (cached !== undefined) {
+      setExtracted(cached);
+      return;
+    }
+    let cancelled = false;
+    void extractDominantAccentFromDataUrl(icon).then((hex) => {
+      if (!cancelled) setExtracted(hex);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [icon]);
+
+  if (!isAutoOrNeutralColor(manualColor)) {
+    return manualColor!;
+  }
+  return extracted ?? brandHint ?? (manualColor || "#0A84FF");
+}
+
 /* ---------- Hardware Deck Keycap & Tray ---------- */
 function Keycap({
   k,
@@ -1288,7 +1329,8 @@ function Keycap({
   const activeToggle = toggleIdx >= 0 ? toggleStates[toggleIdx] : null;
   const displayLabel = activeToggle?.label?.trim() || k.label;
   const displayIcon = activeToggle?.icon || k.icon;
-  const displayColor = activeToggle?.color || k.color;
+  const autoResolvedColor = useAutoTileColor(displayIcon, k.action, k.color);
+  const displayColor = activeToggle?.color || autoResolvedColor;
   const isPlaying = Boolean(liveState?.playing);
 
   return (
@@ -1911,7 +1953,7 @@ export function DeckEditor({
       return {
         label: b.label,
         icon: b.icon ?? "zap",
-        color: (b.color ?? "#0A84FF").toUpperCase(),
+        color: b.color ? b.color.toUpperCase() : null,
         action: buildActionForButton(
           b,
           b.action_id ? savedActionsById.get(b.action_id) : undefined,
@@ -1951,7 +1993,7 @@ export function DeckEditor({
         id: b.id,
         label: b.label,
         icon: b.icon ?? "zap",
-        color: (b.color ?? "#0A84FF").toUpperCase(),
+        color: b.color ? b.color.toUpperCase() : null,
         action: buildActionForButton(
           b,
           b.action_id ? workingActionsById.get(b.action_id) : undefined,
@@ -2060,6 +2102,7 @@ export function DeckEditor({
   }, [activeSurface, newKeyIds, selected]);
 
   const eff = selKey ? effective(selKey) : null;
+  const inspectorAutoColor = useAutoTileColor(eff?.icon, eff?.action, eff?.color);
 
   useEffect(() => {
     setTestStatus(null);
@@ -2514,31 +2557,71 @@ export function DeckEditor({
       actionMap.set(a.id, structuredClone(a));
     }
 
+    const sanitizeActionForSave = (a: ActionConfig): ActionConfig => {
+      const next = structuredClone(a);
+      if (next.type === "launch_app") {
+        next.parameters.app_path = (next.parameters.app_path ?? "").trim();
+      } else if (next.parameters.app_path !== undefined) {
+        delete next.parameters.app_path;
+      }
+      if (next.type === "open_url" && typeof next.parameters.url === "string") {
+        next.parameters.url = next.parameters.url.trim();
+      }
+      if (Array.isArray(next.parameters.steps)) {
+        next.parameters.steps = next.parameters.steps.map((step) => {
+          const params = { ...step.action.parameters };
+          if (step.action.type === "launch_app") {
+            params.app_path = (params.app_path ?? "").trim();
+          } else if (params.app_path !== undefined) {
+            delete params.app_path;
+          }
+          return { ...step, action: { ...step.action, parameters: params } };
+        });
+      }
+      if (Array.isArray(next.parameters.states)) {
+        next.parameters.states = next.parameters.states.map((st) => ({
+          ...st,
+          actions: st.actions.map((sub) => {
+            const params = { ...sub.parameters };
+            if (sub.type === "launch_app") {
+              params.app_path = (params.app_path ?? "").trim();
+            } else if (params.app_path !== undefined) {
+              delete params.app_path;
+            }
+            return { ...sub, parameters: params };
+          }),
+        }));
+      }
+      return next;
+    };
+
     const applyButtonDraft = (b: ButtonItem): ButtonItem => {
       const d = drafts[b.id];
       if (!d) return b;
       const cleanLabel = d.label.trim() || "Key";
-      const nextAction: ActionConfig = {
-        ...structuredClone(d.action),
+      const nextAction = sanitizeActionForSave({
+        ...d.action,
         name: d.action.name.trim() || cleanLabel,
-      };
+      });
       actionMap.set(nextAction.id, nextAction);
       let nextSecondaryId: string | null = d.secondaryActionId ?? null;
       if (!nextSecondaryId && d.secondaryAction) {
-        const nextSec: ActionConfig = {
-          ...structuredClone(d.secondaryAction),
+        const nextSec = sanitizeActionForSave({
+          ...d.secondaryAction,
           name: d.secondaryAction.name.trim() || `${cleanLabel} (Hold)`,
-        };
+        });
         actionMap.set(nextSec.id, nextSec);
         nextSecondaryId = nextSec.id;
       }
+      const nextColor =
+        d.color && /^#[0-9A-Fa-f]{6}$/.test(d.color)
+          ? d.color.toUpperCase()
+          : null;
       return {
         ...b,
         label: cleanLabel,
         icon: d.icon || "zap",
-        color: /^#[0-9A-Fa-f]{6}$/.test(d.color)
-          ? d.color.toUpperCase()
-          : "#0A84FF",
+        color: nextColor,
         action_id: nextAction.id,
         secondary_action_id: nextSecondaryId,
       };
@@ -2672,7 +2755,11 @@ export function DeckEditor({
       const dataUrl = await invoke<string>("fetch_site_favicon", {
         url: trimmed,
       });
-      patchSelected({ icon: dataUrl });
+      void extractDominantAccentFromDataUrl(dataUrl);
+      patchSelected({
+        icon: dataUrl,
+        ...(isAutoOrNeutralColor(eff?.color) ? { color: null } : {}),
+      });
       const host = new URL(trimmed).hostname.replace(/^www\./, "");
       onToast(`Fetched logo for ${host}`);
     } catch (err) {
@@ -2695,7 +2782,11 @@ export function DeckEditor({
       const dataUrl = await invoke<string>("extract_app_icon", {
         appPath: trimmed,
       });
-      patchSelected({ icon: dataUrl });
+      void extractDominantAccentFromDataUrl(dataUrl);
+      patchSelected({
+        icon: dataUrl,
+        ...(isAutoOrNeutralColor(eff?.color) ? { color: null } : {}),
+      });
       const base = trimmed.split(/[/\\]/).pop() || "app.exe";
       onToast(`Extracted icon from ${base}`);
     } catch (err) {
@@ -2720,6 +2811,7 @@ export function DeckEditor({
         nextIcon = await invoke<string>("extract_app_icon", {
           appPath: picked,
         });
+        void extractDominantAccentFromDataUrl(nextIcon);
       } catch {
         // Keep current icon if extraction fails.
       } finally {
@@ -2727,6 +2819,7 @@ export function DeckEditor({
       }
       patchSelected({
         icon: nextIcon,
+        ...(isAutoOrNeutralColor(eff.color) ? { color: null } : {}),
         ...(isDefaultLabel && baseName ? { label: baseName } : {}),
         action: {
           ...eff.action,
@@ -2746,7 +2839,11 @@ export function DeckEditor({
     if (!f) return;
     try {
       const dataUrl = await resizeCustomIconToPngDataUrl(f);
-      patchSelected({ icon: dataUrl });
+      void extractDominantAccentFromDataUrl(dataUrl);
+      patchSelected({
+        icon: dataUrl,
+        ...(isAutoOrNeutralColor(eff?.color) ? { color: null } : {}),
+      });
       onToast(`Uploaded icon ${f.name}`);
     } catch (err) {
       onToast(String(err), false);
@@ -3566,7 +3663,7 @@ export function DeckEditor({
               <div className="mini">
                 <div
                   className="cap"
-                  style={{ "--c": eff.color } as CSSProperties}
+                  style={{ "--c": inspectorAutoColor } as CSSProperties}
                 >
                   <span className="glyph">
                     <DeckIcon name={eff.icon} size={17} />
@@ -3695,9 +3792,25 @@ export function DeckEditor({
               </div>
 
               <div className="field">
-                <span className="flabel">Color</span>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span className="flabel">Color</span>
+                  <button
+                    type="button"
+                    className="chip-btn"
+                    aria-pressed={eff.color === null}
+                    onClick={() =>
+                      patchSelected({
+                        color: eff.color === null ? "#0A84FF" : null,
+                      })
+                    }
+                    title="Automatically extract accent color from app icon or brand"
+                  >
+                    <DeckIcon name="wand" size={12} />
+                    {eff.color === null ? "Auto color from icon: On" : "Auto color from icon"}
+                  </button>
+                </div>
                 <ColorWheelPicker
-                  value={eff.color}
+                  value={eff.color ?? inspectorAutoColor}
                   swatches={swatches}
                   onChange={(c) => patchSelected({ color: c })}
                   onSaveSwatch={handleSaveSwatch}
@@ -3765,13 +3878,14 @@ export function DeckEditor({
 
               {eff.action.type === "launch_app" && (
                 <div className="field">
-                  <label htmlFor="exe">Executable path</label>
+                  <label htmlFor="exe">Application path or URI</label>
                   <div className="input-row">
                     <input
                       id="exe"
                       className="input mono"
+                      maxLength={1024}
                       value={eff.action.parameters.app_path ?? ""}
-                      placeholder="C:\Program Files\App\app.exe"
+                      placeholder="C:\App\app.exe, discord://, or shell:AppsFolder\..."
                       spellCheck={false}
                       onChange={(e) =>
                         patchSelectedAction({
@@ -3788,7 +3902,7 @@ export function DeckEditor({
                     </button>
                   </div>
                   <p className="hint">
-                    Auto-extracts icon on browse, or click Extract App Icon.
+                    Supports .exe paths with arguments (up to 1024 chars), deep links (discord://, steam://), and shell:AppsFolder IDs.
                   </p>
                 </div>
               )}
@@ -4065,7 +4179,7 @@ export function DeckEditor({
                               <button
                                 key={hex}
                                 type="button"
-                                className={`toggle-color-dot${(st.color ?? eff.color).toUpperCase() === hex ? " on" : ""}`}
+                                className={`toggle-color-dot${(st.color ?? eff.color ?? inspectorAutoColor).toUpperCase() === hex ? " on" : ""}`}
                                 style={{ background: hex }}
                                 aria-label={`Color ${hex}`}
                                 onClick={() =>

@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 use crate::config::{
-    find_button_by_id, parse_keyboard_shortcut, validate_action, validate_app_path,
-    validate_audio_path, validate_http_url, validate_text_snippet, ActionConfig, ActionParameters,
-    ActionTarget, ActionType, AudioPlaybackMode, DeckConfig, SequenceStep, SequenceStepAction,
-    SystemControlKind,
+    find_button_by_id, parse_keyboard_shortcut, validate_action, validate_audio_path,
+    validate_http_url, validate_launch_target, validate_text_snippet, ActionConfig,
+    ActionParameters, ActionTarget, ActionType, AudioPlaybackMode, DeckConfig, SequenceStep,
+    SequenceStepAction, SystemControlKind, ValidatedLaunchTarget,
 };
 use crate::obs::ObsClient;
 use crate::pairing::{constant_time_eq, hash_device_token, PairedDeviceStore};
@@ -726,12 +726,24 @@ fn execute_leaf_action(
                 .app_path
                 .as_deref()
                 .ok_or_else(|| "Missing application path".to_string())?;
-            let path = validate_app_path(app_path)?;
-            platform::launch_app(&path)?;
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("application");
+            let target = validate_launch_target(app_path)?;
+            platform::launch_target(&target)?;
+            let name = match &target {
+                ValidatedLaunchTarget::Executable { path, .. } => path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("application")
+                    .to_string(),
+                ValidatedLaunchTarget::Uri(uri) => {
+                    if let Some(rest) = uri.strip_prefix("shell:AppsFolder\\") {
+                        rest.to_string()
+                    } else if let Some((scheme, _)) = uri.split_once(':') {
+                        scheme.to_string()
+                    } else {
+                        "application".to_string()
+                    }
+                }
+            };
             Ok(format!("Launched {name}"))
         }
         ActionType::TypeText | ActionType::TextSnippet => {
@@ -835,7 +847,13 @@ pub fn pick_save_json_file(default_name: &str) -> Result<Option<String>, String>
 }
 
 pub fn extract_app_icon(app_path: &str) -> Result<String, String> {
-    let path = validate_app_path(app_path)?;
+    let target = validate_launch_target(app_path)?;
+    let path = match target {
+        ValidatedLaunchTarget::Executable { path, .. } => path,
+        ValidatedLaunchTarget::Uri(_) => {
+            return Err("Icon extraction is only supported for local .exe files".to_string());
+        }
+    };
     if !path.is_file() {
         return Err(format!("Application executable not found: {}", path.display()));
     }
@@ -1925,25 +1943,50 @@ mod platform {
         })
     }
 
-    pub fn launch_app(path: &Path) -> Result<(), String> {
-        if !path.is_file() {
-            return Err(format!("Application executable not found: {}", path.display()));
-        }
-        let is_exe = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
-        if !is_exe {
-            return Err("Only .exe applications can be launched".to_string());
-        }
+    pub fn launch_target(target: &crate::config::ValidatedLaunchTarget) -> Result<(), String> {
+        match target {
+            crate::config::ValidatedLaunchTarget::Executable { path, args } => {
+                if !path.is_file() {
+                    return Err(format!("Application executable not found: {}", path.display()));
+                }
+                let is_exe = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+                if !is_exe {
+                    return Err("Only .exe applications can be launched".to_string());
+                }
 
-        let mut cmd = Command::new(path);
-        if let Some(parent) = path.parent() {
-            cmd.current_dir(parent);
+                let mut cmd = Command::new(path);
+                if !args.is_empty() {
+                    cmd.args(args);
+                }
+                if let Some(parent) = path.parent() {
+                    cmd.current_dir(parent);
+                }
+                cmd.spawn()
+                    .map_err(|err| format!("Failed to launch {}: {err}", path.display()))?;
+                Ok(())
+            }
+            crate::config::ValidatedLaunchTarget::Uri(uri) => {
+                let op: Vec<u16> = "open\0".encode_utf16().collect();
+                let target_w: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
+                let res = unsafe {
+                    ShellExecuteW(
+                        0,
+                        op.as_ptr(),
+                        target_w.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        SW_SHOWNORMAL,
+                    )
+                };
+                if res <= 32 {
+                    return Err(format!("ShellExecuteW failed for '{uri}' with code {res}"));
+                }
+                Ok(())
+            }
         }
-        cmd.spawn()
-            .map_err(|err| format!("Failed to launch {}: {err}", path.display()))?;
-        Ok(())
     }
 
     fn build_type_text_inputs(text: &str, press_enter: bool) -> Vec<WinInput> {
@@ -3058,7 +3101,7 @@ mod platform {
         Err("keyboard_shortcut host dispatch is only supported on Windows".to_string())
     }
 
-    pub fn launch_app(_path: &Path) -> Result<(), String> {
+    pub fn launch_target(_target: &crate::config::ValidatedLaunchTarget) -> Result<(), String> {
         Err("launch_app host dispatch is only supported on Windows".to_string())
     }
 

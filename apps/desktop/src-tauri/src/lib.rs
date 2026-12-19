@@ -31,8 +31,8 @@ use profile_generator::{
     StudioSettingsStore, STUDIO_SETTINGS_FILE_NAME,
 };
 use protocol::{
-    ActiveAppThemePayload, AudioMixerStatePayload, ButtonStatePayload, MediaControlCommand,
-    SystemTelemetryPayload,
+    ActiveAppThemePayload, AudioDataFlow, AudioMixerStatePayload, ButtonStatePayload,
+    MediaControlCommand, SystemTelemetryPayload,
 };
 use server::{PairingInfoSnapshot, ServerRuntime, ServerStatusSnapshot};
 use theme_extractor::{friendly_app_name, AppThemeCache, THEME_CACHE_FILE_NAME};
@@ -268,6 +268,24 @@ async fn set_master_audio(
         .await
         .map_err(|err| format!("Master audio update failed: {err}"))??;
     if is_mic {
+        runtime.broadcast_host_state().await;
+    }
+    Ok(runtime.broadcast_mixer_state_now().await)
+}
+
+#[tauri::command]
+async fn set_default_audio_device(
+    runtime: State<'_, Arc<ServerRuntime>>,
+    device_id: String,
+    data_flow: AudioDataFlow,
+) -> Result<AudioMixerStatePayload, String> {
+    tokio::task::spawn_blocking(move || {
+        audio_mixer::set_default_audio_device(&device_id, data_flow)
+    })
+    .await
+    .map_err(|err| format!("Audio device switch failed: {err}"))??;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    if data_flow == AudioDataFlow::Capture {
         runtime.broadcast_host_state().await;
     }
     Ok(runtime.broadcast_mixer_state_now().await)
@@ -747,6 +765,7 @@ pub fn run() {
             set_audio_volume,
             set_audio_mute,
             set_master_audio,
+            set_default_audio_device,
             media_control,
             get_button_states,
             extract_app_icon,

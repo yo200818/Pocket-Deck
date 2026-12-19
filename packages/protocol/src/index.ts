@@ -9,6 +9,13 @@ export const MAX_TOGGLE_STATES = 16;
 export const MAX_TOGGLE_ACTIONS_PER_STATE = 16;
 
 export { DeckIcon } from "./DeckIcon";
+export {
+  extractDominantAccentFromDataUrl,
+  getCachedIconAccent,
+  isAutoOrNeutralColor,
+  resolveBrandAccentForAction,
+  sampleVibrantAccentFromRgba,
+} from "./iconColor";
 
 export type ActionTarget = "windows_host" | "client_local";
 
@@ -170,6 +177,7 @@ export type MessageType =
   | "SET_APP_VOLUME"
   | "SET_APP_MUTE"
   | "SET_MASTER_VOLUME"
+  | "SET_DEFAULT_AUDIO_DEVICE"
   | "MEDIA_CONTROL"
   | "ERROR";
 
@@ -331,13 +339,28 @@ export interface MediaTrackInfo {
   isPlaying: boolean;
 }
 
+export type AudioDataFlow = "render" | "capture";
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
 export interface AudioMixerStatePayload {
   masterVolume: number;
   masterMuted: boolean;
   micVolume: number;
   micMuted: boolean;
   sessions: AudioSessionInfo[];
+  outputDevices?: AudioDeviceInfo[];
+  inputDevices?: AudioDeviceInfo[];
   media?: MediaTrackInfo | null;
+}
+
+export interface SetDefaultAudioDevicePayload {
+  deviceId: string;
+  dataFlow: AudioDataFlow;
 }
 
 export interface RequestAudioMixerPayload {

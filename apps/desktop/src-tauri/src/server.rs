@@ -39,8 +39,9 @@ use crate::protocol::{
     ActionRequestPayload, ActionStatus, ActiveAppThemePayload, AudioMixerStatePayload,
     ButtonStateEntry, ButtonStatePayload, ButtonVisualState, MediaControlPayload, MessageType,
     ObsLiveState, PairRequestPayload, PairResultPayload, ProtocolEnvelope,
-    RequestAudioMixerPayload, SetAppMutePayload, SetAppVolumePayload, SetMasterVolumePayload,
-    SyncCheckRequestPayload, SystemTelemetryPayload, PROTOCOL_VERSION,
+    RequestAudioMixerPayload, SetAppMutePayload, SetAppVolumePayload,
+    SetDefaultAudioDevicePayload, SetMasterVolumePayload, SyncCheckRequestPayload,
+    SystemTelemetryPayload, PROTOCOL_VERSION,
 };
 use crate::soundboard::{normalize_audio_key, SoundboardManager};
 use crate::telemetry::TelemetryCollector;
@@ -1247,6 +1248,56 @@ async fn handle_client_text(
                 runtime.broadcast_host_state().await;
             }
             vec![ProtocolEnvelope::audio_mixer_state(rev, &snapshot)]
+        }
+        MessageType::SetDefaultAudioDevice => {
+            let Ok(req) = serde_json::from_value::<SetDefaultAudioDevicePayload>(envelope.payload)
+            else {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid SET_DEFAULT_AUDIO_DEVICE payload",
+                )];
+            };
+            let device_id = req.device_id;
+            let data_flow = req.data_flow;
+            let result = tokio::task::spawn_blocking(move || {
+                audio_mixer::set_default_audio_device(&device_id, data_flow)
+            })
+            .await;
+            let mut responses = Vec::new();
+            match result {
+                Ok(Ok(())) => {
+                    // Give Windows Core Audio a brief moment to emit endpoint changes.
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+                Ok(Err(err)) => {
+                    let rev = runtime.config_store.revision().await;
+                    responses.push(ProtocolEnvelope::error(
+                        rev,
+                        Some(envelope.message_id),
+                        "audio_device_switch_failed",
+                        err,
+                    ));
+                }
+                Err(err) => {
+                    let rev = runtime.config_store.revision().await;
+                    responses.push(ProtocolEnvelope::error(
+                        rev,
+                        Some(envelope.message_id),
+                        "audio_device_switch_failed",
+                        format!("Audio device task failed: {err}"),
+                    ));
+                }
+            }
+            let snapshot = runtime.broadcast_mixer_state_now().await;
+            let rev = runtime.config_store.revision().await;
+            if data_flow == crate::protocol::AudioDataFlow::Capture {
+                runtime.broadcast_host_state().await;
+            }
+            responses.push(ProtocolEnvelope::audio_mixer_state(rev, &snapshot));
+            responses
         }
         MessageType::MediaControl => {
             let Ok(req) = serde_json::from_value::<MediaControlPayload>(envelope.payload) else {

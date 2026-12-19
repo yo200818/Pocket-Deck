@@ -1,31 +1,60 @@
-use crate::protocol::{AudioMixerStatePayload, AudioSessionInfo, MediaControlCommand, MediaTrackInfo};
+use crate::protocol::{
+    AudioDataFlow, AudioDeviceInfo, AudioMixerStatePayload, AudioSessionInfo, MediaControlCommand,
+    MediaTrackInfo,
+};
 
 #[cfg(target_os = "windows")]
 mod platform {
     use std::collections::HashMap;
+    use std::ffi::c_void;
     use std::path::Path;
 
-    use windows::core::Interface;
+    use windows::core::{GUID, HRESULT, Interface, PCWSTR, PWSTR};
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
     };
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
-        eCapture, eConsole, eRender, IAudioSessionControl2, IAudioSessionEnumerator,
-        IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+        DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionEnumerator,
+        IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume,
+        MMDeviceEnumerator, eCapture, eCommunications, eConsole, eMultimedia, eRender,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize, STGM_READ,
     };
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
     };
 
     use super::*;
     use crate::theme_extractor::friendly_app_name;
+
+    const CLSID_POLICY_CONFIG_CLIENT: GUID =
+        GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+    #[repr(C)]
+    struct IPolicyConfigVtbl {
+        base__: windows::core::IUnknown_Vtbl,
+        _get_mix_format: usize,
+        _get_device_format: usize,
+        _reset_device_format: usize,
+        _set_device_format: usize,
+        _get_processing_period: usize,
+        _set_processing_period: usize,
+        _get_share_mode: usize,
+        _set_share_mode: usize,
+        _get_property_value: usize,
+        _set_property_value: usize,
+        set_default_endpoint:
+            unsafe extern "system" fn(this: *mut c_void, wsz_device_id: PCWSTR, role: ERole) -> HRESULT,
+        _set_endpoint_visibility: usize,
+    }
 
     struct ComGuard(bool);
 
@@ -88,6 +117,70 @@ mod platform {
         }
     }
 
+    fn read_device_id(device: &IMMDevice) -> Option<String> {
+        unsafe {
+            let pwstr: PWSTR = device.GetId().ok()?;
+            if pwstr.is_null() {
+                return None;
+            }
+            let id = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const c_void));
+            id.filter(|s| !s.is_empty())
+        }
+    }
+
+    fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
+        unsafe {
+            let store = device.OpenPropertyStore(STGM_READ).ok()?;
+            let prop = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+            let name = prop.to_string();
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
+
+    fn enumerate_audio_devices(
+        enumerator: &IMMDeviceEnumerator,
+        flow: EDataFlow,
+    ) -> Vec<AudioDeviceInfo> {
+        unsafe {
+            let default_id = enumerator
+                .GetDefaultAudioEndpoint(flow, eConsole)
+                .ok()
+                .and_then(|dev| read_device_id(&dev));
+
+            let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
+                return Vec::new();
+            };
+            let count = collection.GetCount().unwrap_or(0);
+            let mut devices = Vec::with_capacity(count as usize);
+
+            for idx in 0..count {
+                let Ok(device) = collection.Item(idx) else {
+                    continue;
+                };
+                let Some(id) = read_device_id(&device) else {
+                    continue;
+                };
+                let name = read_device_friendly_name(&device)
+                    .unwrap_or_else(|| format!("Audio Device {}", idx + 1));
+                let is_default = default_id.as_deref() == Some(id.as_str());
+                devices.push(AudioDeviceInfo {
+                    id,
+                    name,
+                    is_default,
+                });
+            }
+
+            devices.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            devices
+        }
+    }
+
     fn read_smtc_now_playing() -> Option<MediaTrackInfo> {
         let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .ok()?
@@ -142,6 +235,8 @@ mod platform {
 
         let (master_volume, master_muted) = read_endpoint_volume(&enumerator, false);
         let (mic_volume, mic_muted) = read_endpoint_volume(&enumerator, true);
+        let output_devices = enumerate_audio_devices(&enumerator, eRender);
+        let input_devices = enumerate_audio_devices(&enumerator, eCapture);
 
         let mut sessions_by_exe: HashMap<String, AudioSessionInfo> = HashMap::new();
 
@@ -207,6 +302,8 @@ mod platform {
             mic_volume,
             mic_muted,
             sessions,
+            output_devices,
+            input_devices,
             media,
         }
     }
@@ -303,6 +400,80 @@ mod platform {
         }
     }
 
+    pub fn set_default_audio_device(
+        device_id: &str,
+        data_flow: AudioDataFlow,
+    ) -> Result<(), String> {
+        let trimmed_id = device_id.trim();
+        if trimmed_id.is_empty() {
+            return Err("Device id cannot be empty".to_string());
+        }
+        let _com = ComGuard::init();
+        let flow = match data_flow {
+            AudioDataFlow::Render => eRender,
+            AudioDataFlow::Capture => eCapture,
+        };
+
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|err| format!("Core Audio enumerator failed: {err}"))?;
+
+            // Allowlist check: only switch to an active device enumerated for the requested flow.
+            let valid_devices = enumerate_audio_devices(&enumerator, flow);
+            if !valid_devices.iter().any(|d| d.id == trimmed_id) {
+                return Err("Selected audio device is not active or does not match flow".to_string());
+            }
+
+            let unk: windows::core::IUnknown =
+                CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+                    .map_err(|err| format!("PolicyConfigClient unavailable: {err}"))?;
+
+            let mut policy_ptr: *mut c_void = std::ptr::null_mut();
+            let qi_hr = unk.query(&IID_IPOLICY_CONFIG, &mut policy_ptr);
+            if qi_hr.is_err() || policy_ptr.is_null() {
+                return Err(format!("IPolicyConfig QueryInterface failed: {qi_hr:?}"));
+            }
+
+            struct RawRelease(*mut c_void);
+            impl Drop for RawRelease {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe {
+                            let vtbl = *(self.0 as *const *const IPolicyConfigVtbl);
+                            ((*vtbl).base__.Release)(self.0);
+                        }
+                    }
+                }
+            }
+            let _guard = RawRelease(policy_ptr);
+            let vtbl = *(policy_ptr as *const *const IPolicyConfigVtbl);
+
+            let id_wide: Vec<u16> = trimmed_id.encode_utf16().chain(std::iter::once(0)).collect();
+            let id_pcwstr = PCWSTR(id_wide.as_ptr());
+
+            let mut last_err: Option<HRESULT> = None;
+            let mut any_ok = false;
+            for role in [eConsole, eMultimedia, eCommunications] {
+                let hr = ((*vtbl).set_default_endpoint)(policy_ptr, id_pcwstr, role);
+                if hr.is_ok() {
+                    any_ok = true;
+                } else {
+                    last_err = Some(hr);
+                }
+            }
+
+            if any_ok {
+                Ok(())
+            } else {
+                Err(format!(
+                    "SetDefaultEndpoint failed: {:?}",
+                    last_err.unwrap_or(HRESULT(-1))
+                ))
+            }
+        }
+    }
+
     pub fn send_media_control(command: MediaControlCommand) -> Result<String, String> {
         let _com = ComGuard::init();
         let handled = (|| -> Option<bool> {
@@ -360,6 +531,13 @@ mod platform {
         Err("Master audio control is only supported on Windows".to_string())
     }
 
+    pub fn set_default_audio_device(
+        _device_id: &str,
+        _data_flow: AudioDataFlow,
+    ) -> Result<(), String> {
+        Err("Switching default audio devices is only supported on Windows".to_string())
+    }
+
     pub fn send_media_control(_command: MediaControlCommand) -> Result<String, String> {
         Err("Media controls are only supported on Windows".to_string())
     }
@@ -384,6 +562,13 @@ pub fn set_master_audio(
     muted: Option<bool>,
 ) -> Result<(), String> {
     platform::set_master_audio(is_mic, volume, muted)
+}
+
+pub fn set_default_audio_device(
+    device_id: &str,
+    data_flow: AudioDataFlow,
+) -> Result<(), String> {
+    platform::set_default_audio_device(device_id, data_flow)
 }
 
 pub fn send_media_control(command: MediaControlCommand) -> Result<String, String> {

@@ -12,6 +12,10 @@ import {
 import {
   DeckIcon,
   SYSTEM_CONTROL_OPTIONS,
+  extractDominantAccentFromDataUrl,
+  getCachedIconAccent,
+  isAutoOrNeutralColor,
+  resolveBrandAccentForAction,
   type ActionConfig,
   type ButtonItem,
   type ButtonStateEntry,
@@ -40,6 +44,13 @@ interface AndroidUpdateEvent {
   message?: string;
 }
 
+interface AndroidUpdateManifestResult {
+  ok: boolean;
+  status: number;
+  body?: string;
+  error?: string;
+}
+
 interface AndroidBridge {
   triggerHaptic?: (ms?: number) => void;
   getAppVersion?: () => string;
@@ -47,6 +58,7 @@ interface AndroidBridge {
   setKeepScreenOn?: (enabled: boolean) => boolean;
   canInstallPackages?: () => boolean;
   openInstallPermissionSettings?: () => void;
+  fetchUpdateManifest?: (url: string) => void;
   downloadAndInstallUpdate?: (url: string, version: string) => void;
   installDownloadedUpdate?: () => boolean;
 }
@@ -162,6 +174,9 @@ declare global {
   interface Window {
     PocketDeckAndroid?: AndroidBridge;
     __pocketdeckUpdateEvent?: (event: AndroidUpdateEvent) => void;
+    __pocketdeckUpdateManifestResult?: (
+      result: AndroidUpdateManifestResult,
+    ) => void;
   }
 }
 
@@ -604,7 +619,35 @@ const DeckTile = memo(function DeckTile({
   }
 
   const effectiveIcon = activeToggleItem?.icon || button.icon;
-  const effectiveColor = activeToggleItem?.color || button.color || "#8e8e93";
+  const brandHint = useMemo(() => resolveBrandAccentForAction(action), [action]);
+  const [extractedColor, setExtractedColor] = useState<string | null>(() => {
+    const cached = getCachedIconAccent(effectiveIcon);
+    return cached ?? null;
+  });
+
+  useEffect(() => {
+    if (!effectiveIcon || !effectiveIcon.startsWith("data:image/")) {
+      setExtractedColor(null);
+      return;
+    }
+    const cached = getCachedIconAccent(effectiveIcon);
+    if (cached !== undefined) {
+      setExtractedColor(cached);
+      return;
+    }
+    let cancelled = false;
+    void extractDominantAccentFromDataUrl(effectiveIcon).then((hex) => {
+      if (!cancelled) setExtractedColor(hex);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveIcon]);
+
+  const rawManualColor = activeToggleItem?.color || button.color;
+  const effectiveColor = !isAutoOrNeutralColor(rawManualColor)
+    ? rawManualColor!
+    : (extractedColor ?? brandHint ?? rawManualColor ?? "#8e8e93");
 
   const cls = `key${stateClass}`;
   const keyStyle = {
@@ -716,6 +759,7 @@ export function App() {
     setAppVolume,
     setAppMute,
     setMasterVolume,
+    setDefaultAudioDevice,
     sendMediaControl,
     reconnectNow,
   } = useDeckSocket();
@@ -754,12 +798,12 @@ export function App() {
   const appVersion = useMemo(() => {
     if (isAndroidNative && window.PocketDeckAndroid?.getAppVersion) {
       try {
-        return window.PocketDeckAndroid.getAppVersion() || "1.2.0";
+        return window.PocketDeckAndroid.getAppVersion() || "1.2.1";
       } catch {
-        return "1.2.0";
+        return "1.2.1";
       }
     }
-    return "1.2.0";
+    return "1.2.1";
   }, [isAndroidNative]);
 
   // Notify host to poll audio mixer every 1s only while the mixer drawer is open.
@@ -814,13 +858,48 @@ export function App() {
         statusMessage: manual ? "Checking for updates..." : prev.statusMessage,
       }));
       try {
-        const res = await fetch(`${ANDROID_UPDATE_MANIFEST_URL}?t=${Date.now()}`, {
-          cache: "no-store",
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+        const url = `${ANDROID_UPDATE_MANIFEST_URL}?t=${Date.now()}`;
+        let rawJsonText: string;
+
+        if (window.PocketDeckAndroid?.fetchUpdateManifest) {
+          rawJsonText = await new Promise<string>((resolve, reject) => {
+            const timeoutId = window.setTimeout(() => {
+              delete window.__pocketdeckUpdateManifestResult;
+              reject(new Error("Update check timed out (20s)"));
+            }, 22000);
+            window.__pocketdeckUpdateManifestResult = (res) => {
+              window.clearTimeout(timeoutId);
+              delete window.__pocketdeckUpdateManifestResult;
+              if (res.ok && typeof res.body === "string") {
+                resolve(res.body);
+              } else {
+                const detail =
+                  res.error?.trim() ||
+                  (res.status ? `HTTP ${res.status}` : "Network error");
+                reject(new Error(detail));
+              }
+            };
+            try {
+              window.PocketDeckAndroid!.fetchUpdateManifest!(url);
+            } catch (bridgeErr) {
+              window.clearTimeout(timeoutId);
+              delete window.__pocketdeckUpdateManifestResult;
+              reject(bridgeErr instanceof Error ? bridgeErr : new Error(String(bridgeErr)));
+            }
+          });
+        } else {
+          const res = await fetch(url, { cache: "no-store" });
+          if (!res.ok) {
+            throw new Error(
+              res.status === 404
+                ? "HTTP 404 — No published Android update manifest found yet."
+                : `HTTP ${res.status}`,
+            );
+          }
+          rawJsonText = await res.text();
         }
-        const manifest = (await res.json()) as AndroidUpdateManifest;
+
+        const manifest = JSON.parse(rawJsonText) as AndroidUpdateManifest;
         if (
           manifest &&
           typeof manifest.version === "string" &&
@@ -841,15 +920,14 @@ export function App() {
             checking: false,
             available: null,
             phase: "idle",
-            statusMessage: manual
-              ? `Up to date (v${appVersion})`
-              : null,
+            statusMessage: manual ? `Up to date (v${appVersion})` : null,
           }));
         }
       } catch (err) {
         setUpdateState((prev) => ({
           ...prev,
           checking: false,
+          phase: manual ? "error" : prev.phase,
           statusMessage: manual
             ? `Update check failed: ${
                 err instanceof Error ? err.message : String(err)
@@ -1877,221 +1955,241 @@ export function App() {
       {settingsOpen ? (
         <section className="settings-page" aria-label="PocketDeck Settings">
           <div className="settings-scroll">
-            <div className="settings-section">
-              <h2 className="settings-heading">Grid Layout</h2>
-              <p className="settings-desc">
-                Choose how tiles fill your screen in portrait and landscape.
-              </p>
-              <div className="settings-grid-options" role="radiogroup" aria-label="Grid layout">
-                {(Object.values(MOBILE_GRID_PRESETS) as Array<
-                  (typeof MOBILE_GRID_PRESETS)[MobileGridPresetId]
-                >).map((opt) => {
-                  const selected = gridPreset === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      className={`settings-grid-card${selected ? " active" : ""}`}
-                      onClick={() => {
-                        fireHaptic(8);
-                        setGridPreset(opt.id);
-                        persistGridPreset(opt.id);
-                      }}
-                    >
-                      <strong>{opt.label}</strong>
-                      <span>{opt.subtitle}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="settings-section">
-              <h2 className="settings-heading">Behavior & Display</h2>
-              <div className="settings-row">
-                <div className="settings-row-copy">
-                  <strong>Dynamic App Colors</strong>
-                  <span>
-                    Smoothly shift deck accent &amp; glow to match the active Windows app.
-                  </span>
+            <div className="hw-group">
+              <h2 className="hw-section-header">DISPLAY &amp; GRID</h2>
+              <div className="hw-card hw-list">
+                <div className="hw-row hw-row-col">
+                  <div className="hw-row-copy">
+                    <strong>Grid Layout</strong>
+                    <span>{MOBILE_GRID_PRESETS[gridPreset].subtitle}</span>
+                  </div>
+                  <div
+                    className="hw-segmented"
+                    role="radiogroup"
+                    aria-label="Grid layout"
+                  >
+                    {(Object.values(MOBILE_GRID_PRESETS) as Array<
+                      (typeof MOBILE_GRID_PRESETS)[MobileGridPresetId]
+                    >).map((opt) => {
+                      const selected = gridPreset === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          className={selected ? "active" : ""}
+                          onClick={() => {
+                            fireHaptic(8);
+                            setGridPreset(opt.id);
+                            persistGridPreset(opt.id);
+                          }}
+                        >
+                          {opt.id.replace("x", "×")}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={dynamicColorsEnabled}
-                  className={`settings-switch${dynamicColorsEnabled ? " on" : ""}`}
-                  onClick={() => {
-                    fireHaptic(8);
-                    const next = !dynamicColorsEnabled;
-                    setDynamicColorsEnabled(next);
-                    persistDynamicColorsEnabled(next);
-                  }}
-                >
-                  <span className="settings-switch-thumb" />
-                </button>
-              </div>
 
-              <div className="settings-row">
-                <div className="settings-row-copy">
-                  <strong>Haptic Feedback</strong>
-                  <span>Short vibration pulse when pressing or holding tiles.</span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={hapticsEnabled}
-                  className={`settings-switch${hapticsEnabled ? " on" : ""}`}
-                  onClick={() => {
-                    const next = !hapticsEnabled;
-                    setHapticsEnabled(next);
-                    persistHapticsEnabled(next);
-                    if (next) {
-                      triggerHaptic(12);
-                    }
-                  }}
-                >
-                  <span className="settings-switch-thumb" />
-                </button>
-              </div>
-
-              <div className="settings-row">
-                <div className="settings-row-copy">
-                  <strong>Keep Screen Awake</strong>
-                  <span>
-                    {!wakeLock.supported
-                      ? "Unavailable in this browser"
-                      : wakeLock.mode === "android"
-                        ? "Android screen lock active while connected"
-                        : wakeLock.active
-                          ? "Preventing auto-sleep while connected"
-                          : wakeLock.enabled
-                            ? "Ready when connected"
-                            : "Allow normal screen timeout"}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  disabled={!wakeLock.supported}
-                  aria-checked={wakeLock.enabled}
-                  className={`settings-switch${wakeLock.enabled ? " on" : ""}`}
-                  onClick={() => {
-                    fireHaptic(8);
-                    void wakeLock.setKeepAwake(!wakeLock.enabled);
-                  }}
-                >
-                  <span className="settings-switch-thumb" />
-                </button>
-              </div>
-            </div>
-
-            <div className="settings-section">
-              <h2 className="settings-heading">Connection & Host</h2>
-              <div className="settings-kv">
-                <span>Host PC</span>
-                <code>
-                  {hostAddress ||
-                    (typeof window !== "undefined" ? window.location.host : "Not set")}
-                </code>
-              </div>
-              <div className="settings-kv">
-                <span>Status</span>
-                <span className="settings-status-pill" data-state={connectionState}>
-                  {connectionState === "connected"
-                    ? latencyMs !== null
-                      ? `Connected · ${latencyMs} ms`
-                      : "Connected"
-                    : connectionState === "connecting"
-                      ? "Connecting..."
-                      : "Disconnected"}
-                </span>
-              </div>
-              {pairedDeviceName && (
-                <div className="settings-kv">
-                  <span>Device Name</span>
-                  <span>{pairedDeviceName}</span>
-                </div>
-              )}
-              <div className="settings-actions-row">
-                {connectionState === "connected" && (
+                <div className="hw-row">
+                  <div className="hw-row-copy">
+                    <strong>Dynamic App Accent</strong>
+                    <span>Match subtle tint to active Windows app</span>
+                  </div>
                   <button
                     type="button"
-                    className="pair-inline-btn"
+                    role="switch"
+                    aria-checked={dynamicColorsEnabled}
+                    className={`hw-toggle${dynamicColorsEnabled ? " on" : ""}`}
                     onClick={() => {
-                      fireHaptic(6);
-                      measureLatency();
+                      fireHaptic(8);
+                      const next = !dynamicColorsEnabled;
+                      setDynamicColorsEnabled(next);
+                      persistDynamicColorsEnabled(next);
                     }}
                   >
-                    Measure Ping
+                    <span className="hw-toggle-thumb" />
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="settings-danger-btn"
-                  onClick={() => {
-                    setSettingsOpen(false);
-                    if (isNativeShell) {
-                      switchHostConnection();
-                    } else {
-                      unpairLocalDevice();
-                    }
-                  }}
-                >
-                  {isNativeShell ? "Disconnect / Change PC" : "Unpair Device"}
-                </button>
+                </div>
+
+                <div className="hw-row">
+                  <div className="hw-row-copy">
+                    <strong>Haptic Feedback</strong>
+                    <span>Pulse on key press and hold</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={hapticsEnabled}
+                    className={`hw-toggle${hapticsEnabled ? " on" : ""}`}
+                    onClick={() => {
+                      const next = !hapticsEnabled;
+                      setHapticsEnabled(next);
+                      persistHapticsEnabled(next);
+                      if (next) triggerHaptic(12);
+                    }}
+                  >
+                    <span className="hw-toggle-thumb" />
+                  </button>
+                </div>
+
+                <div className="hw-row">
+                  <div className="hw-row-copy">
+                    <strong>Keep Screen Awake</strong>
+                    <span>
+                      {!wakeLock.supported
+                        ? "Unavailable in this browser"
+                        : wakeLock.mode === "android"
+                          ? "Active while connected"
+                          : wakeLock.active
+                            ? "Preventing auto-sleep"
+                            : wakeLock.enabled
+                              ? "Ready when connected"
+                              : "Allow normal timeout"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    disabled={!wakeLock.supported}
+                    aria-checked={wakeLock.enabled}
+                    className={`hw-toggle${wakeLock.enabled ? " on" : ""}`}
+                    onClick={() => {
+                      fireHaptic(8);
+                      void wakeLock.setKeepAwake(!wakeLock.enabled);
+                    }}
+                  >
+                    <span className="hw-toggle-thumb" />
+                  </button>
+                </div>
               </div>
             </div>
 
-            <div className="settings-section">
-              <h2 className="settings-heading">App Updates</h2>
-              <div className="settings-kv">
-                <span>Installed Version</span>
-                <code>v{appVersion}</code>
-              </div>
-              {isAndroidNative ? (
-                <>
-                  {updateState.statusMessage && (
-                    <p className="settings-update-msg">{updateState.statusMessage}</p>
-                  )}
-                  {updateState.phase === "downloading" && (
-                    <div className="update-progress-track" aria-hidden="true">
-                      <div
-                        className="update-progress-fill"
-                        style={{ width: `${updateState.progress}%` }}
-                      />
-                    </div>
-                  )}
-                  <div className="settings-actions-row">
+            <div className="hw-group">
+              <h2 className="hw-section-header">CONNECTION</h2>
+              <div className="hw-card hw-list">
+                <div className="hw-row">
+                  <span className="hw-row-label">Host PC</span>
+                  <code className="hw-code">
+                    {hostAddress ||
+                      (typeof window !== "undefined" ? window.location.host : "Not set")}
+                  </code>
+                </div>
+                <div className="hw-row">
+                  <span className="hw-row-label">Status</span>
+                  <span className="hw-status" data-state={connectionState}>
+                    <i className="hw-status-dot" aria-hidden="true" />
+                    {connectionState === "connected"
+                      ? latencyMs !== null
+                        ? `${latencyMs} ms`
+                        : "Connected"
+                      : connectionState === "connecting"
+                        ? "Connecting…"
+                        : "Offline"}
+                  </span>
+                </div>
+                {pairedDeviceName && (
+                  <div className="hw-row">
+                    <span className="hw-row-label">Device</span>
+                    <span className="hw-row-val">{pairedDeviceName}</span>
+                  </div>
+                )}
+                <div className="hw-row hw-row-actions">
+                  {connectionState === "connected" && (
                     <button
                       type="button"
-                      className="pair-inline-btn"
-                      disabled={updateState.checking || updateState.phase === "downloading"}
-                      onClick={() => void checkForAndroidUpdate(true)}
+                      className="hw-btn"
+                      onClick={() => {
+                        fireHaptic(6);
+                        measureLatency();
+                      }}
                     >
-                      {updateState.checking ? "Checking..." : "Check for Updates"}
+                      Ping Host
                     </button>
-                    {updateState.available && updateState.phase !== "downloading" && (
+                  )}
+                  <button
+                    type="button"
+                    className="hw-btn danger"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      if (isNativeShell) {
+                        switchHostConnection();
+                      } else {
+                        unpairLocalDevice();
+                      }
+                    }}
+                  >
+                    {isNativeShell ? "Switch Host" : "Unpair"}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="hw-group">
+              <h2 className="hw-section-header">APP UPDATE</h2>
+              <div className="hw-card hw-list">
+                <div className="hw-row">
+                  <span className="hw-row-label">Installed Version</span>
+                  <code className="hw-code">v{appVersion}</code>
+                </div>
+                {isAndroidNative ? (
+                  <>
+                    {updateState.statusMessage && (
+                      <div className="hw-row">
+                        <span
+                          className={`hw-update-msg${
+                            updateState.phase === "error" ? " is-error" : ""
+                          }`}
+                        >
+                          {updateState.statusMessage}
+                        </span>
+                      </div>
+                    )}
+                    {updateState.phase === "downloading" && (
+                      <div className="hw-row">
+                        <div className="update-progress-track" aria-hidden="true">
+                          <div
+                            className="update-progress-fill"
+                            style={{ width: `${updateState.progress}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                    <div className="hw-row hw-row-actions">
                       <button
                         type="button"
-                        className="update-banner-btn primary"
-                        onClick={handleTriggerUpdateAction}
+                        className="hw-btn"
+                        disabled={
+                          updateState.checking || updateState.phase === "downloading"
+                        }
+                        onClick={() => void checkForAndroidUpdate(true)}
                       >
-                        {updateState.phase === "ready"
-                          ? "Install Update"
-                          : updateState.phase === "permission_required"
-                            ? "Allow Install"
-                            : `Update to v${updateState.available.version}`}
+                        {updateState.checking ? "Checking…" : "Check for Updates"}
                       </button>
-                    )}
+                      {updateState.available && updateState.phase !== "downloading" && (
+                        <button
+                          type="button"
+                          className="hw-btn primary"
+                          onClick={handleTriggerUpdateAction}
+                        >
+                          {updateState.phase === "ready"
+                            ? "Install"
+                            : updateState.phase === "permission_required"
+                              ? "Allow Install"
+                              : `Update v${updateState.available.version}`}
+                        </button>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <div className="hw-row">
+                    <span className="hw-update-msg">
+                      Web and iOS sessions update automatically from PocketDeck Studio.
+                    </span>
                   </div>
-                </>
-              ) : (
-                <p className="settings-desc">
-                  Web and iOS PWA sessions receive updates automatically when hosted by PocketDeck Studio.
-                </p>
-              )}
+                )}
+              </div>
             </div>
           </div>
         </section>
@@ -2102,6 +2200,7 @@ export function App() {
           onMasterChange={setMasterVolume}
           onAppVolume={setAppVolume}
           onAppMute={setAppMute}
+          onSelectDevice={setDefaultAudioDevice}
           onMediaControl={sendMediaControl}
           onHaptic={fireHaptic}
         />

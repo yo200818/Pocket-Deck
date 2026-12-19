@@ -11,7 +11,7 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 pub const INITIAL_REVISION: u64 = 1;
 pub const MAX_GRID_COLUMNS: u16 = 8;
 pub const MAX_GRID_ROWS: u16 = 8;
-pub const MAX_APP_PATH_LEN: usize = 512;
+pub const MAX_APP_PATH_LEN: usize = 1024;
 pub const MAX_TEXT_SNIPPET_CHARS: usize = 1000;
 pub const MAX_ICON_DATA_URL_LEN: usize = 131_072;
 pub const MAX_SEQUENCE_STEPS: usize = 32;
@@ -474,6 +474,81 @@ fn is_supported_shortcut_key(key: &str) -> bool {
     )
 }
 
+/// Validated launch target for `launch_app` actions (strict `.exe` path with
+/// optional direct argv arguments, safe deep-link URI, or `shell:AppsFolder\...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidatedLaunchTarget {
+    Executable { path: PathBuf, args: Vec<String> },
+    Uri(String),
+}
+
+const BLOCKED_LAUNCH_SCHEMES: &[&str] = &[
+    "javascript",
+    "vbscript",
+    "jscript",
+    "file",
+    "data",
+    "ftp",
+    "mhtml",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "ms-msdt",
+    "search-ms",
+    "search",
+    "res",
+    "mk",
+    "about",
+    "hcp",
+    "shell",
+];
+
+fn split_launch_args(raw: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c.is_control() {
+            return Err("Application arguments must not contain control characters".to_string());
+        }
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            ' ' | '\t' if !in_quotes => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            _ => {
+                if !in_quotes && matches!(c, '&' | '|' | ';' | '<' | '>' | '`' | '$') {
+                    return Err(
+                        "Application arguments must not contain shell metacharacters".to_string()
+                    );
+                }
+                current.push(c);
+            }
+        }
+    }
+    if in_quotes {
+        return Err("Application arguments contain an unclosed quote".to_string());
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 /// Validates a strict allowlisted Windows `.exe` application path with zero shell syntax.
 pub fn validate_app_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
@@ -506,6 +581,109 @@ pub fn validate_app_path(raw: &str) -> Result<PathBuf, String> {
         return Err("Application path must target an approved .exe file".to_string());
     }
     Ok(path.to_path_buf())
+}
+
+/// Validates a `launch_app` target: an absolute `.exe` path (optionally with safe
+/// direct arguments), a safe app deep-link URI (e.g. `discord://`, `steam://`), or
+/// a Windows Store `shell:AppsFolder\<AppId>` entry.
+pub fn validate_launch_target(raw: &str) -> Result<ValidatedLaunchTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_APP_PATH_LEN {
+        return Err(format!(
+            "Application path must be between 1 and {MAX_APP_PATH_LEN} characters"
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Application path must not contain control characters".to_string());
+    }
+
+    // 1. Windows Store / UWP AppsFolder AUMID: shell:AppsFolder\...
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("shell:appsfolder\\") {
+        let rest = &trimmed["shell:appsfolder\\".len()..];
+        if rest.is_empty()
+            || rest.contains("..")
+            || rest
+                .chars()
+                .any(|c| matches!(c, '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '`' | '$'))
+        {
+            return Err("Invalid shell:AppsFolder application ID".to_string());
+        }
+        return Ok(ValidatedLaunchTarget::Uri(trimmed.to_string()));
+    }
+
+    // 2. App deep-link URIs (e.g. discord://..., steam://..., spotify://..., ms-settings:...)
+    if !is_windows_drive_path(trimmed) && !trimmed.starts_with("\\\\") {
+        if let Some(colon_idx) = trimmed.find(':') {
+            let scheme = &trimmed[..colon_idx];
+            let rest = &trimmed[colon_idx + 1..];
+            let valid_scheme = !scheme.is_empty()
+                && scheme.as_bytes()[0].is_ascii_alphabetic()
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'.' || b == b'-');
+            if valid_scheme && !rest.is_empty() {
+                let scheme_lower = scheme.to_ascii_lowercase();
+                if BLOCKED_LAUNCH_SCHEMES.contains(&scheme_lower.as_str()) {
+                    return Err(format!(
+                        "URI scheme '{scheme_lower}:' is not allowed for security reasons"
+                    ));
+                }
+                if trimmed
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '"' || c == '\'')
+                {
+                    return Err(
+                        "Deep link URI must not contain whitespace or quotes".to_string()
+                    );
+                }
+                return Ok(ValidatedLaunchTarget::Uri(trimmed.to_string()));
+            }
+        }
+    }
+
+    // 3. Direct .exe path with optional arguments (no shell execution).
+    if let Ok(path) = validate_app_path(trimmed) {
+        return Ok(ValidatedLaunchTarget::Executable {
+            path,
+            args: Vec::new(),
+        });
+    }
+
+    // Support `.exe` followed by whitespace and direct argv arguments.
+    if let Some(pos) = lower.find(".exe ") {
+        let exe_part = &trimmed[..pos + 4];
+        let args_part = trimmed[pos + 4..].trim();
+        let path = validate_app_path(exe_part)?;
+        let args = if args_part.is_empty() {
+            Vec::new()
+        } else {
+            split_launch_args(args_part)?
+        };
+        return Ok(ValidatedLaunchTarget::Executable { path, args });
+    }
+
+    // Support quoted `.exe` path followed by optional arguments.
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        if let Some(close_idx) = after_open.find('"') {
+            let exe_part = &after_open[..close_idx];
+            let args_part = after_open[close_idx + 1..].trim();
+            let path = validate_app_path(exe_part)?;
+            let args = if args_part.is_empty() {
+                Vec::new()
+            } else {
+                split_launch_args(args_part)?
+            };
+            return Ok(ValidatedLaunchTarget::Executable { path, args });
+        }
+    }
+
+    // Fall back to validate_app_path so standard error messages stay consistent.
+    let path = validate_app_path(trimmed)?;
+    Ok(ValidatedLaunchTarget::Executable {
+        path,
+        args: Vec::new(),
+    })
 }
 
 pub fn validate_audio_path(raw: &str) -> Result<PathBuf, String> {
@@ -700,6 +878,10 @@ fn validate_leaf_action(
         ));
     }
 
+    let has_app_path = params
+        .app_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let has_obs_params = params.scene_name.is_some() || params.input_name.is_some();
     let has_audio_params =
         params.audio_path.is_some() || params.volume.is_some() || params.playback_mode.is_some();
@@ -717,7 +899,7 @@ fn validate_leaf_action(
             if params.url.is_some()
                 || params.control.is_some()
                 || params.shortcut.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_text_params
                 || has_audio_params
                 || has_obs_params
@@ -733,7 +915,7 @@ fn validate_leaf_action(
             };
             if params.control.is_some()
                 || params.shortcut.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_text_params
                 || has_audio_params
                 || has_obs_params
@@ -753,7 +935,7 @@ fn validate_leaf_action(
             if params.control.is_none()
                 || params.url.is_some()
                 || params.shortcut.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_text_params
                 || has_audio_params
                 || has_obs_params
@@ -776,7 +958,7 @@ fn validate_leaf_action(
             };
             if params.url.is_some()
                 || params.control.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_text_params
                 || has_audio_params
                 || has_obs_params
@@ -809,7 +991,7 @@ fn validate_leaf_action(
                     "Action '{context}' (launch_app) contains unsupported parameters"
                 ));
             }
-            validate_app_path(app_path)?;
+            validate_launch_target(app_path)?;
         }
         ActionType::TypeText | ActionType::TextSnippet => {
             if target != ActionTarget::WindowsHost {
@@ -825,7 +1007,7 @@ fn validate_leaf_action(
             if params.url.is_some()
                 || params.control.is_some()
                 || params.shortcut.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_audio_params
                 || has_obs_params
             {
@@ -849,7 +1031,7 @@ fn validate_leaf_action(
             if params.url.is_some()
                 || params.control.is_some()
                 || params.shortcut.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_text_params
                 || has_obs_params
             {
@@ -875,7 +1057,7 @@ fn validate_leaf_action(
             if params.url.is_some()
                 || params.control.is_some()
                 || params.shortcut.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_text_params
                 || has_audio_params
                 || has_obs_params
@@ -894,7 +1076,7 @@ fn validate_leaf_action(
             if params.url.is_some()
                 || params.control.is_some()
                 || params.shortcut.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_text_params
                 || has_audio_params
                 || has_obs_params
@@ -918,7 +1100,7 @@ fn validate_leaf_action(
             if params.url.is_some()
                 || params.control.is_some()
                 || params.shortcut.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_text_params
                 || has_audio_params
                 || params.input_name.is_some()
@@ -943,7 +1125,7 @@ fn validate_leaf_action(
             if params.url.is_some()
                 || params.control.is_some()
                 || params.shortcut.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_text_params
                 || has_audio_params
                 || params.scene_name.is_some()
@@ -978,7 +1160,7 @@ fn validate_leaf_action(
             if params.url.is_some()
                 || params.control.is_some()
                 || params.shortcut.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_text_params
                 || has_audio_params
                 || has_obs_params
@@ -1011,7 +1193,7 @@ fn validate_leaf_action(
             if params.url.is_some()
                 || params.control.is_some()
                 || params.shortcut.is_some()
-                || params.app_path.is_some()
+                || has_app_path
                 || has_text_params
                 || has_audio_params
                 || has_obs_params
@@ -1053,7 +1235,11 @@ pub fn validate_action(action: &ActionConfig) -> Result<(), String> {
             if action.parameters.url.is_some()
                 || action.parameters.control.is_some()
                 || action.parameters.shortcut.is_some()
-                || action.parameters.app_path.is_some()
+                || action
+                    .parameters
+                    .app_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
                 || action.parameters.text.is_some()
                 || action.parameters.press_enter.is_some()
                 || action.parameters.audio_path.is_some()
@@ -1143,7 +1329,11 @@ pub fn validate_action(action: &ActionConfig) -> Result<(), String> {
             if action.parameters.url.is_some()
                 || action.parameters.control.is_some()
                 || action.parameters.shortcut.is_some()
-                || action.parameters.app_path.is_some()
+                || action
+                    .parameters
+                    .app_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
                 || action.parameters.text.is_some()
                 || action.parameters.press_enter.is_some()
                 || action.parameters.audio_path.is_some()
@@ -1204,7 +1394,11 @@ pub fn validate_action(action: &ActionConfig) -> Result<(), String> {
             if action.parameters.url.is_some()
                 || action.parameters.control.is_some()
                 || action.parameters.shortcut.is_some()
-                || action.parameters.app_path.is_some()
+                || action
+                    .parameters
+                    .app_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
                 || action.parameters.text.is_some()
                 || action.parameters.press_enter.is_some()
                 || action.parameters.audio_path.is_some()
@@ -1247,7 +1441,11 @@ pub fn validate_action(action: &ActionConfig) -> Result<(), String> {
             if action.parameters.url.is_some()
                 || action.parameters.control.is_some()
                 || action.parameters.shortcut.is_some()
-                || action.parameters.app_path.is_some()
+                || action
+                    .parameters
+                    .app_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
                 || action.parameters.text.is_some()
                 || action.parameters.press_enter.is_some()
                 || action.parameters.audio_path.is_some()
@@ -2283,6 +2481,37 @@ mod tests {
         assert!(validate_app_path(r"C:\Windows\..\Windows\System32\calc.exe").is_err());
         assert!(validate_app_path(r"C:\Scripts\run.bat").is_err());
         assert!(validate_app_path(r#""C:\Windows\System32\notepad.exe""#).is_err());
+
+        // Extended launch_app targets: deep links, shell:AppsFolder, and .exe with args up to 1024 chars.
+        assert!(validate_launch_target("discord://-/channels/@me").is_ok());
+        assert!(validate_launch_target("steam://rungameid/730").is_ok());
+        assert!(validate_launch_target("  spotify://  ").is_ok());
+        assert!(validate_launch_target(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App").is_ok());
+        assert!(validate_launch_target(r"C:\Program Files\Discord\Update.exe --processStart Discord.exe").is_ok());
+        let long_uri = format!("discord://{}", "a".repeat(900));
+        assert!(long_uri.len() <= MAX_APP_PATH_LEN);
+        assert!(validate_launch_target(&long_uri).is_ok());
+        let too_long_uri = format!("discord://{}", "a".repeat(1030));
+        assert!(validate_launch_target(&too_long_uri).is_err());
+        assert!(validate_launch_target("javascript:alert(1)").is_err());
+        assert!(validate_launch_target("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_launch_target("cmd:/c whoami").is_err());
+        assert!(validate_launch_target("powershell:-Command calc").is_err());
+        assert!(validate_launch_target(r"C:\Windows\System32\notepad.exe & calc").is_err());
+
+        // Empty app_path on non-launch_app actions must not trigger validation errors.
+        let ping_with_empty_app = ActionConfig {
+            id: "act-ping-empty-app".to_string(),
+            name: "Ping".to_string(),
+            target: ActionTarget::WindowsHost,
+            enabled: true,
+            action_type: ActionType::HostPing,
+            parameters: ActionParameters {
+                app_path: Some("   ".to_string()),
+                ..Default::default()
+            },
+        };
+        assert!(validate_action(&ping_with_empty_app).is_ok());
 
         assert!(validate_text_snippet("Hello\nWorld\t123").is_ok());
         assert!(validate_text_snippet("").is_err());

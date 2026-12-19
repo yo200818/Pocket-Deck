@@ -5,6 +5,7 @@ import {
   type ActionRequestPayload,
   type ActionResultPayload,
   type ActiveAppThemePayload,
+  type AudioDataFlow,
   type AudioMixerStatePayload,
   type ButtonStateEntry,
   type ButtonStatePayload,
@@ -995,6 +996,32 @@ export function useDeckSocket() {
     [sendEnvelope],
   );
 
+  const setDefaultAudioDevice = useCallback(
+    (deviceId: string, dataFlow: AudioDataFlow) => {
+      setAudioMixerState((prev) => {
+        if (!prev) return prev;
+        if (dataFlow === "capture") {
+          return {
+            ...prev,
+            inputDevices: (prev.inputDevices ?? []).map((d) => ({
+              ...d,
+              isDefault: d.id === deviceId,
+            })),
+          };
+        }
+        return {
+          ...prev,
+          outputDevices: (prev.outputDevices ?? []).map((d) => ({
+            ...d,
+            isDefault: d.id === deviceId,
+          })),
+        };
+      });
+      return sendEnvelope("SET_DEFAULT_AUDIO_DEVICE", { deviceId, dataFlow });
+    },
+    [sendEnvelope],
+  );
+
   const sendMediaControl = useCallback(
     (command: MediaControlCommand) => sendEnvelope("MEDIA_CONTROL", { command }),
     [sendEnvelope],
@@ -1033,6 +1060,7 @@ export function useDeckSocket() {
     setAppVolume,
     setAppMute,
     setMasterVolume,
+    setDefaultAudioDevice,
     sendMediaControl,
     reconnectNow,
   };
