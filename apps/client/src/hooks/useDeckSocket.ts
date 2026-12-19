@@ -270,8 +270,10 @@ export function useDeckSocket() {
   const [buttonStates, setButtonStates] = useState<
     Record<string, ButtonStateEntry>
   >({});
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
 
   const hostRef = useRef<string | null>(initialHost);
+  const lastPingSentAtRef = useRef<number | null>(null);
   const authRef = useRef<StoredDeviceAuth | null>(initialAuth);
   const pendingPinRef = useRef<{ pin: string; deviceName: string } | null>(
     initialUrlPin
@@ -348,6 +350,15 @@ export function useDeckSocket() {
     },
     [sendEnvelope],
   );
+
+  const measureLatency = useCallback(() => {
+    const ws = socketRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !pairedOnSocketRef.current) {
+      return;
+    }
+    lastPingSentAtRef.current = performance.now();
+    sendEnvelope("PING", { timestamp: Date.now() });
+  }, [sendEnvelope]);
 
   const sendPairHandshake = useCallback(() => {
     if (pendingPinRef.current) {
@@ -473,6 +484,8 @@ export function useDeckSocket() {
               setPairingError(null);
               setLastEvent("Paired · syncing deck...");
               sendSyncCheck(configRef.current === null);
+              lastPingSentAtRef.current = performance.now();
+              sendEnvelope("PING", { timestamp: Date.now() });
             } else {
               const reason = res?.message ?? "Pairing failed";
               serverPairingErrorRef.current = reason;
@@ -557,6 +570,14 @@ export function useDeckSocket() {
             break;
           }
           case "PONG": {
+            if (lastPingSentAtRef.current !== null) {
+              const rtt = Math.max(
+                1,
+                Math.round(performance.now() - lastPingSentAtRef.current),
+              );
+              lastPingSentAtRef.current = null;
+              setLatencyMs(rtt);
+            }
             setLastEvent(`Host alive (r${parsed.revision})`);
             break;
           }
@@ -636,6 +657,7 @@ export function useDeckSocket() {
       if (unmountedRef.current) return;
 
       setConnectionState("disconnected");
+      setLatencyMs(null);
       const closeDetail = formatCloseEvent(event, wsUrl);
       setLastEvent(`${closeDetail} · retrying…`);
       if (!wasPaired && !serverPairingErrorRef.current) {
@@ -723,6 +745,7 @@ export function useDeckSocket() {
         socketRef.current?.readyState === WebSocket.OPEN &&
         pairedOnSocketRef.current
       ) {
+        lastPingSentAtRef.current = performance.now();
         sendEnvelope("PING", { timestamp: Date.now() });
       }
     }, HEARTBEAT_INTERVAL_MS);
@@ -862,6 +885,16 @@ export function useDeckSocket() {
     [sendEnvelope],
   );
 
+  const requestFullSnapshot = useCallback(
+    () => sendSyncCheck(true),
+    [sendSyncCheck],
+  );
+
+  const reconnectNow = useCallback(() => {
+    attemptRef.current = 0;
+    connect();
+  }, [connect]);
+
   return {
     isNativeShell: nativeShell,
     hostAddress,
@@ -872,6 +905,7 @@ export function useDeckSocket() {
     config,
     revision,
     lastEvent,
+    latencyMs,
     buttonFeedback,
     hostMicMuted,
     obsState,
@@ -880,10 +914,8 @@ export function useDeckSocket() {
     switchHostConnection,
     unpairLocalDevice,
     triggerAction,
-    requestFullSnapshot: () => sendSyncCheck(true),
-    reconnectNow: () => {
-      attemptRef.current = 0;
-      connect();
-    },
+    measureLatency,
+    requestFullSnapshot,
+    reconnectNow,
   };
 }

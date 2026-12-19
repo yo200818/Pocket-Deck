@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -13,6 +14,7 @@ import {
   SYSTEM_CONTROL_OPTIONS,
   type ActionConfig,
   type ButtonItem,
+  type ButtonStateEntry,
   type ButtonVisualState,
   type ObsLiveState,
 } from "@pocketdeck/protocol";
@@ -38,10 +40,92 @@ interface AndroidUpdateEvent {
 interface AndroidBridge {
   triggerHaptic?: (ms?: number) => void;
   getAppVersion?: () => string;
+  setFullscreen?: (enabled: boolean) => boolean;
+  setKeepScreenOn?: (enabled: boolean) => boolean;
   canInstallPackages?: () => boolean;
   openInstallPermissionSettings?: () => void;
   downloadAndInstallUpdate?: (url: string, version: string) => void;
   installDownloadedUpdate?: () => boolean;
+}
+
+type MobileGridPresetId = "3x5" | "3x4" | "4x6";
+
+const MOBILE_GRID_PRESETS: Record<
+  MobileGridPresetId,
+  {
+    id: MobileGridPresetId;
+    label: string;
+    subtitle: string;
+    portraitCols: number;
+    portraitRows: number;
+    landscapeCols: number;
+    landscapeRows: number;
+  }
+> = {
+  "3x5": {
+    id: "3x5",
+    label: "3×5 (Standard)",
+    subtitle: "3×5 portrait · 5×3 landscape",
+    portraitCols: 3,
+    portraitRows: 5,
+    landscapeCols: 5,
+    landscapeRows: 3,
+  },
+  "3x4": {
+    id: "3x4",
+    label: "3×4 (Large Keys)",
+    subtitle: "3×4 portrait · 4×3 landscape",
+    portraitCols: 3,
+    portraitRows: 4,
+    landscapeCols: 4,
+    landscapeRows: 3,
+  },
+  "4x6": {
+    id: "4x6",
+    label: "4×6 (Compact)",
+    subtitle: "4×6 portrait · 6×4 landscape",
+    portraitCols: 4,
+    portraitRows: 6,
+    landscapeCols: 6,
+    landscapeRows: 4,
+  },
+};
+
+const GRID_PRESET_STORAGE_KEY = "pocketdeck:grid_preset:v1";
+const HAPTICS_STORAGE_KEY = "pocketdeck:haptics_enabled:v1";
+
+function loadGridPreset(): MobileGridPresetId {
+  try {
+    const raw = window.localStorage.getItem(GRID_PRESET_STORAGE_KEY);
+    if (raw === "3x5" || raw === "3x4" || raw === "4x6") return raw;
+  } catch {
+    // Ignore storage read errors.
+  }
+  return "3x5";
+}
+
+function persistGridPreset(preset: MobileGridPresetId): void {
+  try {
+    window.localStorage.setItem(GRID_PRESET_STORAGE_KEY, preset);
+  } catch {
+    // Ignore storage write errors.
+  }
+}
+
+function loadHapticsEnabled(): boolean {
+  try {
+    return window.localStorage.getItem(HAPTICS_STORAGE_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function persistHapticsEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(HAPTICS_STORAGE_KEY, enabled ? "true" : "false");
+  } catch {
+    // Ignore storage write errors.
+  }
 }
 
 interface AndroidUpdateManifest {
@@ -217,7 +301,7 @@ function formatActionTargetSummary(action?: ActionConfig): string {
 function HeaderIcon({
   kind,
 }: {
-  kind: "sun" | "sun-dim" | "max" | "min" | "wifi-off" | "update";
+  kind: "sun" | "sun-dim" | "max" | "min" | "wifi-off" | "update" | "settings" | "close";
 }) {
   return (
     <svg
@@ -229,6 +313,18 @@ function HeaderIcon({
       strokeLinejoin="round"
       aria-hidden="true"
     >
+      {kind === "settings" && (
+        <>
+          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+          <circle cx="12" cy="12" r="3" />
+        </>
+      )}
+      {kind === "close" && (
+        <>
+          <path d="M18 6 6 18" />
+          <path d="m6 6 12 12" />
+        </>
+      )}
       {kind === "update" && (
         <>
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -342,7 +438,185 @@ function resolveObsTileState(
 interface PeekState {
   button: ButtonItem;
   action?: ActionConfig;
+  secondaryAction?: ActionConfig;
 }
+
+interface DeckTileProps {
+  button: ButtonItem;
+  action: ActionConfig | undefined;
+  index: number;
+  serverEntry: ButtonStateEntry | undefined;
+  obsState: ObsLiveState | null;
+  toggleState: ToggleVisualState;
+  visualStatus: "pending" | "succeeded" | "failed" | "rejected" | undefined;
+  isFlashing: boolean;
+  connectionConnected: boolean;
+  onTilePointerDown: (
+    button: ButtonItem,
+    clientX: number,
+    clientY: number,
+    disabled: boolean,
+  ) => void;
+  onTilePointerMove: (clientX: number, clientY: number) => void;
+  onTilePointerUp: (button: ButtonItem, disabled: boolean) => void;
+  onTilePointerCancel: () => void;
+  onTileKeyboardClick: (button: ButtonItem) => void;
+}
+
+const DeckTile = memo(function DeckTile({
+  button,
+  action,
+  index,
+  serverEntry,
+  obsState,
+  toggleState,
+  visualStatus,
+  isFlashing,
+  connectionConnected,
+  onTilePointerDown,
+  onTilePointerMove,
+  onTilePointerUp,
+  onTilePointerCancel,
+  onTileKeyboardClick,
+}: DeckTileProps) {
+  const isLocalFolder = action?.type === "folder";
+  const disabled = isLocalFolder
+    ? !action?.enabled
+    : !connectionConnected || !action || !action.enabled;
+
+  const ctrlKind = getStatefulControlKind(action);
+  const obsTileState = resolveObsTileState(
+    action,
+    serverEntry?.state,
+    obsState,
+  );
+  const toggleStatesList =
+    action?.type === "toggle" ? (action.parameters.states ?? []) : [];
+  const isToggleAction = toggleStatesList.length >= 2;
+  const toggleIndex = isToggleAction
+    ? (serverEntry?.toggle_index ?? 0) % toggleStatesList.length
+    : 0;
+  const activeToggleItem = isToggleAction
+    ? toggleStatesList[toggleIndex]
+    : undefined;
+  const isSoundPlaying = Boolean(serverEntry?.playing);
+  const isStateful = ctrlKind !== null || obsTileState !== null || isToggleAction;
+
+  let stateClass = "";
+  if (visualStatus === "failed" || visualStatus === "rejected") {
+    stateClass = " is-muted";
+  } else if (obsTileState !== null) {
+    if (obsTileState === "live") {
+      stateClass = " is-live";
+    } else if (obsTileState === "muted") {
+      stateClass = " is-muted";
+    } else if (obsTileState === "active") {
+      stateClass = " is-on";
+    }
+    if (isFlashing) {
+      stateClass += " flash";
+    }
+  } else if (isToggleAction) {
+    if (toggleIndex > 0) {
+      stateClass = " is-on";
+    }
+    if (isFlashing) {
+      stateClass += " flash";
+    }
+  } else if (isStateful) {
+    if (toggleState === "muted") {
+      stateClass = " is-muted";
+    } else if (toggleState === "on") {
+      stateClass = " is-on";
+    }
+    if (isFlashing) {
+      stateClass += " flash";
+    }
+  } else {
+    if (isFlashing) {
+      stateClass = " flash";
+    } else if (visualStatus === "succeeded") {
+      stateClass = " is-succeeded";
+    }
+  }
+  if (isSoundPlaying) {
+    stateClass += " is-playing";
+  }
+
+  const effectiveIcon = activeToggleItem?.icon || button.icon;
+  const effectiveColor = activeToggleItem?.color || button.color || "#8e8e93";
+
+  const cls = `key${stateClass}`;
+  const keyStyle = {
+    "--i": index,
+    "--c": effectiveColor,
+    ...(obsTileState === "live"
+      ? { "--dot": "#ff453a" }
+      : isSoundPlaying || (isStateful && effectiveColor)
+        ? { "--dot": effectiveColor }
+        : {}),
+  } as CSSProperties;
+
+  const showStatusDot =
+    obsTileState === "live" ||
+    obsTileState === "active" ||
+    isSoundPlaying ||
+    (ctrlKind !== null && toggleState === "on");
+
+  const baseLabel =
+    ctrlKind === "mic_mute" && toggleState === "muted"
+      ? "Mic Muted"
+      : ctrlKind === "mute_toggle" && toggleState === "muted"
+        ? "Muted"
+        : action?.type === "obs_toggle_mute" && obsTileState === "muted"
+          ? `${button.label} (Muted)`
+          : button.label;
+  const displayLabel = activeToggleItem?.label || baseLabel;
+
+  return (
+    <button
+      type="button"
+      className={cls}
+      style={keyStyle}
+      aria-pressed={
+        obsTileState !== null
+          ? obsTileState !== "idle"
+          : isToggleAction
+            ? toggleIndex > 0
+            : isStateful
+              ? toggleState !== "off"
+              : undefined
+      }
+      disabled={
+        isLocalFolder
+          ? !action?.enabled
+          : connectionConnected && (!action || !action.enabled)
+      }
+      aria-disabled={disabled}
+      title={displayLabel}
+      onContextMenu={(e) => e.preventDefault()}
+      onPointerDown={(e) => {
+        if (e.button !== 0 && e.pointerType === "mouse") {
+          return;
+        }
+        onTilePointerDown(button, e.clientX, e.clientY, disabled);
+      }}
+      onPointerMove={(e) => onTilePointerMove(e.clientX, e.clientY)}
+      onPointerUp={() => onTilePointerUp(button, disabled)}
+      onPointerCancel={() => onTilePointerCancel()}
+      onClick={() => onTileKeyboardClick(button)}
+    >
+      {showStatusDot && <span className="key-dot" aria-hidden="true" />}
+      {isToggleAction && (
+        <span className="key-toggle-pill" aria-hidden="true">
+          {toggleIndex + 1}/{toggleStatesList.length}
+        </span>
+      )}
+      <DeckIcon name={effectiveIcon} size={32} />
+      <span className="label">{displayLabel}</span>
+    </button>
+  );
+});
 
 export function App() {
   const {
@@ -351,15 +625,19 @@ export function App() {
     connectionState,
     pairingState,
     pairingError,
+    pairedDeviceName,
     config,
     lastEvent,
+    latencyMs,
     buttonFeedback,
     hostMicMuted,
     obsState,
     buttonStates,
     submitPinPairing,
     switchHostConnection,
+    unpairLocalDevice,
     triggerAction,
+    measureLatency,
     reconnectNow,
   } = useDeckSocket();
 
@@ -380,6 +658,9 @@ export function App() {
   );
   const [isPortrait, setIsPortrait] = useState<boolean>(getIsPortrait);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [gridPreset, setGridPreset] = useState<MobileGridPresetId>(loadGridPreset);
+  const [hapticsEnabled, setHapticsEnabled] = useState<boolean>(loadHapticsEnabled);
   const [peekTarget, setPeekTarget] = useState<PeekState | null>(null);
   const [toggleStates, setToggleStates] = useState<
     Record<string, ToggleVisualState>
@@ -390,13 +671,21 @@ export function App() {
   const appVersion = useMemo(() => {
     if (isAndroidNative && window.PocketDeckAndroid?.getAppVersion) {
       try {
-        return window.PocketDeckAndroid.getAppVersion() || "1.1.0";
+        return window.PocketDeckAndroid.getAppVersion() || "1.1.1";
       } catch {
-        return "1.1.0";
+        return "1.1.1";
       }
     }
-    return "1.1.0";
+    return "1.1.1";
   }, [isAndroidNative]);
+
+  const fireHaptic = useCallback(
+    (ms = 10) => {
+      if (!hapticsEnabled) return;
+      triggerHaptic(ms);
+    },
+    [hapticsEnabled],
+  );
 
   const [updateState, setUpdateState] = useState<{
     checking: boolean;
@@ -561,10 +850,16 @@ export function App() {
   const longPressTimerRef = useRef<number | null>(null);
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const longPressConsumedRef = useRef<boolean>(false);
+  const pointerMovedRef = useRef<boolean>(false);
+  const pointerHandledClickRef = useRef<boolean>(false);
+  const pointerDownHapticFiredRef = useRef<boolean>(false);
   const lastProcessedFeedbackRef = useRef<Record<string, number>>({});
   const flashTimerRef = useRef<number | null>(null);
 
-  const fullscreenSupported = useMemo(() => canUseFullscreen(), []);
+  const fullscreenSupported = useMemo(
+    () => isAndroidNative || canUseFullscreen(),
+    [isAndroidNative],
+  );
 
   useEffect(() => {
     if (hostAddress && !hostInput) {
@@ -573,11 +868,16 @@ export function App() {
   }, [hostAddress, hostInput]);
 
   useEffect(() => {
+    const now = Date.now();
+    const hasRecentFeedback = Object.values(buttonFeedback).some(
+      (fb) => fb.status === "pending" || now - fb.updatedAt < 4000,
+    );
+    if (!hasRecentFeedback) return;
     const timer = window.setInterval(() => {
       setFeedbackTick(Date.now());
     }, 350);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [buttonFeedback]);
 
   useEffect(() => {
     const updateOrientation = () => {
@@ -686,50 +986,40 @@ export function App() {
     };
   }, [activeFolder, activePage]);
 
+  const presetMeta = MOBILE_GRID_PRESETS[gridPreset];
+
   const shouldTranspose = useMemo(() => {
     if (!activeSurface) return false;
     const { columns, rows } = activeSurface.grid;
     if (columns === rows) return false;
-    return (isPortrait && columns > rows) || (!isPortrait && rows > columns);
-  }, [activeSurface, isPortrait]);
-
-  const shouldReflowLandscape = useMemo(() => {
-    if (!activeSurface || isPortrait) return false;
-    return activeSurface.grid.rows > 2;
-  }, [activeSurface, isPortrait]);
+    if (isPortrait) {
+      return (
+        columns > rows &&
+        columns <= presetMeta.portraitRows &&
+        rows <= presetMeta.portraitCols
+      );
+    }
+    return (
+      rows > columns &&
+      rows <= presetMeta.landscapeCols &&
+      columns <= presetMeta.landscapeRows
+    );
+  }, [activeSurface, isPortrait, presetMeta]);
 
   const gridDimensions = useMemo(() => {
-    if (!activeSurface) {
-      return {
-        landscapeCols: 5,
-        landscapeRows: 2,
-        portraitCols: 3,
-        portraitRows: 3,
-        effectiveCols: 3,
-        effectiveRows: 3,
-      };
-    }
-    const { columns, rows } = activeSurface.grid;
-    const portraitCols = Math.min(columns, rows);
-    const portraitRows = Math.max(columns, rows);
+    const portraitCols = presetMeta.portraitCols;
+    let portraitRows = presetMeta.portraitRows;
+    const landscapeCols = presetMeta.landscapeCols;
+    let landscapeRows = presetMeta.landscapeRows;
 
-    let landscapeCols = Math.max(columns, rows);
-    let landscapeRows = Math.min(columns, rows);
-    if (rows > 2) {
-      const folderButtons = activeSurface.isFolder
-        ? activeSurface.buttons.filter((b) => !(b.row === 0 && b.col === 0))
-        : activeSurface.buttons;
-      const count = folderButtons.length + (activeSurface.isFolder ? 1 : 0);
-      if (count <= 4) {
-        landscapeCols = Math.max(4, count);
-        landscapeRows = 1;
-      } else if (count <= 10) {
-        landscapeCols = 5;
-        landscapeRows = 2;
-      } else {
-        landscapeCols = Math.ceil(count / 2);
-        landscapeRows = 2;
-      }
+    if (activeSurface) {
+      const btnCount =
+        (activeSurface.isFolder
+          ? activeSurface.buttons.filter((b) => !(b.row === 0 && b.col === 0))
+              .length + 1
+          : activeSurface.buttons.length);
+      portraitRows = Math.max(portraitRows, Math.ceil(btnCount / portraitCols));
+      landscapeRows = Math.max(landscapeRows, Math.ceil(btnCount / landscapeCols));
     }
 
     return {
@@ -740,10 +1030,12 @@ export function App() {
       effectiveCols: isPortrait ? portraitCols : landscapeCols,
       effectiveRows: isPortrait ? portraitRows : landscapeRows,
     };
-  }, [activeSurface, isPortrait]);
+  }, [activeSurface, isPortrait, presetMeta]);
 
   const gridSlots = useMemo(() => {
     if (!activeSurface) return [];
+    const cols = gridDimensions.effectiveCols;
+    const rows = gridDimensions.effectiveRows;
     const slots: Array<{
       row: number;
       col: number;
@@ -761,61 +1053,53 @@ export function App() {
       action_id: null,
     });
 
-    if (shouldReflowLandscape) {
-      const eligible = activeSurface.isFolder
-        ? activeSurface.buttons.filter((b) => !(b.row === 0 && b.col === 0))
-        : activeSurface.buttons;
-      const sorted = [...eligible].sort(
-        (a, b) => a.row - b.row || a.col - b.col,
+    const cellGrid: Array<Array<{ button: ButtonItem | null; isFolderBack?: boolean }>> =
+      Array.from({ length: rows }, () =>
+        Array.from({ length: cols }, () => ({ button: null })),
       );
-      let idx = 0;
-      for (let row = 0; row < gridDimensions.effectiveRows; row += 1) {
-        for (let col = 0; col < gridDimensions.effectiveCols; col += 1) {
-          if (activeSurface.isFolder && row === 0 && col === 0) {
-            slots.push({
-              row,
-              col,
-              button: makeBackButton(),
-              isFolderBack: true,
-            });
-          } else {
-            slots.push({
-              row,
-              col,
-              button: sorted[idx] ?? null,
-            });
-            idx += 1;
-          }
-        }
-      }
-      return slots;
+
+    if (activeSurface.isFolder && rows > 0 && cols > 0) {
+      cellGrid[0][0] = { button: makeBackButton(), isFolderBack: true };
     }
 
-    const byVisualCell = new Map<string, ButtonItem>();
+    const overflow: ButtonItem[] = [];
     for (const btn of activeSurface.buttons) {
       if (activeSurface.isFolder && btn.row === 0 && btn.col === 0) {
         continue;
       }
       const vRow = shouldTranspose ? btn.col : btn.row;
       const vCol = shouldTranspose ? btn.row : btn.col;
-      byVisualCell.set(`${vRow}:${vCol}`, btn);
+      if (
+        vRow >= 0 &&
+        vRow < rows &&
+        vCol >= 0 &&
+        vCol < cols &&
+        cellGrid[vRow][vCol].button === null
+      ) {
+        cellGrid[vRow][vCol] = { button: btn };
+      } else {
+        overflow.push(btn);
+      }
     }
-    for (let row = 0; row < gridDimensions.effectiveRows; row += 1) {
-      for (let col = 0; col < gridDimensions.effectiveCols; col += 1) {
-        if (activeSurface.isFolder && row === 0 && col === 0) {
-          slots.push({
-            row,
-            col,
-            button: makeBackButton(),
-            isFolderBack: true,
-          });
-        } else {
-          slots.push({
-            row,
-            col,
-            button: byVisualCell.get(`${row}:${col}`) ?? null,
-          });
+
+    let overflowIdx = 0;
+    for (let r = 0; r < rows && overflowIdx < overflow.length; r += 1) {
+      for (let c = 0; c < cols && overflowIdx < overflow.length; c += 1) {
+        if (cellGrid[r][c].button === null) {
+          cellGrid[r][c] = { button: overflow[overflowIdx] };
+          overflowIdx += 1;
         }
+      }
+    }
+
+    for (let row = 0; row < rows; row += 1) {
+      for (let col = 0; col < cols; col += 1) {
+        slots.push({
+          row,
+          col,
+          button: cellGrid[row][col].button,
+          isFolderBack: cellGrid[row][col].isFolderBack,
+        });
       }
     }
     return slots;
@@ -823,7 +1107,6 @@ export function App() {
     activeSurface,
     gridDimensions.effectiveCols,
     gridDimensions.effectiveRows,
-    shouldReflowLandscape,
     shouldTranspose,
   ]);
 
@@ -966,7 +1249,7 @@ export function App() {
 
   const popFolder = useCallback(() => {
     if (!activePage) return;
-    triggerHaptic(8);
+    fireHaptic(8);
     wakeLock.ensureFromGesture();
     setDir(-1);
     setEnterKey((k) => k + 1);
@@ -978,7 +1261,7 @@ export function App() {
         [activePage.id]: current.slice(0, -1),
       };
     });
-  }, [activePage, wakeLock]);
+  }, [activePage, fireHaptic, wakeLock]);
 
   const pushFolder = useCallback(
     (folderActionId: string) => {
@@ -997,8 +1280,10 @@ export function App() {
   );
 
   const handleTileExecute = useCallback(
-    (button: ButtonItem) => {
-      triggerHaptic(10);
+    (button: ButtonItem, skipHaptic = false) => {
+      if (!skipHaptic) {
+        fireHaptic(10);
+      }
       wakeLock.ensureFromGesture();
       const action = button.action_id
         ? actionsById.get(button.action_id)
@@ -1023,85 +1308,170 @@ export function App() {
       if (!button.action_id) return;
       triggerAction(button.id, button.action_id);
     },
-    [actionsById, connectionState, pushFolder, reconnectNow, triggerAction, wakeLock],
+    [
+      actionsById,
+      connectionState,
+      fireHaptic,
+      pushFolder,
+      reconnectNow,
+      triggerAction,
+      wakeLock,
+    ],
   );
 
-  const beginSwipe = (x: number, y: number) => {
+  const beginSwipe = useCallback((x: number, y: number) => {
     swipeStartRef.current = { x, y };
     swipeConsumedRef.current = false;
-  };
+  }, []);
 
-  const finishSwipe = (x: number, y: number) => {
-    const start = swipeStartRef.current;
-    swipeStartRef.current = null;
-    if (!start) return;
-    const dx = x - start.x;
-    const dy = y - start.y;
-    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-      if (activeFolderChain.length > 0 && dx > 0) {
-        swipeConsumedRef.current = true;
-        popFolder();
-        return;
-      }
-      if (activeFolderChain.length === 0 && activeProfile && activeProfile.pages.length > 1) {
-        swipeConsumedRef.current = true;
-        triggerHaptic(6);
-        const d = dx < 0 ? 1 : -1;
-        setPage(activePageIndex + d, d);
-      }
-    }
-  };
-
-  const startKeyLongPress = (
-    button: ButtonItem,
-    clientX: number,
-    clientY: number,
-  ) => {
-    clearLongPressTimer();
-    longPressConsumedRef.current = false;
-    longPressOriginRef.current = { x: clientX, y: clientY };
-    longPressTimerRef.current = window.setTimeout(() => {
-      longPressConsumedRef.current = true;
-      longPressTimerRef.current = null;
-      triggerHaptic(18);
-      const secondaryAction = button.secondary_action_id
-        ? actionsById.get(button.secondary_action_id)
-        : undefined;
-      if (button.secondary_action_id && secondaryAction?.enabled) {
-        if (secondaryAction.type === "folder") {
-          pushFolder(secondaryAction.id);
+  const finishSwipe = useCallback(
+    (x: number, y: number) => {
+      const start = swipeStartRef.current;
+      swipeStartRef.current = null;
+      if (!start) return;
+      const dx = x - start.x;
+      const dy = y - start.y;
+      if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+        if (activeFolderChain.length > 0 && dx > 0) {
+          swipeConsumedRef.current = true;
+          popFolder();
           return;
         }
-        setMomentaryFlashId(button.id);
-        if (flashTimerRef.current !== null) {
-          window.clearTimeout(flashTimerRef.current);
+        if (
+          activeFolderChain.length === 0 &&
+          activeProfile &&
+          activeProfile.pages.length > 1
+        ) {
+          swipeConsumedRef.current = true;
+          fireHaptic(6);
+          const d = dx < 0 ? 1 : -1;
+          setPage(activePageIndex + d, d);
         }
-        flashTimerRef.current = window.setTimeout(() => {
-          setMomentaryFlashId((cur) => (cur === button.id ? null : cur));
-        }, 220);
-        if (connectionState === "connected") {
-          triggerAction(button.id, secondaryAction.id);
-        } else {
-          reconnectNow();
+      }
+    },
+    [activeFolderChain.length, activePageIndex, activeProfile, fireHaptic, popFolder, setPage],
+  );
+
+  const handleTilePointerDown = useCallback(
+    (button: ButtonItem, clientX: number, clientY: number, disabled: boolean) => {
+      clearLongPressTimer();
+      longPressConsumedRef.current = false;
+      pointerMovedRef.current = false;
+      pointerHandledClickRef.current = false;
+      pointerDownHapticFiredRef.current = false;
+      longPressOriginRef.current = { x: clientX, y: clientY };
+      if (!disabled) {
+        fireHaptic(8);
+        pointerDownHapticFiredRef.current = true;
+      }
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressConsumedRef.current = true;
+        longPressTimerRef.current = null;
+        fireHaptic(18);
+        const secondaryAction = button.secondary_action_id
+          ? actionsById.get(button.secondary_action_id)
+          : undefined;
+        if (button.secondary_action_id && secondaryAction?.enabled) {
+          if (secondaryAction.type === "folder") {
+            pushFolder(secondaryAction.id);
+            return;
+          }
+          setMomentaryFlashId(button.id);
+          if (flashTimerRef.current !== null) {
+            window.clearTimeout(flashTimerRef.current);
+          }
+          flashTimerRef.current = window.setTimeout(() => {
+            setMomentaryFlashId((cur) => (cur === button.id ? null : cur));
+          }, 220);
+          if (connectionState === "connected") {
+            triggerAction(button.id, secondaryAction.id);
+          } else {
+            reconnectNow();
+          }
+          return;
         }
+        const action = button.action_id
+          ? actionsById.get(button.action_id)
+          : undefined;
+        setPeekTarget({ button, action, secondaryAction });
+      }, 500);
+    },
+    [
+      actionsById,
+      clearLongPressTimer,
+      connectionState,
+      fireHaptic,
+      pushFolder,
+      reconnectNow,
+      triggerAction,
+    ],
+  );
+
+  const handleTilePointerMove = useCallback(
+    (clientX: number, clientY: number) => {
+      const origin = longPressOriginRef.current;
+      if (!origin) return;
+      if (Math.hypot(clientX - origin.x, clientY - origin.y) > 12) {
+        pointerMovedRef.current = true;
+        clearLongPressTimer();
+      }
+    },
+    [clearLongPressTimer],
+  );
+
+  const handleTilePointerUp = useCallback(
+    (button: ButtonItem, disabled: boolean) => {
+      clearLongPressTimer();
+      pointerHandledClickRef.current = true;
+      if (
+        disabled ||
+        pointerMovedRef.current ||
+        longPressConsumedRef.current ||
+        swipeConsumedRef.current
+      ) {
+        longPressConsumedRef.current = false;
+        swipeConsumedRef.current = false;
+        pointerMovedRef.current = false;
         return;
       }
-      const action = button.action_id
-        ? actionsById.get(button.action_id)
-        : undefined;
-      setPeekTarget({ button, action });
-    }, 500);
-  };
+      handleTileExecute(button, pointerDownHapticFiredRef.current);
+    },
+    [clearLongPressTimer, handleTileExecute],
+  );
 
-  const checkKeyMoveCancel = (clientX: number, clientY: number) => {
-    const origin = longPressOriginRef.current;
-    if (!origin) return;
-    if (Math.hypot(clientX - origin.x, clientY - origin.y) > 10) {
-      clearLongPressTimer();
-    }
-  };
+  const handleTilePointerCancel = useCallback(() => {
+    clearLongPressTimer();
+    pointerMovedRef.current = false;
+    longPressConsumedRef.current = false;
+    pointerDownHapticFiredRef.current = false;
+  }, [clearLongPressTimer]);
+
+  const handleTileKeyboardClick = useCallback(
+    (button: ButtonItem) => {
+      if (pointerHandledClickRef.current) {
+        pointerHandledClickRef.current = false;
+        return;
+      }
+      if (longPressConsumedRef.current) {
+        longPressConsumedRef.current = false;
+        return;
+      }
+      if (swipeConsumedRef.current) {
+        swipeConsumedRef.current = false;
+        return;
+      }
+      handleTileExecute(button);
+    },
+    [handleTileExecute],
+  );
 
   const handleToggleFullscreen = async () => {
+    if (isAndroidNative && window.PocketDeckAndroid?.setFullscreen) {
+      const next = !isFullscreen;
+      window.PocketDeckAndroid.setFullscreen(next);
+      setIsFullscreen(next);
+      return;
+    }
     const doc = document as Document & {
       webkitFullscreenElement?: Element;
       webkitExitFullscreen?: () => Promise<void> | void;
@@ -1166,15 +1536,16 @@ export function App() {
   };
 
   const showInstallHint = !isStandaloneDisplay() && !isNativeShell;
-  const headerTitle =
-    pairingState === "paired"
+  const headerTitle = settingsOpen
+    ? "Settings"
+    : pairingState === "paired"
       ? (activeFolder?.label ??
           activePage?.name ??
           activeProfile?.name ??
           "PocketDeck")
       : "PocketDeck";
   const headerSubtitle =
-    pairingState === "paired" && activeProfile
+    !settingsOpen && pairingState === "paired" && activeProfile
       ? activeFolder && activePage
         ? `${activeProfile.name} · ${activePage.name}`
         : activeProfile.name
@@ -1279,7 +1650,7 @@ export function App() {
           </>
         )}
 
-        {isAndroidNative && (
+        {isAndroidNative && !settingsOpen && (
           <button
             type="button"
             className="ctl"
@@ -1291,6 +1662,25 @@ export function App() {
             <HeaderIcon kind="update" />
           </button>
         )}
+
+        <button
+          type="button"
+          className="ctl"
+          aria-pressed={settingsOpen}
+          aria-label={settingsOpen ? "Close settings" : "Settings"}
+          title={settingsOpen ? "Close settings" : "Settings"}
+          onClick={() => {
+            setSettingsOpen((open) => {
+              const next = !open;
+              if (next && connectionState === "connected") {
+                measureLatency();
+              }
+              return next;
+            });
+          }}
+        >
+          <HeaderIcon kind={settingsOpen ? "close" : "settings"} />
+        </button>
       </header>
 
       {isAndroidNative &&
@@ -1353,7 +1743,205 @@ export function App() {
           </div>
         )}
 
-      {pairingState !== "paired" ? (
+      {settingsOpen ? (
+        <section className="settings-page" aria-label="PocketDeck Settings">
+          <div className="settings-scroll">
+            <div className="settings-section">
+              <h2 className="settings-heading">Grid Layout</h2>
+              <p className="settings-desc">
+                Choose how tiles fill your screen in portrait and landscape.
+              </p>
+              <div className="settings-grid-options" role="radiogroup" aria-label="Grid layout">
+                {(Object.values(MOBILE_GRID_PRESETS) as Array<
+                  (typeof MOBILE_GRID_PRESETS)[MobileGridPresetId]
+                >).map((opt) => {
+                  const selected = gridPreset === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`settings-grid-card${selected ? " active" : ""}`}
+                      onClick={() => {
+                        fireHaptic(8);
+                        setGridPreset(opt.id);
+                        persistGridPreset(opt.id);
+                      }}
+                    >
+                      <strong>{opt.label}</strong>
+                      <span>{opt.subtitle}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="settings-section">
+              <h2 className="settings-heading">Behavior & Display</h2>
+              <div className="settings-row">
+                <div className="settings-row-copy">
+                  <strong>Haptic Feedback</strong>
+                  <span>Short vibration pulse when pressing or holding tiles.</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={hapticsEnabled}
+                  className={`settings-switch${hapticsEnabled ? " on" : ""}`}
+                  onClick={() => {
+                    const next = !hapticsEnabled;
+                    setHapticsEnabled(next);
+                    persistHapticsEnabled(next);
+                    if (next) {
+                      triggerHaptic(12);
+                    }
+                  }}
+                >
+                  <span className="settings-switch-thumb" />
+                </button>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-copy">
+                  <strong>Keep Screen Awake</strong>
+                  <span>
+                    {!wakeLock.supported
+                      ? "Unavailable in this browser"
+                      : wakeLock.mode === "android"
+                        ? "Android screen lock active while connected"
+                        : wakeLock.active
+                          ? "Preventing auto-sleep while connected"
+                          : wakeLock.enabled
+                            ? "Ready when connected"
+                            : "Allow normal screen timeout"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  disabled={!wakeLock.supported}
+                  aria-checked={wakeLock.enabled}
+                  className={`settings-switch${wakeLock.enabled ? " on" : ""}`}
+                  onClick={() => {
+                    fireHaptic(8);
+                    void wakeLock.setKeepAwake(!wakeLock.enabled);
+                  }}
+                >
+                  <span className="settings-switch-thumb" />
+                </button>
+              </div>
+            </div>
+
+            <div className="settings-section">
+              <h2 className="settings-heading">Connection & Host</h2>
+              <div className="settings-kv">
+                <span>Host PC</span>
+                <code>
+                  {hostAddress ||
+                    (typeof window !== "undefined" ? window.location.host : "Not set")}
+                </code>
+              </div>
+              <div className="settings-kv">
+                <span>Status</span>
+                <span className="settings-status-pill" data-state={connectionState}>
+                  {connectionState === "connected"
+                    ? latencyMs !== null
+                      ? `Connected · ${latencyMs} ms`
+                      : "Connected"
+                    : connectionState === "connecting"
+                      ? "Connecting..."
+                      : "Disconnected"}
+                </span>
+              </div>
+              {pairedDeviceName && (
+                <div className="settings-kv">
+                  <span>Device Name</span>
+                  <span>{pairedDeviceName}</span>
+                </div>
+              )}
+              <div className="settings-actions-row">
+                {connectionState === "connected" && (
+                  <button
+                    type="button"
+                    className="pair-inline-btn"
+                    onClick={() => {
+                      fireHaptic(6);
+                      measureLatency();
+                    }}
+                  >
+                    Measure Ping
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="settings-danger-btn"
+                  onClick={() => {
+                    setSettingsOpen(false);
+                    if (isNativeShell) {
+                      switchHostConnection();
+                    } else {
+                      unpairLocalDevice();
+                    }
+                  }}
+                >
+                  {isNativeShell ? "Disconnect / Change PC" : "Unpair Device"}
+                </button>
+              </div>
+            </div>
+
+            <div className="settings-section">
+              <h2 className="settings-heading">App Updates</h2>
+              <div className="settings-kv">
+                <span>Installed Version</span>
+                <code>v{appVersion}</code>
+              </div>
+              {isAndroidNative ? (
+                <>
+                  {updateState.statusMessage && (
+                    <p className="settings-update-msg">{updateState.statusMessage}</p>
+                  )}
+                  {updateState.phase === "downloading" && (
+                    <div className="update-progress-track" aria-hidden="true">
+                      <div
+                        className="update-progress-fill"
+                        style={{ width: `${updateState.progress}%` }}
+                      />
+                    </div>
+                  )}
+                  <div className="settings-actions-row">
+                    <button
+                      type="button"
+                      className="pair-inline-btn"
+                      disabled={updateState.checking || updateState.phase === "downloading"}
+                      onClick={() => void checkForAndroidUpdate(true)}
+                    >
+                      {updateState.checking ? "Checking..." : "Check for Updates"}
+                    </button>
+                    {updateState.available && updateState.phase !== "downloading" && (
+                      <button
+                        type="button"
+                        className="update-banner-btn primary"
+                        onClick={handleTriggerUpdateAction}
+                      >
+                        {updateState.phase === "ready"
+                          ? "Install Update"
+                          : updateState.phase === "permission_required"
+                            ? "Allow Install"
+                            : `Update to v${updateState.available.version}`}
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <p className="settings-desc">
+                  Web and iOS PWA sessions receive updates automatically when hosted by PocketDeck Studio.
+                </p>
+              )}
+            </div>
+          </div>
+        </section>
+      ) : pairingState !== "paired" ? (
         <section className="pair-gate" aria-label="Device Pairing">
           <div className="pair-card">
             <h2>
@@ -1543,7 +2131,31 @@ export function App() {
                           }
                           title="Back"
                           aria-label="Back to parent grid"
+                          onContextMenu={(e) => e.preventDefault()}
+                          onPointerDown={(e) => {
+                            if (e.button !== 0 && e.pointerType === "mouse") return;
+                            pointerMovedRef.current = false;
+                            pointerHandledClickRef.current = false;
+                            longPressOriginRef.current = { x: e.clientX, y: e.clientY };
+                          }}
+                          onPointerMove={(e) => handleTilePointerMove(e.clientX, e.clientY)}
+                          onPointerUp={() => {
+                            pointerHandledClickRef.current = true;
+                            if (pointerMovedRef.current || swipeConsumedRef.current) {
+                              pointerMovedRef.current = false;
+                              swipeConsumedRef.current = false;
+                              return;
+                            }
+                            popFolder();
+                          }}
+                          onPointerCancel={() => {
+                            pointerMovedRef.current = false;
+                          }}
                           onClick={() => {
+                            if (pointerHandledClickRef.current) {
+                              pointerHandledClickRef.current = false;
+                              return;
+                            }
                             if (swipeConsumedRef.current) {
                               swipeConsumedRef.current = false;
                               return;
@@ -1560,13 +2172,6 @@ export function App() {
                     const action = button.action_id
                       ? actionsById.get(button.action_id)
                       : undefined;
-                    const isLocalFolder = action?.type === "folder";
-                    const disabled = isLocalFolder
-                      ? !action?.enabled
-                      : connectionState !== "connected" ||
-                        !action ||
-                        !action.enabled;
-
                     const recentFeedback = buttonFeedback[button.id];
                     const showFeedback =
                       recentFeedback &&
@@ -1575,31 +2180,7 @@ export function App() {
                     const visualStatus = showFeedback
                       ? recentFeedback.status
                       : undefined;
-
                     const ctrlKind = getStatefulControlKind(action);
-                    const serverEntry = buttonStates[button.id];
-                    const obsTileState = resolveObsTileState(
-                      action,
-                      serverEntry?.state,
-                      obsState,
-                    );
-                    const toggleStatesList =
-                      action?.type === "toggle"
-                        ? (action.parameters.states ?? [])
-                        : [];
-                    const isToggleAction = toggleStatesList.length >= 2;
-                    const toggleIndex = isToggleAction
-                      ? (serverEntry?.toggle_index ?? 0) %
-                        toggleStatesList.length
-                      : 0;
-                    const activeToggleItem = isToggleAction
-                      ? toggleStatesList[toggleIndex]
-                      : undefined;
-                    const isSoundPlaying = Boolean(serverEntry?.playing);
-                    const isStateful =
-                      ctrlKind !== null ||
-                      obsTileState !== null ||
-                      isToggleAction;
                     const toggleState: ToggleVisualState =
                       toggleStates[button.id] ??
                       (ctrlKind === "mic_mute"
@@ -1611,142 +2192,24 @@ export function App() {
                       momentaryFlashId === button.id ||
                       visualStatus === "pending";
 
-                    let stateClass = "";
-                    if (
-                      visualStatus === "failed" ||
-                      visualStatus === "rejected"
-                    ) {
-                      stateClass = " is-muted";
-                    } else if (obsTileState !== null) {
-                      if (obsTileState === "live") {
-                        stateClass = " is-live";
-                      } else if (obsTileState === "muted") {
-                        stateClass = " is-muted";
-                      } else if (obsTileState === "active") {
-                        stateClass = " is-on";
-                      }
-                      if (isFlashing) {
-                        stateClass += " flash";
-                      }
-                    } else if (isToggleAction) {
-                      if (toggleIndex > 0) {
-                        stateClass = " is-on";
-                      }
-                      if (isFlashing) {
-                        stateClass += " flash";
-                      }
-                    } else if (isStateful) {
-                      if (toggleState === "muted") {
-                        stateClass = " is-muted";
-                      } else if (toggleState === "on") {
-                        stateClass = " is-on";
-                      }
-                      if (isFlashing) {
-                        stateClass += " flash";
-                      }
-                    } else {
-                      if (isFlashing) {
-                        stateClass = " flash";
-                      } else if (visualStatus === "succeeded") {
-                        stateClass = " is-succeeded";
-                      }
-                    }
-                    if (isSoundPlaying) {
-                      stateClass += " is-playing";
-                    }
-
-                    const effectiveIcon =
-                      activeToggleItem?.icon || button.icon;
-                    const effectiveColor =
-                      activeToggleItem?.color || button.color || "#8e8e93";
-
-                    const cls = `key${stateClass}`;
-                    const keyStyle: CSSProperties = {
-                      "--i": index,
-                      "--c": effectiveColor,
-                      ...(obsTileState === "live"
-                        ? { "--dot": "#ff453a" }
-                        : isSoundPlaying
-                          ? { "--dot": effectiveColor }
-                          : isStateful && effectiveColor
-                            ? { "--dot": effectiveColor }
-                            : {}),
-                    } as CSSProperties;
-                    const showStatusDot =
-                      obsTileState === "live" ||
-                      obsTileState === "active" ||
-                      isSoundPlaying ||
-                      (ctrlKind !== null && toggleState === "on");
-
-                    const baseLabel =
-                      ctrlKind === "mic_mute" && toggleState === "muted"
-                        ? "Mic Muted"
-                        : ctrlKind === "mute_toggle" && toggleState === "muted"
-                          ? "Muted"
-                          : action?.type === "obs_toggle_mute" &&
-                              obsTileState === "muted"
-                            ? `${button.label} (Muted)`
-                            : button.label;
-                    const displayLabel = activeToggleItem?.label || baseLabel;
-
                     return (
-                      <button
+                      <DeckTile
                         key={button.id}
-                        type="button"
-                        className={cls}
-                        style={keyStyle}
-                        aria-pressed={
-                          obsTileState !== null
-                            ? obsTileState !== "idle"
-                            : isToggleAction
-                              ? toggleIndex > 0
-                              : isStateful
-                                ? toggleState !== "off"
-                                : undefined
-                        }
-                        disabled={
-                          isLocalFolder
-                            ? !action?.enabled
-                            : connectionState === "connected" &&
-                              (!action || !action.enabled)
-                        }
-                        aria-disabled={disabled}
-                        title={displayLabel}
-                        onContextMenu={(e) => e.preventDefault()}
-                        onPointerDown={(e) => {
-                          if (e.button !== 0 && e.pointerType === "mouse") {
-                            return;
-                          }
-                          startKeyLongPress(button, e.clientX, e.clientY);
-                        }}
-                        onPointerMove={(e) =>
-                          checkKeyMoveCancel(e.clientX, e.clientY)
-                        }
-                        onPointerUp={() => clearLongPressTimer()}
-                        onPointerCancel={() => clearLongPressTimer()}
-                        onClick={() => {
-                          if (longPressConsumedRef.current) {
-                            longPressConsumedRef.current = false;
-                            return;
-                          }
-                          if (swipeConsumedRef.current) {
-                            swipeConsumedRef.current = false;
-                            return;
-                          }
-                          handleTileExecute(button);
-                        }}
-                      >
-                        {showStatusDot && (
-                          <span className="key-dot" aria-hidden="true" />
-                        )}
-                        {isToggleAction && (
-                          <span className="key-toggle-pill" aria-hidden="true">
-                            {toggleIndex + 1}/{toggleStatesList.length}
-                          </span>
-                        )}
-                        <DeckIcon name={effectiveIcon} size={32} />
-                        <span className="label">{displayLabel}</span>
-                      </button>
+                        button={button}
+                        action={action}
+                        index={index}
+                        serverEntry={buttonStates[button.id]}
+                        obsState={obsState}
+                        toggleState={toggleState}
+                        visualStatus={visualStatus}
+                        isFlashing={isFlashing}
+                        connectionConnected={connectionState === "connected"}
+                        onTilePointerDown={handleTilePointerDown}
+                        onTilePointerMove={handleTilePointerMove}
+                        onTilePointerUp={handleTilePointerUp}
+                        onTilePointerCancel={handleTilePointerCancel}
+                        onTileKeyboardClick={handleTileKeyboardClick}
+                      />
                     );
                   })}
                 </div>

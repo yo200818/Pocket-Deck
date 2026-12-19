@@ -37,6 +37,7 @@ body {
 button {
   font: inherit;
   color: inherit;
+  touch-action: manipulation;
 }
 
 :focus-visible {
@@ -192,13 +193,13 @@ button {
 
 .grid {
   --cols: var(--cols-landscape, 5);
-  --rows: var(--rows-landscape, 2);
-  --tp: 17px;
-  --gap: clamp(8px, 2.4cqmin, 14px);
+  --rows: var(--rows-landscape, 3);
+  --tp: clamp(10px, 2.4cqmin, 18px);
+  --gap: clamp(8px, 2.2cqmin, 14px);
   --key: min(
     (100cqw - 2 * var(--tp) - (var(--cols) - 1) * var(--gap)) / var(--cols),
     (100cqh - 2 * var(--tp) - (var(--rows) - 1) * var(--gap)) / var(--rows),
-    128px
+    118px
   );
   display: grid;
   grid-template-columns: repeat(var(--cols), var(--key));
@@ -209,7 +210,7 @@ button {
 @media (orientation: portrait) {
   .grid {
     --cols: var(--cols-portrait, 3);
-    --rows: var(--rows-portrait, 3);
+    --rows: var(--rows-portrait, 5);
   }
 }
 
@@ -228,8 +229,8 @@ button {
 
 /* ---------- Keycap & empty slot ---------- */
 .key-empty {
-  width: var(--key);
-  height: var(--key);
+  width: 100%;
+  aspect-ratio: 1 / 1;
   border-radius: 20px;
   background: rgba(255, 255, 255, 0.02);
   border: 1px dashed rgba(255, 255, 255, 0.06);
@@ -242,11 +243,12 @@ button {
   -webkit-touch-callout: none;
   user-select: none;
   -webkit-user-select: none;
-  width: var(--key);
-  height: var(--key);
+  width: 100%;
+  aspect-ratio: 1 / 1;
   padding: 0 8px;
   border: 0;
   border-radius: 20px;
+  will-change: transform;
   background: linear-gradient(
     180deg,
     color-mix(in srgb, var(--c) 13%, #1e1e22) 0%,
@@ -354,17 +356,17 @@ button {
 
 .key:active:not(:disabled),
 .key.is-pressed:not(:disabled) {
-  transform: scale(0.92);
+  transform: scale(0.94);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.06),
     inset 0 0 0 1px rgba(255, 255, 255, 0.03),
     0 0 0 1px rgba(0, 0, 0, 0.65),
     0 1px 3px -1px rgba(0, 0, 0, 0.9);
   transition:
-    transform 0.1s cubic-bezier(0.3, 0.7, 0.4, 1),
-    background 0.18s ease,
-    box-shadow 0.18s ease,
-    filter 0.12s ease;
+    transform 0.08s cubic-bezier(0.2, 0.8, 0.2, 1),
+    background 0.14s ease,
+    box-shadow 0.14s ease,
+    filter 0.1s ease;
 }
 
 .key:disabled,
@@ -1013,6 +1015,217 @@ button {
   color: var(--green);
   min-width: 36px;
   text-align: right;
+}
+
+/* ---------- Mobile Settings Page ---------- */
+.settings-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 6px 0 12px;
+}
+
+.settings-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-bottom: 16px;
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.settings-heading {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.settings-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+
+.settings-grid-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 420px) {
+  .settings-grid-options {
+    grid-template-columns: 1fr;
+  }
+}
+
+.settings-grid-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.settings-grid-card strong {
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.settings-grid-card span {
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.settings-grid-card.active {
+  border-color: rgba(48, 209, 88, 0.7);
+  background: rgba(48, 209, 88, 0.14);
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+}
+
+.settings-row-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-row-copy strong {
+  font-size: 14px;
+  color: var(--text);
+}
+
+.settings-row-copy span {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.settings-switch {
+  position: relative;
+  width: 48px;
+  height: 28px;
+  padding: 3px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  cursor: pointer;
+  flex: none;
+  transition: background 0.18s ease;
+}
+
+.settings-switch.on {
+  background: var(--green);
+}
+
+.settings-switch:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.settings-switch-thumb {
+  display: block;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.settings-switch.on .settings-switch-thumb {
+  transform: translateX(20px);
+}
+
+.settings-kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.settings-kv code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+  padding: 3px 8px;
+  border-radius: 8px;
+}
+
+.settings-status-pill {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-2);
+}
+
+.settings-status-pill[data-state="connected"] {
+  background: rgba(48, 209, 88, 0.18);
+  color: var(--green);
+}
+
+.settings-status-pill[data-state="disconnected"] {
+  background: rgba(255, 69, 58, 0.18);
+  color: var(--coral);
+}
+
+.settings-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.settings-danger-btn {
+  border: 1px solid rgba(255, 69, 58, 0.4);
+  background: rgba(255, 69, 58, 0.15);
+  color: var(--coral);
+  border-radius: 999px;
+  padding: 6px 13px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.settings-update-msg {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-2);
 }
 
 @media (prefers-reduced-motion: reduce) {

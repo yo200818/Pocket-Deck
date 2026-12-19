@@ -1,12 +1,44 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-export type WakeLockMode = "wakelock" | "video" | "off";
+export type WakeLockMode = "android" | "wakelock" | "video" | "off";
+
+const KEEP_AWAKE_STORAGE_KEY = "pocketdeck:keep_awake:v1";
+
+function loadKeepAwakePreference(): boolean {
+  try {
+    const raw = window.localStorage.getItem(KEEP_AWAKE_STORAGE_KEY);
+    if (raw === "false") return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function persistKeepAwakePreference(value: boolean): void {
+  try {
+    window.localStorage.setItem(KEEP_AWAKE_STORAGE_KEY, value ? "true" : "false");
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function getAndroidBridge():
+  | { setKeepScreenOn?: (enabled: boolean) => boolean }
+  | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (
+    window as Window & {
+      PocketDeckAndroid?: { setKeepScreenOn?: (enabled: boolean) => boolean };
+    }
+  ).PocketDeckAndroid;
+}
 
 export interface WakeLockState {
   supported: boolean;
   active: boolean;
   enabled: boolean;
   mode: WakeLockMode;
+  setKeepAwake: (next: boolean) => Promise<void>;
   toggle: () => Promise<void>;
   retry: () => Promise<void>;
   ensureFromGesture: () => void;
@@ -76,6 +108,9 @@ function createSilentCanvasStream(): {
  * automatically falls back to a lightweight silent looping `<video>` on LAN `http://`.
  */
 export function useWakeLock(connected: boolean): WakeLockState {
+  const androidKeepScreenOnSupported = Boolean(
+    getAndroidBridge()?.setKeepScreenOn,
+  );
   const nativeWakeLockSupported =
     typeof navigator !== "undefined" &&
     "wakeLock" in navigator &&
@@ -83,9 +118,12 @@ export function useWakeLock(connected: boolean): WakeLockState {
   const videoFallbackSupported =
     typeof document !== "undefined" &&
     typeof HTMLVideoElement !== "undefined";
-  const supported = nativeWakeLockSupported || videoFallbackSupported;
+  const supported =
+    androidKeepScreenOnSupported ||
+    nativeWakeLockSupported ||
+    videoFallbackSupported;
 
-  const [enabled, setEnabled] = useState(true);
+  const [enabled, setEnabled] = useState(loadKeepAwakePreference);
   const [active, setActive] = useState(false);
   const [mode, setMode] = useState<WakeLockMode>("off");
 
@@ -120,6 +158,11 @@ export function useWakeLock(connected: boolean): WakeLockState {
     const sentinel = sentinelRef.current;
     sentinelRef.current = null;
     stopVideoFallback();
+    try {
+      getAndroidBridge()?.setKeepScreenOn?.(false);
+    } catch {
+      // Ignore Android bridge errors.
+    }
     setActive(false);
     setMode("off");
     if (sentinel) {
@@ -197,6 +240,18 @@ export function useWakeLock(connected: boolean): WakeLockState {
     if (document.visibilityState !== "visible") {
       return;
     }
+    const androidBridge = getAndroidBridge();
+    if (androidBridge?.setKeepScreenOn) {
+      try {
+        androidBridge.setKeepScreenOn(true);
+        stopVideoFallback();
+        setActive(true);
+        setMode("android");
+        return;
+      } catch {
+        // Fall through to Web WakeLock / video fallback.
+      }
+    }
     if (sentinelRef.current && !sentinelRef.current.released) {
       setActive(true);
       setMode("wakelock");
@@ -239,6 +294,10 @@ export function useWakeLock(connected: boolean): WakeLockState {
 
   const ensureFromGesture = useCallback(() => {
     if (!enabledRef.current || !connectedRef.current) return;
+    if (getAndroidBridge()?.setKeepScreenOn) {
+      void acquire();
+      return;
+    }
     if (sentinelRef.current && !sentinelRef.current.released) return;
     if (videoRef.current && !videoRef.current.paused) return;
     void acquire();
@@ -272,23 +331,30 @@ export function useWakeLock(connected: boolean): WakeLockState {
     };
   }, [acquire, release]);
 
+  const setKeepAwake = useCallback(
+    async (next: boolean) => {
+      enabledRef.current = next;
+      setEnabled(next);
+      persistKeepAwakePreference(next);
+      if (next) {
+        await acquire();
+      } else {
+        await release();
+      }
+    },
+    [acquire, release],
+  );
+
   const toggle = useCallback(async () => {
-    if (enabledRef.current) {
-      enabledRef.current = false;
-      setEnabled(false);
-      await release();
-    } else {
-      enabledRef.current = true;
-      setEnabled(true);
-      await acquire();
-    }
-  }, [acquire, release]);
+    await setKeepAwake(!enabledRef.current);
+  }, [setKeepAwake]);
 
   return {
     supported,
     active,
     enabled,
     mode,
+    setKeepAwake,
     toggle,
     retry: acquire,
     ensureFromGesture,

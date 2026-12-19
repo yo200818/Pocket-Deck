@@ -217,9 +217,13 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -315,10 +319,39 @@ class PocketDeckAndroidBridge(
         @Suppress("DEPRECATION")
         pm.getPackageInfo(activity.packageName, 0)
       }
-      info.versionName ?: "1.1.0"
+      info.versionName ?: "1.1.1"
     } catch (_: Exception) {
-      "1.1.0"
+      "1.1.1"
     }
+  }
+
+  @JavascriptInterface
+  fun setFullscreen(enabled: Boolean): Boolean {
+    activity.runOnUiThread {
+      val window = activity.window
+      WindowCompat.setDecorFitsSystemWindows(window, !enabled)
+      val controller = WindowCompat.getInsetsController(window, webView)
+      controller.systemBarsBehavior =
+        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+      if (enabled) {
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+      } else {
+        controller.show(WindowInsetsCompat.Type.systemBars())
+      }
+    }
+    return enabled
+  }
+
+  @JavascriptInterface
+  fun setKeepScreenOn(enabled: Boolean): Boolean {
+    activity.runOnUiThread {
+      if (enabled) {
+        activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      } else {
+        activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      }
+    }
+    return enabled
   }
 
   @JavascriptInterface

@@ -72,6 +72,7 @@ interface ButtonDraft {
   color: string;
   action: ActionConfig;
   secondaryAction: ActionConfig | null;
+  secondaryActionId: string | null;
 }
 
 type StudioKey = ButtonItem & {
@@ -622,6 +623,7 @@ function serializeDraftSnapshot(d: ButtonDraft): string {
       enabled: d.action.enabled,
       parameters: d.action.parameters,
     },
+    secondaryActionId: d.secondaryActionId ?? null,
     secondaryAction: d.secondaryAction
       ? {
           type: d.secondaryAction.type,
@@ -803,6 +805,11 @@ function EditableRow({
 }
 
 /* ---------- Shared Leaf Field Helpers ---------- */
+function extractFileName(filePath: string): string {
+  const parts = filePath.split(/[/\\]+/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : "";
+}
+
 function TextSnippetFields({
   id,
   ariaLabel,
@@ -822,12 +829,16 @@ function TextSnippetFields({
       <textarea
         id={id}
         className="input"
+        rows={3}
         maxLength={1000}
         aria-label={ariaLabel}
         value={text}
-        placeholder="Multiline snippet typed via Unicode SendInput…"
+        placeholder="Type any text, greeting, or multi-line message here..."
         onChange={(e) => onChange({ text: e.target.value, press_enter: pressEnter })}
       />
+      <p className="hint">
+        Types this exact text into whichever window is active on your PC (supports multiple lines and emojis).
+      </p>
       <label className="check-row">
         <input
           type="checkbox"
@@ -847,6 +858,7 @@ function SoundboardFields({
   playbackMode,
   onChange,
   onBrowseAudio,
+  onPreviewSound,
 }: {
   id?: string;
   audioPath: string;
@@ -858,29 +870,38 @@ function SoundboardFields({
     playback_mode: AudioPlaybackMode;
   }) => void;
   onBrowseAudio: () => void;
+  onPreviewSound: () => void;
 }) {
+  const cleanFileName = extractFileName(audioPath);
+
   return (
     <div className="field">
-      {id && <label htmlFor={id}>Audio file (.mp3, .wav, .ogg)</label>}
-      <div className="input-row">
-        <input
-          id={id}
-          className="input mono"
-          value={audioPath}
-          placeholder="C:\Sounds\effect.mp3"
-          aria-label="Soundboard audio file path"
-          spellCheck={false}
-          onChange={(e) =>
-            onChange({
-              audio_path: e.target.value,
-              volume,
-              playback_mode: playbackMode,
-            })
-          }
-        />
-        <button type="button" className="btn2" onClick={onBrowseAudio}>
-          <DeckIcon name="music" size={12} /> Browse…
-        </button>
+      {id && <label htmlFor={id}>Sound clip</label>}
+      <button
+        id={id}
+        type="button"
+        className="btn2 sound-pick-btn"
+        onClick={onBrowseAudio}
+      >
+        <DeckIcon name="music" size={14} /> Choose Audio File (.mp3 / .wav)
+      </button>
+      <div
+        className={`sound-file-card${cleanFileName ? "" : " empty"}`}
+        title={audioPath || "No audio file selected yet"}
+      >
+        <DeckIcon name="music" size={13} />
+        <span className="sound-file-name">
+          {cleanFileName || "No audio file chosen yet"}
+        </span>
+        {cleanFileName && (
+          <button
+            type="button"
+            className="sound-preview-btn"
+            onClick={onPreviewSound}
+          >
+            <DeckIcon name="play" size={11} /> Test Sound
+          </button>
+        )}
       </div>
       <div className="sound-row">
         <span className="flabel">Volume ({volume}%)</span>
@@ -908,7 +929,7 @@ function SoundboardFields({
             onChange({ audio_path: audioPath, volume, playback_mode: "overlap" })
           }
         >
-          Overlap
+          Overlap sounds
         </button>
         <button
           type="button"
@@ -917,7 +938,7 @@ function SoundboardFields({
             onChange({ audio_path: audioPath, volume, playback_mode: "restart" })
           }
         >
-          Restart
+          Restart on tap
         </button>
       </div>
     </div>
@@ -931,6 +952,7 @@ function LeafActionParamsEditor({
   onChange,
   onBrowseExe,
   onBrowseAudio,
+  onPreviewSound,
   onError,
 }: {
   actionType: LeafActionType;
@@ -939,6 +961,11 @@ function LeafActionParamsEditor({
   onChange: (nextParams: ActionParameters) => void;
   onBrowseExe: () => void;
   onBrowseAudio: () => void;
+  onPreviewSound: (params: {
+    audio_path: string;
+    volume: number;
+    playback_mode: AudioPlaybackMode;
+  }) => void;
   onError: (msg: string) => void;
 }) {
   switch (actionType) {
@@ -995,6 +1022,13 @@ function LeafActionParamsEditor({
           playbackMode={parameters.playback_mode ?? "overlap"}
           onChange={(next) => onChange(next)}
           onBrowseAudio={onBrowseAudio}
+          onPreviewSound={() =>
+            onPreviewSound({
+              audio_path: parameters.audio_path ?? "",
+              volume: parameters.volume ?? 100,
+              playback_mode: parameters.playback_mode ?? "overlap",
+            })
+          }
         />
       );
     case "stop_audio":
@@ -1501,6 +1535,12 @@ export function DeckEditor({
   const [buttonStates, setButtonStates] = useState<
     Record<string, ButtonStateEntry>
   >({});
+  const [discordPresetOpen, setDiscordPresetOpen] = useState<boolean>(false);
+  const [discordChannelUrl, setDiscordChannelUrl] = useState<string>(
+    "https://discord.com/channels/",
+  );
+  const [discordLeaveHotkey, setDiscordLeaveHotkey] =
+    useState<string>("Ctrl+Shift+H");
 
   const fileRef = useRef<HTMLInputElement | null>(null);
   const testTimerRef = useRef<number | null>(null);
@@ -1648,24 +1688,62 @@ export function DeckEditor({
     return map;
   }, [config.profiles, savedActionsById]);
 
+  const savedPrimaryActionIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const b of savedButtonsById.values()) {
+      if (b.action_id) set.add(b.action_id);
+    }
+    return set;
+  }, [savedButtonsById]);
+
   const savedDraftOf = useCallback(
-    (b: ButtonItem): ButtonDraft => ({
-      label: b.label,
-      icon: b.icon ?? "zap",
-      color: (b.color ?? "#0A84FF").toUpperCase(),
-      action: buildActionForButton(b, b.action_id ? savedActionsById.get(b.action_id) : undefined),
-      secondaryAction:
+    (b: ButtonItem): ButtonDraft => {
+      const sec =
         b.secondary_action_id && savedActionsById.get(b.secondary_action_id)
-          ? structuredClone(savedActionsById.get(b.secondary_action_id)!)
-          : null,
-    }),
-    [savedActionsById],
+          ? savedActionsById.get(b.secondary_action_id)!
+          : undefined;
+      const isSharedOrFolder =
+        Boolean(sec) &&
+        (sec!.type === "folder" || savedPrimaryActionIds.has(sec!.id));
+      return {
+        label: b.label,
+        icon: b.icon ?? "zap",
+        color: (b.color ?? "#0A84FF").toUpperCase(),
+        action: buildActionForButton(
+          b,
+          b.action_id ? savedActionsById.get(b.action_id) : undefined,
+        ),
+        secondaryAction: sec && !isSharedOrFolder ? structuredClone(sec) : null,
+        secondaryActionId: sec && isSharedOrFolder ? sec.id : null,
+      };
+    },
+    [savedActionsById, savedPrimaryActionIds],
   );
+
+  const allWorkingButtons = useMemo(
+    () => collectReachableButtons(workingConfig.profiles, workingActionsById),
+    [workingActionsById, workingConfig.profiles],
+  );
+
+  const workingPrimaryActionIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const b of allWorkingButtons) {
+      if (b.action_id) set.add(b.action_id);
+    }
+    return set;
+  }, [allWorkingButtons]);
 
   const effective = useCallback(
     (b: ButtonItem): ButtonDraft & { id: string } => {
       const d = drafts[b.id];
       if (d) return { id: b.id, ...d };
+      const sec =
+        b.secondary_action_id && workingActionsById.get(b.secondary_action_id)
+          ? workingActionsById.get(b.secondary_action_id)!
+          : undefined;
+      const isSharedOrFolder =
+        Boolean(sec) &&
+        (sec!.type === "folder" || workingPrimaryActionIds.has(sec!.id));
       return {
         id: b.id,
         label: b.label,
@@ -1675,13 +1753,11 @@ export function DeckEditor({
           b,
           b.action_id ? workingActionsById.get(b.action_id) : undefined,
         ),
-        secondaryAction:
-          b.secondary_action_id && workingActionsById.get(b.secondary_action_id)
-            ? structuredClone(workingActionsById.get(b.secondary_action_id)!)
-            : null,
+        secondaryAction: sec && !isSharedOrFolder ? structuredClone(sec) : null,
+        secondaryActionId: sec && isSharedOrFolder ? sec.id : null,
       };
     },
-    [drafts, workingActionsById],
+    [drafts, workingActionsById, workingPrimaryActionIds],
   );
 
   const isKeyDirty = useCallback(
@@ -1694,11 +1770,6 @@ export function DeckEditor({
       return serializeDraftSnapshot(d) !== serializeDraftSnapshot(savedDraftOf(savedBtn));
     },
     [drafts, newKeyIds, savedButtonsById, savedDraftOf],
-  );
-
-  const allWorkingButtons = useMemo(
-    () => collectReachableButtons(workingConfig.profiles, workingActionsById),
-    [workingActionsById, workingConfig.profiles],
   );
 
   const keyDirtyCount = useMemo(
@@ -2075,6 +2146,7 @@ export function DeckEditor({
         color: eff.color,
         action: eff.action,
         secondaryAction: eff.secondaryAction,
+        secondaryActionId: eff.secondaryActionId,
         ...partial,
       },
     }));
@@ -2128,6 +2200,7 @@ export function DeckEditor({
           color: tpl.color,
           action: tpl.action,
           secondaryAction: null,
+          secondaryActionId: null,
         },
       }));
       return;
@@ -2247,8 +2320,8 @@ export function DeckEditor({
         name: d.action.name.trim() || cleanLabel,
       };
       actionMap.set(nextAction.id, nextAction);
-      let nextSecondaryId: string | null = null;
-      if (d.secondaryAction) {
+      let nextSecondaryId: string | null = d.secondaryActionId ?? null;
+      if (!nextSecondaryId && d.secondaryAction) {
         const nextSec: ActionConfig = {
           ...structuredClone(d.secondaryAction),
           name: d.secondaryAction.name.trim() || `${cleanLabel} (Hold)`,
@@ -2494,6 +2567,43 @@ export function DeckEditor({
     }
     testTimerRef.current = window.setTimeout(() => setTestStatus(null), 2600);
   };
+
+  const handlePreviewSound = async (params: {
+    audio_path: string;
+    volume: number;
+    playback_mode: AudioPlaybackMode;
+  }) => {
+    if (!params.audio_path.trim()) {
+      onToast("Choose an audio file first", false);
+      return;
+    }
+    try {
+      const msg = await invoke<string>("test_action", {
+        action: {
+          id: makeUniqueId("preview"),
+          name: "Soundboard Preview",
+          target: "windows_host",
+          enabled: true,
+          type: "soundboard",
+          parameters: params,
+        },
+        buttonId: selKey?.id ?? null,
+      });
+      onToast(msg || "Playing preview...");
+    } catch (err) {
+      onToast(`Preview failed: ${String(err)}`, false);
+    }
+  };
+
+  const ancestorFolderIds = new Set(folderChain.map((c) => c.action.id));
+  const holdableExistingActions = Array.from(workingActionsById.values())
+    .filter(
+      (a) =>
+        a.id !== eff?.action.id &&
+        !ancestorFolderIds.has(a.id) &&
+        (a.type === "folder" || workingPrimaryActionIds.has(a.id)),
+    )
+    .sort((a, b) => a.name.localeCompare(b.name));
 
   const handleSaveSwatch = (hex: string) => {
     const upper = hex.toUpperCase();
@@ -3477,6 +3587,14 @@ export function DeckEditor({
                   playbackMode={eff.action.parameters.playback_mode ?? "overlap"}
                   onChange={(next) => patchSelectedAction({ parameters: next })}
                   onBrowseAudio={() => void handleBrowseTopSoundboard()}
+                  onPreviewSound={() =>
+                    void handlePreviewSound({
+                      audio_path: eff.action.parameters.audio_path ?? "",
+                      volume: eff.action.parameters.volume ?? 100,
+                      playback_mode:
+                        eff.action.parameters.playback_mode ?? "overlap",
+                    })
+                  }
                 />
               )}
 
@@ -3488,17 +3606,141 @@ export function DeckEditor({
 
               {eff.action.type === "toggle" && (
                 <div className="seq-editor">
+                  <div className="toggle-mode-bar">
+                    <span className="toggle-mode-badge">
+                      {(eff.action.parameters.states?.length ?? 2) === 2
+                        ? "2-State Switch (ON / OFF)"
+                        : `Multi-Step Cycle (${eff.action.parameters.states?.length ?? 0} steps)`}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn2"
+                      onClick={() => setDiscordPresetOpen((open) => !open)}
+                    >
+                      <DeckIcon name="mic" size={12} /> Quick Preset: Discord Join / Leave Call
+                    </button>
+                  </div>
+
+                  {discordPresetOpen && (
+                    <div className="preset-helper-card">
+                      <p className="hint">
+                        Enter your Discord voice channel link and disconnect shortcut to build a 2-state ON/OFF call switch automatically.
+                      </p>
+                      <div className="field">
+                        <label htmlFor="discord-channel-url">Voice Channel Link</label>
+                        <input
+                          id="discord-channel-url"
+                          className="input mono"
+                          spellCheck={false}
+                          placeholder="https://discord.com/channels/123456/789012"
+                          value={discordChannelUrl}
+                          onChange={(e) => setDiscordChannelUrl(e.target.value)}
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Disconnect Hotkey</label>
+                        <ShortcutField
+                          value={discordLeaveHotkey}
+                          onChange={(val) => setDiscordLeaveHotkey(val)}
+                          onError={(msg) => onToast(msg, false)}
+                        />
+                      </div>
+                      <div className="row">
+                        <button
+                          type="button"
+                          className="btn2"
+                          onClick={() => {
+                            const url = discordChannelUrl.trim();
+                            const hotkey = discordLeaveHotkey.trim();
+                            if (!/^https?:\/\/\S+/i.test(url)) {
+                              onToast(
+                                "Enter a valid https:// Discord channel link",
+                                false,
+                              );
+                              return;
+                            }
+                            if (!hotkey) {
+                              onToast("Enter a Discord disconnect hotkey", false);
+                              return;
+                            }
+                            const isDefaultLabel = DEFAULT_LABELS.has(
+                              (eff.label || "").trim().toLowerCase(),
+                            );
+                            patchSelected({
+                              ...(isDefaultLabel
+                                ? { label: "Voice Call", icon: "mic", color: "#30D158" }
+                                : {}),
+                              action: {
+                                ...eff.action,
+                                type: "toggle",
+                                parameters: {
+                                  states: [
+                                    {
+                                      label: "Join Call",
+                                      icon: "mic",
+                                      color: "#30D158",
+                                      actions: [
+                                        {
+                                          type: "open_url",
+                                          parameters: { url },
+                                        },
+                                      ],
+                                    },
+                                    {
+                                      label: "Leave Call",
+                                      icon: "volume-x",
+                                      color: "#FF453A",
+                                      actions: [
+                                        {
+                                          type: "keyboard_shortcut",
+                                          parameters: { shortcut: hotkey },
+                                        },
+                                      ],
+                                    },
+                                  ],
+                                },
+                              },
+                            });
+                            setDiscordPresetOpen(false);
+                            onToast("Built 2-state Discord Call switch");
+                          }}
+                        >
+                          Build 2-State Switch
+                        </button>
+                        <button
+                          type="button"
+                          className="btn2"
+                          onClick={() => setDiscordPresetOpen(false)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="seq-list">
                     {(eff.action.parameters.states ?? []).map((st, sIdx, allStates) => (
                       <div key={sIdx} className="seq-step">
                         <div className="seq-step-head">
-                          <span className="seq-badge">State {sIdx + 1}</span>
+                          <span className="seq-badge">
+                            {allStates.length === 2
+                              ? sIdx === 0
+                                ? "ON"
+                                : "OFF"
+                              : `Step ${sIdx + 1}`}
+                          </span>
                           <input
                             className="input"
                             style={{ flex: 1, minWidth: 0, height: 26, fontSize: 12 }}
                             maxLength={24}
-                            aria-label={`State ${sIdx + 1} label`}
-                            placeholder={`State ${sIdx + 1}`}
+                            aria-label={`Step ${sIdx + 1} label`}
+                            placeholder={
+                              allStates.length === 2
+                                ? sIdx === 0
+                                  ? "ON label (e.g. Join)"
+                                  : "OFF label (e.g. Leave)"
+                                : `Step ${sIdx + 1}`
+                            }
                             value={st.label}
                             onChange={(e) => {
                               const label = e.target.value;
@@ -3734,6 +3976,9 @@ export function DeckEditor({
                                   );
                                 });
                               }}
+                              onPreviewSound={(params) =>
+                                void handlePreviewSound(params)
+                              }
                               onError={(msg) => onToast(msg, false)}
                             />
                           </div>
@@ -3763,7 +4008,7 @@ export function DeckEditor({
                             )
                           }
                         >
-                          <DeckIcon name="plus" size={12} /> Add Sub-Action
+                          <DeckIcon name="plus" size={12} /> Add Action
                         </button>
                       </div>
                     ))}
@@ -3781,7 +4026,7 @@ export function DeckEditor({
                       updateToggleStates((states) => [
                         ...states,
                         {
-                          label: `State ${states.length + 1}`,
+                          label: `Step ${states.length + 1}`,
                           icon: eff.icon || "zap",
                           color:
                             DECK_COLORS[states.length % DECK_COLORS.length],
@@ -3790,7 +4035,7 @@ export function DeckEditor({
                       ])
                     }
                   >
-                    <DeckIcon name="plus" size={13} /> Add State
+                    <DeckIcon name="plus" size={13} /> Add Another Step
                   </button>
                 </div>
               )}
@@ -4026,6 +4271,9 @@ export function DeckEditor({
                           }
                           onBrowseExe={() => void handleBrowseStepExe(idx)}
                           onBrowseAudio={() => void handleBrowseStepAudio(idx)}
+                          onPreviewSound={(params) =>
+                            void handlePreviewSound(params)
+                          }
                           onError={(msg) => onToast(msg, false)}
                         />
 
@@ -4116,40 +4364,89 @@ export function DeckEditor({
             </div>
 
             <div className="group">
-              <p className="group-title">Hold Action (500ms)</p>
+              <p className="group-title">Hold Tile Action (0.5s)</p>
               <select
                 className="input"
-                aria-label="Long-press secondary action"
-                value={eff.secondaryAction ? eff.secondaryAction.type : ""}
+                aria-label="Hold Tile Action (0.5s)"
+                value={
+                  eff.secondaryActionId
+                    ? `existing:${eff.secondaryActionId}`
+                    : eff.secondaryAction
+                      ? `custom:${eff.secondaryAction.type}`
+                      : ""
+                }
                 onChange={(e) => {
-                  const val = e.target.value as LeafActionType | "";
-                  if (!val) {
-                    patchSelected({ secondaryAction: null });
+                  const raw = e.target.value;
+                  if (!raw) {
+                    patchSelected({
+                      secondaryAction: null,
+                      secondaryActionId: null,
+                    });
                     return;
                   }
+                  if (raw.startsWith("existing:")) {
+                    patchSelected({
+                      secondaryActionId: raw.slice("existing:".length),
+                      secondaryAction: null,
+                    });
+                    return;
+                  }
+                  const leafType = raw.slice("custom:".length) as LeafActionType;
                   const secId =
                     eff.secondaryAction?.id ?? makeUniqueId("act");
                   patchSelected({
+                    secondaryActionId: null,
                     secondaryAction: {
                       id: secId,
                       name: `${eff.label || "Key"} (Hold)`,
                       target: "windows_host",
                       enabled: true,
-                      type: val,
-                      parameters: defaultParametersForLeafType(val),
+                      type: leafType,
+                      parameters: defaultParametersForLeafType(leafType),
                     },
                   });
                 }}
               >
-                <option value="">None (show key details on hold)</option>
-                {SEQUENCE_STEP_TYPES.map((opt) => (
-                  <option key={opt.type} value={opt.type}>
-                    {opt.label}
-                  </option>
-                ))}
+                <option value="">None (Show Tile Info)</option>
+                {holdableExistingActions.length > 0 && (
+                  <optgroup label="Existing Actions & Folders">
+                    {holdableExistingActions.map((act) => (
+                      <option key={act.id} value={`existing:${act.id}`}>
+                        {act.name} (
+                        {act.type === "folder"
+                          ? "Folder"
+                          : SEQUENCE_STEP_TYPES.find((t) => t.type === act.type)
+                              ?.label ?? act.type.replace(/_/g, " ")}
+                        )
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                <optgroup label="Quick Custom Hold Action">
+                  {SEQUENCE_STEP_TYPES.map((opt) => (
+                    <option key={opt.type} value={`custom:${opt.type}`}>
+                      Custom: {opt.label}
+                    </option>
+                  ))}
+                </optgroup>
               </select>
 
-              {eff.secondaryAction && (
+              {!eff.secondaryActionId && !eff.secondaryAction && (
+                <p className="hint">
+                  Holding this tile for 0.5s shows its details popup, or pick an action/folder above to trigger it.
+                </p>
+              )}
+
+              {eff.secondaryActionId && (
+                <p className="hint">
+                  Holding 0.5s triggers “
+                  {workingActionsById.get(eff.secondaryActionId)?.name ||
+                    "Selected action"}
+                  ”.
+                </p>
+              )}
+
+              {!eff.secondaryActionId && eff.secondaryAction && (
                 <LeafActionParamsEditor
                   actionType={eff.secondaryAction.type as LeafActionType}
                   parameters={eff.secondaryAction.parameters}
@@ -4193,6 +4490,7 @@ export function DeckEditor({
                       });
                     });
                   }}
+                  onPreviewSound={(params) => void handlePreviewSound(params)}
                   onError={(msg) => onToast(msg, false)}
                 />
               )}
