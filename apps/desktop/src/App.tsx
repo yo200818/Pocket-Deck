@@ -88,7 +88,7 @@ export function App() {
   const [autoPageOpen, setAutoPageOpen] = useState(false);
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
   const [appVersion, setAppVersion] = useState<string>(() =>
-    typeof __APP_VERSION__ === "string" ? normalizeVersion(__APP_VERSION__) : "1.2.4",
+    typeof __APP_VERSION__ === "string" ? normalizeVersion(__APP_VERSION__) : "1.2.5",
   );
   const checkedWhatsNewRef = useRef(false);
   const [activeTheme, setActiveTheme] = useState<ActiveAppThemePayload | null>(null);
@@ -672,16 +672,17 @@ export function App() {
 
           <button
             type="button"
-            className={`icon-btn${checking || installingUpdate ? " spin" : ""}`}
+            className="icon-btn"
             onClick={() => void handleCheckUpdates()}
             disabled={checking || installingUpdate}
             aria-label="Check for updates"
             title="Check Updates"
           >
-            <DeckIcon
-              name={checking || installingUpdate ? "refresh" : "download"}
-              size={16}
-            />
+            {checking || installingUpdate ? (
+              <span className="spinner" aria-hidden="true" />
+            ) : (
+              <DeckIcon name="download" size={16} />
+            )}
           </button>
         </div>
       </header>
@@ -857,6 +858,7 @@ export function App() {
                 disabled={savingObs}
                 style={{ alignSelf: "flex-end" }}
               >
+                {savingObs && <span className="spinner dark" aria-hidden="true" />}
                 {savingObs ? "Saving…" : "Save & Reconnect"}
               </button>
             </form>
@@ -890,7 +892,7 @@ export function App() {
       ) : (
         <div className="insp-empty">
           <div className="glyph-box">
-            <DeckIcon name="layers" size={20} />
+            <span className="spinner" aria-hidden="true" />
           </div>
           <b>Loading PocketDeck Studio…</b>
           Waiting for Tauri host runtime to load configuration.
@@ -906,26 +908,19 @@ export function App() {
 
       {toastMsg && (
         <div className="toast" role="status" key={toastMsg.t}>
-          <span className={toastMsg.tone === "progress" ? "spin" : undefined}>
-            <DeckIcon
-              name={
-                toastMsg.tone === "ok"
-                  ? "check"
-                  : toastMsg.tone === "error"
-                    ? "alert"
-                    : "refresh"
-              }
-              size={14}
-              style={{
-                color:
-                  toastMsg.tone === "ok"
-                    ? "#30d158"
-                    : toastMsg.tone === "error"
-                      ? "#ff8a82"
-                      : "#0a84ff",
-              }}
-            />
-          </span>
+          {toastMsg.tone === "progress" ? (
+            <span className="spinner" aria-hidden="true" />
+          ) : (
+            <span>
+              <DeckIcon
+                name={toastMsg.tone === "ok" ? "check" : "alert"}
+                size={14}
+                style={{
+                  color: toastMsg.tone === "ok" ? "#30d158" : "#ff8a82",
+                }}
+              />
+            </span>
+          )}
           <span>{toastMsg.msg}</span>
           {toastMsg.actionLabel && toastMsg.onAction && (
             <button

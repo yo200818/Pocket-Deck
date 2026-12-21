@@ -239,7 +239,8 @@ export function AudioMixerDrawer({
         <div className="hw-group">
           <div className="hw-section-row">
             <h2 className="hw-section-header">APP VOLUMES</h2>
-            <span className="hw-section-meta">
+            <span className="hw-section-meta skeleton-inline">
+              {!mixer && <span className="spinner" style={{ width: 12, height: 12 }} aria-hidden="true" />}
               {mixer ? `${mixer.sessions.length} active` : "Syncing…"}
             </span>
           </div>
@@ -301,7 +302,14 @@ export function AudioMixerDrawer({
             />
 
             {!mixer ? (
-              <p className="mixer-empty">Loading Windows audio sessions…</p>
+              <div role="status" aria-label="Loading Windows audio sessions">
+                {[0, 1].map((i) => (
+                  <div key={i} className="skeleton-row" style={{ borderTop: "1px solid #252830" }} aria-hidden="true">
+                    <span className="skeleton skeleton-line" />
+                    <span className="skeleton skeleton-line short" />
+                  </div>
+                ))}
+              </div>
             ) : mixer.sessions.length === 0 ? (
               <p className="mixer-empty">No active app audio sessions.</p>
             ) : (

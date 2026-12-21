@@ -912,7 +912,7 @@ export function App() {
     const fallback =
       typeof __APP_VERSION__ === "string"
         ? normalizeVersion(__APP_VERSION__)
-        : "1.2.4";
+        : "1.2.5";
     if (isAndroidNative && window.PocketDeckAndroid?.getAppVersion) {
       try {
         return normalizeVersion(
@@ -2161,7 +2161,11 @@ export function App() {
             title={`Check updates (v${appVersion})`}
             onClick={() => void checkForAndroidUpdate(true)}
           >
-            <HeaderIcon kind="update" />
+            {updateState.checking ? (
+              <span className="spinner" aria-hidden="true" />
+            ) : (
+              <HeaderIcon kind="update" />
+            )}
           </button>
         )}
 
@@ -2535,6 +2539,9 @@ export function App() {
                         }
                         onClick={() => void checkForAndroidUpdate(true)}
                       >
+                        {updateState.checking && (
+                          <span className="spinner" aria-hidden="true" />
+                        )}
                         {updateState.checking ? "Checking…" : "Check for Updates"}
                       </button>
                       {updateState.available && updateState.phase !== "downloading" && (
@@ -2689,10 +2696,13 @@ export function App() {
             {isAndroidNative && (
               <button
                 type="button"
-                className="pair-inline-btn"
+                className="pair-inline-btn skeleton-inline"
                 disabled={updateState.checking}
                 onClick={() => void checkForAndroidUpdate(true)}
               >
+                {updateState.checking && (
+                  <span className="spinner" aria-hidden="true" />
+                )}
                 {updateState.checking
                   ? "Checking Updates..."
                   : `Check Updates (v${appVersion})`}

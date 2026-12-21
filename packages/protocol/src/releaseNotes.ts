@@ -15,6 +15,28 @@ export const LAST_SEEN_VERSION_STORAGE_KEY = "pocketdeck_last_seen_version";
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.2.5",
+    date: "Dec 2026",
+    highlights: [
+      {
+        tag: "Fixed",
+        text: "The Installed Apps menu now fits cleanly inside the editor panel with smooth scrolling, neat padding, shortened long app IDs, and a single clean search highlight.",
+      },
+      {
+        tag: "Improved",
+        text: "Switched to the clean Inter font across Desktop Studio and mobile/web—built right in so it looks sharp even offline.",
+      },
+      {
+        tag: "Improved",
+        text: "Menus and selectors now open and close with smooth, snappy animations and rotating arrows that match the matte dark look.",
+      },
+      {
+        tag: "New",
+        text: "Added subtle loading placeholders and spinners while scanning apps, checking for updates, or syncing live stats and audio.",
+      },
+    ],
+  },
+  {
     version: "1.2.4",
     date: "Dec 2026",
     highlights: [

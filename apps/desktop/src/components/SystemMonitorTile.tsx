@@ -52,12 +52,35 @@ export function SystemMonitorTile({
   }
 
   if (metric === "network") {
-    const down = telemetry ? formatKbps(telemetry.networkDownKbps) : "—";
-    const up = telemetry ? formatKbps(telemetry.networkUpKbps) : "—";
+    if (!telemetry) {
+      return (
+        <div className="mon-tile" style={{ "--c": accent } as React.CSSProperties} aria-label={`${label} loading`}>
+          <span className="skeleton" style={{ width: 42, height: 10 }} aria-hidden="true" />
+          <span className="skeleton" style={{ width: 36, height: 10 }} aria-hidden="true" />
+          <span className="mon-sub">{label}</span>
+        </div>
+      );
+    }
+    const down = formatKbps(telemetry.networkDownKbps);
+    const up = formatKbps(telemetry.networkUpKbps);
     return (
       <div className="mon-tile" style={{ "--c": accent } as React.CSSProperties}>
         <span className="mon-net-line" style={{ color: accent }}>↓ {down}</span>
         <span className="mon-net-line" style={{ opacity: 0.78 }}>↑ {up}</span>
+        <span className="mon-sub">{label}</span>
+      </div>
+    );
+  }
+
+  if (!telemetry) {
+    const ringSize = Math.max(36, Math.round(size * 0.46));
+    return (
+      <div className="mon-tile" aria-label={`${label} loading`}>
+        <span
+          className="skeleton"
+          style={{ width: ringSize, height: ringSize, borderRadius: "50%" }}
+          aria-hidden="true"
+        />
         <span className="mon-sub">{label}</span>
       </div>
     );

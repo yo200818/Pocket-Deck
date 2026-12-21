@@ -50,12 +50,39 @@ export function SystemMonitorTile({
   }
 
   if (metric === "network") {
-    const down = telemetry ? formatKbps(telemetry.networkDownKbps) : "—";
-    const up = telemetry ? formatKbps(telemetry.networkUpKbps) : "—";
+    if (!telemetry) {
+      return (
+        <div className="mon-tile mon-net" style={{ "--c": accent } as CSSProperties} aria-label={`${label} loading`}>
+          <span className="skeleton" style={{ width: 46, height: 10 }} aria-hidden="true" />
+          <span className="skeleton" style={{ width: 38, height: 10 }} aria-hidden="true" />
+          <span className="mon-sub">{label}</span>
+        </div>
+      );
+    }
+    const down = formatKbps(telemetry.networkDownKbps);
+    const up = formatKbps(telemetry.networkUpKbps);
     return (
       <div className="mon-tile mon-net" style={{ "--c": accent } as CSSProperties}>
         <span className="mon-net-down" style={{ color: accent }}>↓ {down}</span>
         <span className="mon-net-up">↑ {up}</span>
+        <span className="mon-sub">{label}</span>
+      </div>
+    );
+  }
+
+  if (!telemetry) {
+    return (
+      <div className="mon-tile" aria-label={`${label} loading`}>
+        <span
+          className="skeleton"
+          style={{
+            width: "min(50px, calc(var(--key) * 0.5))",
+            height: "min(50px, calc(var(--key) * 0.5))",
+            borderRadius: "50%",
+          }}
+          aria-hidden="true"
+        />
+        <span className="skeleton" style={{ width: "72%", height: 3 }} aria-hidden="true" />
         <span className="mon-sub">{label}</span>
       </div>
     );

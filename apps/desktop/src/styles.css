@@ -11,7 +11,8 @@
   --green: #30d158;
   --red: #ff453a;
   --rim: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --sans: "Geist", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-sans: "Inter", system-ui, sans-serif;
+  --sans: "Inter", system-ui, sans-serif;
   --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -1145,6 +1146,8 @@ body.deck-dragging * {
 }
 
 .insp-body {
+  position: relative;
+  z-index: 1;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -1732,6 +1735,8 @@ textarea.input {
 }
 
 .footer {
+  position: relative;
+  z-index: 10;
   flex: none;
   display: flex;
   align-items: center;
@@ -2304,6 +2309,7 @@ textarea.input {
 }
 
 .launch-picker-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2311,35 +2317,101 @@ textarea.input {
   flex-wrap: wrap;
 }
 
+.launch-picker-row:has(.store-app-dropdown.is-open) {
+  margin-bottom: 248px;
+}
+
 .store-app-picker {
-  position: relative;
+  position: static;
 }
 
 .store-app-dropdown {
   position: absolute;
   top: calc(100% + 6px);
+  left: 0;
   right: 0;
-  width: 280px;
+  width: 100%;
+  box-sizing: border-box;
+  max-height: 240px;
+  overflow-y: auto;
   z-index: 45;
   padding: 8px;
-  border-radius: 12px;
-  background: rgba(20, 20, 24, 0.96);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.1),
-    0 0 0 1px rgba(255, 255, 255, 0.08),
-    0 18px 40px -10px rgba(0, 0, 0, 0.85);
+  border-radius: 10px;
+  background: #16181e;
+  border: 1px solid #252830;
+  box-shadow: 0 18px 40px -10px rgba(0, 0, 0, 0.85);
   display: flex;
   flex-direction: column;
   gap: 6px;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(-4px) scale(0.96);
+  transform-origin: top left;
+  transition:
+    opacity 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    visibility 140ms cubic-bezier(0.16, 1, 0.3, 1);
+  scrollbar-width: thin;
+  scrollbar-color: #2e323c transparent;
+}
+
+.store-app-dropdown.is-open,
+.store-app-dropdown[data-open="true"] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
+}
+
+.store-app-dropdown::-webkit-scrollbar {
+  width: 6px;
+}
+
+.store-app-dropdown::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.store-app-dropdown::-webkit-scrollbar-thumb {
+  background: #2e323c;
+  border-radius: 999px;
+}
+
+.store-app-search {
+  width: 100%;
+  box-sizing: border-box;
+  flex: none;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #252830;
+  background: #0c0d10;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.3;
+  outline: none;
+  box-shadow: none;
+  transition: border-color 120ms ease;
+}
+
+.store-app-search:focus,
+.store-app-search:focus-visible {
+  outline: none;
+  outline-offset: 0;
+  box-shadow: none;
+  border-color: rgba(10, 132, 255, 0.85);
+}
+
+.store-app-search::placeholder {
+  color: var(--faint);
 }
 
 .store-app-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: 220px;
+  flex: 1;
+  min-height: 0;
+  max-height: 184px;
   overflow-y: auto;
   padding-right: 2px;
   scrollbar-width: thin;
@@ -2366,12 +2438,14 @@ textarea.input {
 .store-app-row {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   width: 100%;
-  padding: 6px 8px;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 8px 10px;
   border-radius: 8px;
   text-align: left;
-  transition: background 0.12s ease;
+  transition: background 100ms ease;
 }
 
 .store-app-row:hover {
@@ -2379,7 +2453,10 @@ textarea.input {
 }
 
 .store-app-row strong {
-  font-size: 12px;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--text);
   overflow: hidden;
@@ -2388,7 +2465,10 @@ textarea.input {
 }
 
 .store-app-row small {
-  font-size: 10px;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  font-size: 10.5px;
   color: var(--muted);
   font-family: var(--mono);
   overflow: hidden;
@@ -2648,4 +2728,135 @@ textarea.input {
 
 .whatsnew-got-it:hover {
   opacity: 0.9;
+}
+
+/* ---------- Snappy Dropdown Trigger & Menu ---------- */
+.dropdown-trigger .dropdown-chevron,
+[aria-expanded] .dropdown-chevron {
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: center;
+  flex: none;
+}
+
+.dropdown-trigger[aria-expanded="true"] .dropdown-chevron,
+[aria-expanded="true"] .dropdown-chevron {
+  transform: rotate(180deg);
+}
+
+.dropdown-menu {
+  background: #16181e;
+  border: 1px solid #252830;
+  border-radius: 10px;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(-4px) scale(0.96);
+  transform-origin: top left;
+  transition:
+    opacity 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    visibility 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.dropdown-menu.is-open,
+.dropdown-menu[data-open="true"] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
+}
+
+.dropdown-item {
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.dropdown-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* ---------- Loading Animations (Skeleton Shimmer & Inline Spinner) ---------- */
+@keyframes skeletonShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.skeleton {
+  background: linear-gradient(
+    90deg,
+    #1f222a 25%,
+    #2e333f 50%,
+    #1f222a 75%
+  );
+  background-size: 200% 100%;
+  animation: skeletonShimmer 1.4s infinite linear;
+  border-radius: 6px;
+}
+
+.skeleton-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+}
+
+.skeleton-line {
+  height: 11px;
+  width: 62%;
+}
+
+.skeleton-line.short {
+  height: 9px;
+  width: 42%;
+}
+
+.skeleton-line.full {
+  width: 100%;
+}
+
+.skeleton-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 4px 10px 2px;
+}
+
+@keyframes inlineSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border: 2px solid rgba(255, 255, 255, 0.16);
+  border-top-color: #f3f4f6;
+  border-radius: 50%;
+  animation: inlineSpin 0.7s linear infinite;
+  will-change: transform;
+}
+
+.spinner.dark {
+  border-color: rgba(11, 13, 16, 0.2);
+  border-top-color: #0b0d10;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton,
+  .spinner,
+  .dropdown-menu,
+  .dropdown-chevron,
+  .store-app-dropdown {
+    animation: none !important;
+    transition-duration: 0s !important;
+  }
 }

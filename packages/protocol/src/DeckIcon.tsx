@@ -369,6 +369,7 @@ const ICON_SVG: Record<string, ReactNode> = {
   ),
   stop: <rect width="14" height="14" x="5" y="5" rx="2" />,
   "chevron-right": <path d="m9 18 6-6-6-6" />,
+  "chevron-down": <path d="m6 9 6 6 6-6" />,
   pause: (
     <>
       <rect x="6" y="4" width="4" height="16" rx="1" />

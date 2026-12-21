@@ -222,9 +222,18 @@ export function AutoPageModal({
 
         <div className="auto-page-list" role="list" aria-label="Running applications">
           {loading ? (
-            <p className="hint" style={{ padding: "12px 4px" }}>
-              Scanning open Windows apps…
-            </p>
+            <>
+              <div className="skeleton-status" role="status" aria-live="polite">
+                <span className="spinner" aria-hidden="true" />
+                <span>Scanning open Windows apps…</span>
+              </div>
+              {[0, 1, 2, 3].map((i) => (
+                <div key={i} className="skeleton-row" aria-hidden="true">
+                  <span className="skeleton skeleton-line" />
+                  <span className="skeleton skeleton-line short" />
+                </div>
+              ))}
+            </>
           ) : apps.length === 0 ? (
             <p className="hint" style={{ padding: "12px 4px" }}>
               No windowed apps found. Browse for any .exe below.
@@ -236,7 +245,7 @@ export function AutoPageModal({
                 <button
                   key={app.fullPath}
                   type="button"
-                  className="auto-page-row"
+                  className="auto-page-row dropdown-item"
                   role="listitem"
                   disabled={busyPath !== null}
                   onClick={() => void handleGenerate(app.fullPath, app.displayName)}
@@ -254,7 +263,10 @@ export function AutoPageModal({
                     <span className="auto-page-badge">{category}</span>
                   )}
                   {busyPath === app.fullPath && (
-                    <span className="auto-page-badge">Building…</span>
+                    <span className="auto-page-badge" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                      <span className="spinner" style={{ width: 11, height: 11 }} aria-hidden="true" />
+                      Building…
+                    </span>
                   )}
                 </button>
               );

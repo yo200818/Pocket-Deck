@@ -103,9 +103,20 @@ function StoreAppPicker({
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState("");
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    const focusTimer = window.setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 30);
+    const rafId = window.requestAnimationFrame(() => {
+      dropdownRef.current?.scrollIntoView({
+        block: "nearest",
+        behavior: "smooth",
+      });
+    });
     const onDocClick = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
@@ -114,12 +125,15 @@ function StoreAppPicker({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
+        e.stopImmediatePropagation();
         setOpen(false);
       }
     };
     window.addEventListener("mousedown", onDocClick);
     window.addEventListener("keydown", onKey, true);
     return () => {
+      window.clearTimeout(focusTimer);
+      window.cancelAnimationFrame(rafId);
       window.removeEventListener("mousedown", onDocClick);
       window.removeEventListener("keydown", onKey, true);
     };
@@ -155,59 +169,79 @@ function StoreAppPicker({
     <div className="store-app-picker" ref={rootRef}>
       <button
         type="button"
-        className="btn2"
+        className="btn2 dropdown-trigger"
         aria-expanded={open}
+        aria-haspopup="listbox"
         onClick={handleToggle}
       >
-        <DeckIcon name="app" size={13} /> Installed Apps
+        {loading ? (
+          <span className="spinner" aria-hidden="true" />
+        ) : (
+          <DeckIcon name="app" size={13} />
+        )}
+        <span>Installed Apps</span>
+        <DeckIcon name="chevron-down" size={13} className="dropdown-chevron" />
       </button>
-      {open && (
-        <div
-          className="store-app-dropdown"
-          role="dialog"
-          aria-label="Installed Apps (incl. Microsoft Store)"
-        >
-          <input
-            type="text"
-            className="input"
-            placeholder="Search installed / Store apps…"
-            aria-label="Search installed apps"
-            autoFocus
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          <div className="store-app-list" role="list">
-            {loading ? (
-              <p className="hint" style={{ padding: "8px 4px", margin: 0 }}>
-                Scanning Start Menu &amp; Store apps…
-              </p>
-            ) : filtered.length === 0 ? (
-              <p className="hint" style={{ padding: "8px 4px", margin: 0 }}>
-                {apps.length === 0
-                  ? "No installed apps found."
-                  : "No matches found."}
-              </p>
-            ) : (
-              filtered.map((app) => (
-                <button
-                  key={app.appId}
-                  type="button"
-                  role="listitem"
-                  className="store-app-row"
-                  onClick={() => {
-                    onSelect(app);
-                    setOpen(false);
-                    setQuery("");
-                  }}
-                >
-                  <strong>{app.name}</strong>
-                  <small>{app.appId}</small>
-                </button>
-              ))
-            )}
-          </div>
+      <div
+        ref={dropdownRef}
+        className={`store-app-dropdown dropdown-menu${open ? " is-open" : ""}`}
+        data-open={open ? "true" : "false"}
+        aria-hidden={!open}
+        role="dialog"
+        aria-label="Installed Apps (incl. Microsoft Store)"
+      >
+        <input
+          ref={searchInputRef}
+          type="text"
+          className="store-app-search"
+          placeholder="Search installed / Store apps…"
+          aria-label="Search installed apps"
+          tabIndex={open ? 0 : -1}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        <div className="store-app-list" role="list">
+          {loading ? (
+            <>
+              <div className="skeleton-status" role="status" aria-live="polite">
+                <span className="spinner" aria-hidden="true" />
+                <span>Scanning Start Menu &amp; Store apps…</span>
+              </div>
+              {[0, 1, 2, 3].map((i) => (
+                <div key={i} className="skeleton-row" aria-hidden="true">
+                  <span className="skeleton skeleton-line" />
+                  <span className="skeleton skeleton-line short" />
+                </div>
+              ))}
+            </>
+          ) : filtered.length === 0 ? (
+            <p className="hint" style={{ padding: "8px 10px", margin: 0 }}>
+              {apps.length === 0
+                ? "No installed apps found."
+                : "No matches found."}
+            </p>
+          ) : (
+            filtered.map((app) => (
+              <button
+                key={app.appId}
+                type="button"
+                role="listitem"
+                tabIndex={open ? 0 : -1}
+                className="store-app-row dropdown-item"
+                title={`${app.name}\n${app.appId}`}
+                onClick={() => {
+                  onSelect(app);
+                  setOpen(false);
+                  setQuery("");
+                }}
+              >
+                <strong>{app.name}</strong>
+                <small>{app.appId}</small>
+              </button>
+            ))
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 }
