@@ -650,6 +650,19 @@ impl ServerRuntime {
 
             if let Some((exe_name, full_path)) = fg_info {
                 none_ticks = 0;
+                // Ignore transient Windows system overlays, background helpers, and PocketDeck itself.
+                if crate::actions::is_excluded_system_app(&exe_name) || is_pocketdeck_exe(&exe_name)
+                {
+                    tokio::select! {
+                        _ = shutdown_rx.wait_for(|v| *v) => break,
+                        _ = self.config_changed_notify.notified() => {
+                            last_fg_exe = None;
+                            none_ticks = 0;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(750)) => {}
+                    }
+                    continue;
+                }
                 let norm_exe = normalize_exe_basename(&exe_name);
                 let changed = !norm_exe.is_empty()
                     && last_fg_exe

@@ -25,6 +25,7 @@ interface AutoPageModalProps {
 }
 
 const APP_CATEGORY_BY_EXE: Record<string, string> = {
+  "antigravity.exe": "IDE",
   "code.exe": "IDE",
   "code - insiders.exe": "IDE",
   "cursor.exe": "IDE",
@@ -33,6 +34,12 @@ const APP_CATEGORY_BY_EXE: Record<string, string> = {
   "idea64.exe": "IDE",
   "pycharm64.exe": "IDE",
   "webstorm64.exe": "IDE",
+  "clion64.exe": "IDE",
+  "goland64.exe": "IDE",
+  "rider64.exe": "IDE",
+  "rubymine64.exe": "IDE",
+  "phpstorm64.exe": "IDE",
+  "datagrip64.exe": "IDE",
   "chrome.exe": "Browser",
   "msedge.exe": "Browser",
   "firefox.exe": "Browser",
@@ -55,6 +62,10 @@ const APP_CATEGORY_BY_EXE: Record<string, string> = {
   "vlc.exe": "Media",
   "wmplayer.exe": "Media",
   "microsoft.media.player.exe": "Media",
+  "youtube music.exe": "Media",
+  "youtube-music.exe": "Media",
+  "ytmdesktop.exe": "Media",
+  "pear-desktop.exe": "Media",
   "audacity.exe": "Media",
   "obs64.exe": "Streaming",
   "obs32.exe": "Streaming",

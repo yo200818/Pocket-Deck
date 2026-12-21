@@ -107,25 +107,19 @@ pub fn detect_template_kind(exe_name: &str) -> AppTemplateKind {
 /// Filters out Windows desktop shell/background processes from automatic profile creation.
 pub fn should_auto_create_for_exe(exe_name: &str) -> bool {
     let lower = exe_name.trim().to_ascii_lowercase();
-    if lower.is_empty() || !lower.ends_with(".exe") {
+    if lower.is_empty()
+        || !lower.ends_with(".exe")
+        || crate::actions::is_excluded_system_app(&lower)
+    {
         return false;
     }
     !matches!(
         lower.as_str(),
         "explorer.exe"
-            | "dwm.exe"
-            | "searchhost.exe"
             | "searchapp.exe"
-            | "shellexperiencehost.exe"
-            | "startmenuexperiencehost.exe"
-            | "applicationframehost.exe"
-            | "lockapp.exe"
             | "taskmgr.exe"
-            | "textinputhost.exe"
-            | "systemsettings.exe"
             | "logonui.exe"
             | "pocketdeck.exe"
-            | "pocketdeck-desktop.exe"
             | "pocketdeck-client.exe"
             | "consent.exe"
     )

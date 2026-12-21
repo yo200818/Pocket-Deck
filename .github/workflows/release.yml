@@ -236,6 +236,16 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
+      - name: Cache Gradle wrapper and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ runner.os }}-${{ hashFiles('apps/client/src-tauri/Cargo.lock', 'apps/client/package.json') }}
+          restore-keys: |
+            gradle-android-${{ runner.os }}-
+
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
@@ -273,7 +283,21 @@ jobs:
           npm --workspace=apps/client run android:prepare
 
       - name: Build Android release APK
-        run: npm --workspace=apps/client run tauri -- android build --apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            echo "Android APK build attempt ${attempt}/3..."
+            if npm --workspace=apps/client run tauri -- android build --apk; then
+              exit 0
+            fi
+            if [[ "${attempt}" -lt 3 ]]; then
+              wait_secs=$((attempt * 30))
+              echo "::warning::Android APK build attempt ${attempt} failed (e.g. transient Maven 429 rate limit). Retrying in ${wait_secs}s..."
+              sleep "${wait_secs}"
+            fi
+          done
+          exit 1
 
       - name: Align, sign, verify, and stage Android APK
         shell: bash

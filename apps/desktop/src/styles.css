@@ -436,6 +436,8 @@ svg.i {
   gap: 4px;
   max-height: 220px;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #2e323c transparent;
 }
 
 .sub-label {
@@ -1153,15 +1155,28 @@ body.deck-dragging * {
 }
 
 .insp-body::-webkit-scrollbar,
-.sidebar::-webkit-scrollbar {
-  width: 8px;
+.sidebar::-webkit-scrollbar,
+.devices::-webkit-scrollbar {
+  width: 6px;
+}
+
+.insp-body::-webkit-scrollbar-track,
+.sidebar::-webkit-scrollbar-track,
+.devices::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .insp-body::-webkit-scrollbar-thumb,
-.sidebar::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  border: 2px solid var(--panel);
+.sidebar::-webkit-scrollbar-thumb,
+.devices::-webkit-scrollbar-thumb {
+  background: #2e323c;
+  border-radius: 999px;
+}
+
+.insp-body::-webkit-scrollbar-thumb:hover,
+.sidebar::-webkit-scrollbar-thumb:hover,
+.devices::-webkit-scrollbar-thumb:hover {
+  background: #3d4250;
 }
 
 .key-head {
@@ -2259,6 +2274,15 @@ textarea.input {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-height: 0;
+  opacity: 0;
+  transition: opacity 0.14s ease, max-height 0.14s ease;
+}
+
+.auto-page-row:hover .auto-page-meta small,
+.auto-page-row:focus-visible .auto-page-meta small {
+  max-height: 16px;
+  opacity: 0.78;
 }
 
 .auto-page-badge {

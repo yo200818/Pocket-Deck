@@ -1346,6 +1346,18 @@ mod platform {
         ) -> i32;
         fn IsWindowVisible(hwnd: isize) -> i32;
         fn GetWindowTextLengthW(hwnd: isize) -> i32;
+        fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
+        fn GetWindowLongW(hwnd: isize, n_index: i32) -> i32;
+        fn GetWindow(hwnd: isize, u_cmd: u32) -> isize;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
     }
 
     #[link(name = "kernel32")]
@@ -1534,8 +1546,27 @@ mod platform {
 
     pub fn enumerate_running_windowed_apps() -> Vec<(String, String)> {
         use std::collections::HashMap;
+        const GWL_EXSTYLE: i32 = -20;
+        const GW_OWNER: u32 = 4;
+        const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
+        const WS_EX_APPWINDOW: i32 = 0x0004_0000;
+
         unsafe extern "system" fn enum_proc(hwnd: isize, l_param: isize) -> i32 {
             if IsWindowVisible(hwnd) == 0 || GetWindowTextLengthW(hwnd) <= 0 {
+                return 1;
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let is_app_window = (ex_style & WS_EX_APPWINDOW) != 0;
+            if !is_app_window
+                && ((ex_style & WS_EX_TOOLWINDOW) != 0 || GetWindow(hwnd, GW_OWNER) != 0)
+            {
+                return 1;
+            }
+            let mut rect = WinRect::default();
+            if GetWindowRect(hwnd, &mut rect) == 0
+                || rect.right <= rect.left
+                || rect.bottom <= rect.top
+            {
                 return 1;
             }
             let mut pid: u32 = 0;
