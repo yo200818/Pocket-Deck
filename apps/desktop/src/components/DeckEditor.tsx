@@ -84,6 +84,134 @@ interface ButtonDraft {
   secondaryActionId: string | null;
 }
 
+interface StoreAppInfo {
+  name: string;
+  appId: string;
+}
+
+let cachedStoreApps: StoreAppInfo[] | null = null;
+
+function StoreAppPicker({
+  onSelect,
+  onError,
+}: {
+  onSelect: (app: StoreAppInfo) => void;
+  onError: (msg: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [apps, setApps] = useState<StoreAppInfo[]>(cachedStoreApps ?? []);
+  const [loading, setLoading] = useState(false);
+  const [query, setQuery] = useState("");
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [open]);
+
+  const handleToggle = () => {
+    const next = !open;
+    setOpen(next);
+    if (next && cachedStoreApps === null && !loading) {
+      setLoading(true);
+      void invoke<StoreAppInfo[]>("list_store_apps")
+        .then((list) => {
+          cachedStoreApps = list;
+          setApps(list);
+        })
+        .catch((err) => {
+          onError(`Could not load installed apps: ${String(err)}`);
+        })
+        .finally(() => setLoading(false));
+    }
+  };
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return apps;
+    return apps.filter(
+      (a) =>
+        a.name.toLowerCase().includes(q) || a.appId.toLowerCase().includes(q),
+    );
+  }, [apps, query]);
+
+  return (
+    <div className="store-app-picker" ref={rootRef}>
+      <button
+        type="button"
+        className="btn2"
+        aria-expanded={open}
+        onClick={handleToggle}
+      >
+        <DeckIcon name="app" size={13} /> Installed Apps
+      </button>
+      {open && (
+        <div
+          className="store-app-dropdown"
+          role="dialog"
+          aria-label="Installed Apps (incl. Microsoft Store)"
+        >
+          <input
+            type="text"
+            className="input"
+            placeholder="Search installed / Store apps…"
+            aria-label="Search installed apps"
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <div className="store-app-list" role="list">
+            {loading ? (
+              <p className="hint" style={{ padding: "8px 4px", margin: 0 }}>
+                Scanning Start Menu &amp; Store apps…
+              </p>
+            ) : filtered.length === 0 ? (
+              <p className="hint" style={{ padding: "8px 4px", margin: 0 }}>
+                {apps.length === 0
+                  ? "No installed apps found."
+                  : "No matches found."}
+              </p>
+            ) : (
+              filtered.map((app) => (
+                <button
+                  key={app.appId}
+                  type="button"
+                  role="listitem"
+                  className="store-app-row"
+                  onClick={() => {
+                    onSelect(app);
+                    setOpen(false);
+                    setQuery("");
+                  }}
+                >
+                  <strong>{app.name}</strong>
+                  <small>{app.appId}</small>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 type StudioKey = ButtonItem & {
   isNew?: boolean;
 };
@@ -4086,6 +4214,8 @@ export function DeckEditor({
                         })
                       }
                     />
+                  </div>
+                  <div className="launch-picker-row">
                     <button
                       type="button"
                       className="btn2"
@@ -4093,9 +4223,27 @@ export function DeckEditor({
                     >
                       <DeckIcon name="folder" size={13} /> Browse .exe…
                     </button>
+                    <StoreAppPicker
+                      onSelect={(app) => {
+                        const uri = `shell:AppsFolder\\${app.appId}`;
+                        const isDefaultLabel = DEFAULT_LABELS.has(
+                          (eff.label || "").trim().toLowerCase(),
+                        );
+                        patchSelected({
+                          ...(isDefaultLabel && app.name ? { label: app.name } : {}),
+                          action: {
+                            ...eff.action,
+                            type: "launch_app",
+                            name: app.name ? `Launch ${app.name}` : eff.action.name,
+                            parameters: { app_path: uri },
+                          },
+                        });
+                      }}
+                      onError={(msg) => onToast(msg, false)}
+                    />
                   </div>
                   <p className="hint">
-                    Supports .exe paths with arguments (up to 1024 chars), deep links (discord://, steam://), and shell:AppsFolder IDs.
+                    Supports .exe paths with arguments (up to 1024 chars), deep links (discord://, steam://), and Microsoft Store shell:AppsFolder IDs.
                   </p>
                 </div>
               )}
@@ -4704,7 +4852,7 @@ export function DeckEditor({
                   )}
 
                   <p className="hint">
-                    Connects to OBS WebSocket v5 on 127.0.0.1:4455 (configure password in the OBS topbar menu).
+                    Connects to OBS WebSocket v5 on 127.0.0.1:4455 (configure password in Studio Settings).
                   </p>
                 </div>
               )}

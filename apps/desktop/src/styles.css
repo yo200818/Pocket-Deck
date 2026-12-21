@@ -2303,6 +2303,99 @@ textarea.input {
   border-top: 1px solid var(--line);
 }
 
+.launch-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+
+.store-app-picker {
+  position: relative;
+}
+
+.store-app-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 280px;
+  z-index: 45;
+  padding: 8px;
+  border-radius: 12px;
+  background: rgba(20, 20, 24, 0.96);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 0 0 1px rgba(255, 255, 255, 0.08),
+    0 18px 40px -10px rgba(0, 0, 0, 0.85);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.store-app-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: #2e323c transparent;
+}
+
+.store-app-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.store-app-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.store-app-list::-webkit-scrollbar-thumb {
+  background: #2e323c;
+  border-radius: 999px;
+}
+
+.store-app-list::-webkit-scrollbar-thumb:hover {
+  background: #3d4250;
+}
+
+.store-app-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.store-app-row:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.store-app-row strong {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.store-app-row small {
+  font-size: 10px;
+  color: var(--muted);
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .mon-tile {
   display: flex;
   flex-direction: column;
@@ -2367,4 +2460,192 @@ textarea.input {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ---------- What's New Changelog Modal ---------- */
+.whatsnew-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.whatsnew-modal {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(460px, calc(100vw - 32px));
+  max-height: min(560px, calc(100vh - 64px));
+  z-index: 61;
+  background: #16181e;
+  border: 1px solid #252830;
+  border-radius: 16px;
+  box-shadow: 0 32px 72px -16px rgba(0, 0, 0, 0.9);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.whatsnew-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid #252830;
+}
+
+.whatsnew-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: #f3f4f6;
+}
+
+.whatsnew-date {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: #8e93a1;
+}
+
+.whatsnew-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  scrollbar-width: thin;
+  scrollbar-color: #2e323c transparent;
+}
+
+.whatsnew-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.whatsnew-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.whatsnew-body::-webkit-scrollbar-thumb {
+  background: #2e323c;
+  border-radius: 999px;
+}
+
+.whatsnew-body::-webkit-scrollbar-thumb:hover {
+  background: #3d4250;
+}
+
+.whatsnew-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.whatsnew-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #d6dae3;
+}
+
+.whatsnew-badge {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  letter-spacing: 0.01em;
+  margin-top: 1px;
+  border: 1px solid transparent;
+}
+
+.whatsnew-badge.is-new {
+  color: #7ee787;
+  background: rgba(48, 209, 88, 0.12);
+  border-color: rgba(48, 209, 88, 0.25);
+}
+
+.whatsnew-badge.is-fixed {
+  color: #79c0ff;
+  background: rgba(10, 132, 255, 0.12);
+  border-color: rgba(10, 132, 255, 0.25);
+}
+
+.whatsnew-badge.is-improved {
+  color: #d2a8ff;
+  background: rgba(191, 90, 242, 0.12);
+  border-color: rgba(191, 90, 242, 0.25);
+}
+
+.whatsnew-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.whatsnew-history {
+  padding-top: 12px;
+  border-top: 1px solid #252830;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.whatsnew-history-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #7c8291;
+}
+
+.whatsnew-prev-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.whatsnew-prev-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #e5e7eb;
+}
+
+.whatsnew-prev-head span {
+  font-size: 11px;
+  color: #7c8291;
+}
+
+.whatsnew-foot {
+  padding: 12px 18px 16px;
+  border-top: 1px solid #252830;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.whatsnew-got-it {
+  height: 32px;
+  padding: 0 18px;
+  border-radius: 9px;
+  background: #f3f4f6;
+  color: #0b0d10;
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: opacity 0.12s ease;
+}
+
+.whatsnew-got-it:hover {
+  opacity: 0.9;
 }

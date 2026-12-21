@@ -142,6 +142,13 @@ async fn save_studio_settings(
 }
 
 #[tauri::command]
+async fn list_store_apps() -> Result<Vec<actions::StoreAppInfo>, String> {
+    tokio::task::spawn_blocking(actions::list_store_apps)
+        .await
+        .map_err(|err| format!("Failed to list installed apps: {err}"))?
+}
+
+#[tauri::command]
 async fn list_running_apps(
     runtime: State<'_, Arc<ServerRuntime>>,
 ) -> Result<Vec<RunningAppInfo>, String> {
@@ -766,6 +773,7 @@ pub fn run() {
             save_studio_settings,
             read_diagnostic_log,
             list_running_apps,
+            list_store_apps,
             generate_basic_page,
             get_system_telemetry,
             get_audio_mixer_state,

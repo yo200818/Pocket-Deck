@@ -963,6 +963,106 @@ pub fn is_excluded_system_app(exe_name: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreAppInfo {
+    pub name: String,
+    pub app_id: String,
+}
+
+fn is_clutter_store_app(name: &str, app_id: &str) -> bool {
+    let lower_name = name.trim().to_ascii_lowercase();
+    let lower_id = app_id.trim().to_ascii_lowercase();
+    if lower_name.is_empty() || lower_id.is_empty() {
+        return true;
+    }
+    const BLOCKED_ID_PREFIXES: &[&str] = &[
+        "microsoft.windows.shellexperiencehost",
+        "microsoft.windows.startmenuexperiencehost",
+        "microsoft.windows.search",
+        "microsoft.lockapp",
+        "microsoftwindows.client.cbs",
+        "windows.immersivecontrolpanel",
+        "microsoft.windows.cortana",
+        "microsoft.windows.oobenetworkconnectionflow",
+        "microsoft.windows.contentdeliverymanager",
+        "microsoft.aad.brokerplugin",
+        "microsoft.accountscontrol",
+        "microsoft.creddialoghost",
+        "microsoft.windows.cloudexperiencehost",
+        "microsoft.windows.peopleexperiencehost",
+        "com.pocketdeck.",
+    ];
+    if BLOCKED_ID_PREFIXES
+        .iter()
+        .any(|prefix| lower_id.starts_with(prefix))
+    {
+        return true;
+    }
+    if lower_id.contains("textinputhost")
+        || lower_id.contains("runtimebroker")
+        || lower_id.contains("nvidia overlay")
+        || lower_id.contains("applicationframehost")
+    {
+        return true;
+    }
+    matches!(
+        lower_name.as_str(),
+        "pocketdeck" | "pocketdeck studio" | "settings" | "get help" | "tips"
+    )
+}
+
+/// Parses `Get-StartApps | ConvertTo-Json -Compress` output (supports both array and single object).
+pub fn parse_start_apps_json(raw: &str) -> Result<Vec<StoreAppInfo>, String> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|err| format!("Failed to parse StartApps JSON: {err}"))?;
+    let items: Vec<&serde_json::Value> = match &val {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        obj @ serde_json::Value::Object(_) => vec![obj],
+        _ => return Ok(Vec::new()),
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let name = item
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let app_id = item
+            .get("AppID")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if is_clutter_store_app(name, app_id) {
+            continue;
+        }
+        let target_uri = format!("shell:AppsFolder\\{app_id}");
+        if validate_launch_target(&target_uri).is_err() {
+            continue;
+        }
+        let dedup_key = app_id.to_ascii_lowercase();
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        out.push(StoreAppInfo {
+            name: name.to_string(),
+            app_id: app_id.to_string(),
+        });
+    }
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
+    Ok(out)
+}
+
+pub fn list_store_apps() -> Result<Vec<StoreAppInfo>, String> {
+    platform::list_store_apps()
+}
+
 pub fn enumerate_running_windowed_apps() -> Vec<(String, String)> {
     platform::enumerate_running_windowed_apps()
 }
@@ -2277,6 +2377,29 @@ mod platform {
         })
     }
 
+    pub fn list_store_apps() -> Result<Vec<super::StoreAppInfo>, String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let output = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-StartApps | ConvertTo-Json -Compress",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|err| format!("Failed to run Get-StartApps: {err}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("Get-StartApps failed: {}", stderr.trim()));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        super::parse_start_apps_json(&stdout)
+    }
+
     pub fn launch_target(target: &crate::config::ValidatedLaunchTarget) -> Result<(), String> {
         match target {
             crate::config::ValidatedLaunchTarget::Executable { path, args } => {
@@ -2303,6 +2426,13 @@ mod platform {
                 Ok(())
             }
             crate::config::ValidatedLaunchTarget::Uri(uri) => {
+                if uri.to_ascii_lowercase().starts_with("shell:appsfolder\\") {
+                    Command::new("explorer.exe")
+                        .arg(uri)
+                        .spawn()
+                        .map_err(|err| format!("Failed to launch Store app '{uri}': {err}"))?;
+                    return Ok(());
+                }
                 let op: Vec<u16> = "open\0".encode_utf16().collect();
                 let target_w: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
                 let res = unsafe {
@@ -3514,6 +3644,10 @@ mod platform {
         None
     }
 
+    pub fn list_store_apps() -> Result<Vec<super::StoreAppInfo>, String> {
+        Ok(Vec::new())
+    }
+
     pub fn enumerate_running_windowed_apps() -> Vec<(String, String)> {
         Vec::new()
     }
@@ -3953,5 +4087,27 @@ mod tests {
         )
         .await;
         assert_eq!(sec_res.status, ActionStatus::Succeeded);
+    }
+
+    #[test]
+    fn parse_start_apps_json_filters_clutter_and_handles_single_or_array() {
+        let single = r#"{"Name":"WhatsApp","AppID":"5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"}"#;
+        let parsed_single = parse_start_apps_json(single).expect("single object parses");
+        assert_eq!(parsed_single.len(), 1);
+        assert_eq!(parsed_single[0].name, "WhatsApp");
+
+        let array = r#"[
+            {"Name":"Spotify","AppID":"SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"},
+            {"Name":"","AppID":"Empty.Name"},
+            {"Name":"Missing ID","AppID":""},
+            {"Name":"Shell","AppID":"Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy!App"},
+            {"Name":"Bad","AppID":"Foo&Bar!App"},
+            {"Name":"PocketDeck","AppID":"com.pocketdeck.desktop"},
+            {"Name":"spotify dup","AppID":"spotifyab.spotifymusic_zpdnekdrzrea0!spotify"},
+            {"Name":"Calculator","AppID":"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"}
+        ]"#;
+        let parsed = parse_start_apps_json(array).expect("array parses");
+        let names: Vec<&str> = parsed.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["Calculator", "Spotify"]);
     }
 }

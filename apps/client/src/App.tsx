@@ -11,10 +11,13 @@ import {
 } from "react";
 import {
   DeckIcon,
+  LAST_SEEN_VERSION_STORAGE_KEY,
   SYSTEM_CONTROL_OPTIONS,
   extractDominantAccentFromDataUrl,
+  formatVersionNotesFallback,
   getCachedIconAccent,
   isAutoOrNeutralColor,
+  normalizeVersion,
   resolveBrandAccentForAction,
   type ActionConfig,
   type ButtonItem,
@@ -26,6 +29,9 @@ import {
 } from "@pocketdeck/protocol";
 import { AudioMixerDrawer } from "./components/AudioMixerDrawer";
 import { SystemMonitorTile } from "./components/SystemMonitorTile";
+import { WhatsNewModal } from "./components/WhatsNewModal";
+
+declare const __APP_VERSION__: string;
 import {
   detectDefaultDeviceName,
   parseHostInput,
@@ -167,6 +173,7 @@ function persistHapticsEnabled(enabled: boolean): void {
 interface AndroidUpdateManifest {
   version: string;
   notes?: string;
+  releaseNotes?: string;
   pub_date?: string;
   url: string;
 }
@@ -893,6 +900,8 @@ export function App() {
     loadDynamicColorsEnabled,
   );
   const [peekTarget, setPeekTarget] = useState<PeekState | null>(null);
+  const [whatsNewOpen, setWhatsNewOpen] = useState<boolean>(false);
+  const checkedWhatsNewRef = useRef(false);
   const [toggleStates, setToggleStates] = useState<
     Record<string, ToggleVisualState>
   >({});
@@ -900,15 +909,63 @@ export function App() {
   const isAndroidNative =
     typeof window !== "undefined" && Boolean(window.PocketDeckAndroid);
   const appVersion = useMemo(() => {
+    const fallback =
+      typeof __APP_VERSION__ === "string"
+        ? normalizeVersion(__APP_VERSION__)
+        : "1.2.4";
     if (isAndroidNative && window.PocketDeckAndroid?.getAppVersion) {
       try {
-        return window.PocketDeckAndroid.getAppVersion() || "1.2.2";
+        return normalizeVersion(
+          window.PocketDeckAndroid.getAppVersion() || fallback,
+        );
       } catch {
-        return "1.2.2";
+        return fallback;
       }
     }
-    return "1.2.2";
+    return fallback;
   }, [isAndroidNative]);
+
+  const handleDismissWhatsNew = useCallback(() => {
+    try {
+      window.localStorage.setItem(
+        LAST_SEEN_VERSION_STORAGE_KEY,
+        normalizeVersion(appVersion),
+      );
+    } catch {
+      // Ignore storage errors.
+    }
+    setWhatsNewOpen(false);
+  }, [appVersion]);
+
+  useEffect(() => {
+    if (checkedWhatsNewRef.current || pairingState === "checking") return;
+    checkedWhatsNewRef.current = true;
+    const current = normalizeVersion(appVersion);
+    let lastSeen: string | null = null;
+    try {
+      lastSeen = window.localStorage.getItem(LAST_SEEN_VERSION_STORAGE_KEY);
+    } catch {
+      return;
+    }
+    if (!lastSeen) {
+      const hasExistingDeck =
+        pairingState === "paired" || Boolean(config && config.profiles.length > 0);
+      if (!hasExistingDeck) {
+        // Brand-new first-time install with empty deck: record version quietly.
+        try {
+          window.localStorage.setItem(LAST_SEEN_VERSION_STORAGE_KEY, current);
+        } catch {
+          // Ignore storage errors.
+        }
+        return;
+      }
+      setWhatsNewOpen(true);
+      return;
+    }
+    if (normalizeVersion(lastSeen) !== current) {
+      setWhatsNewOpen(true);
+    }
+  }, [appVersion, config, pairingState]);
 
   // Notify host to poll audio mixer every 1s only while the mixer drawer is open.
   useEffect(() => {
@@ -2178,9 +2235,27 @@ export function App() {
               </strong>
               <span>
                 {updateState.statusMessage ||
+                  updateState.available?.releaseNotes ||
                   updateState.available?.notes ||
                   "A newer Android release is available."}
               </span>
+              {updateState.available &&
+                updateState.phase !== "downloading" &&
+                (() => {
+                  const previewItems = formatVersionNotesFallback(
+                    updateState.available.releaseNotes ||
+                      updateState.available.notes,
+                    updateState.available.version,
+                  );
+                  if (previewItems.length === 0) return null;
+                  return (
+                    <ul className="update-notes-preview">
+                      {previewItems.slice(0, 4).map((item, idx) => (
+                        <li key={idx}>{item.text}</li>
+                      ))}
+                    </ul>
+                  );
+                })()}
               {updateState.phase === "downloading" && (
                 <div className="update-progress-track" aria-hidden="true">
                   <div
@@ -2407,6 +2482,16 @@ export function App() {
                   <span className="hw-row-label">Installed Version</span>
                   <code className="hw-code">v{appVersion}</code>
                 </div>
+                <div className="hw-row">
+                  <span className="hw-row-label">What&apos;s New</span>
+                  <button
+                    type="button"
+                    className="hw-btn"
+                    onClick={() => setWhatsNewOpen(true)}
+                  >
+                    View Changelog
+                  </button>
+                </div>
                 {isAndroidNative ? (
                   <>
                     {updateState.statusMessage && (
@@ -2420,6 +2505,17 @@ export function App() {
                         </span>
                       </div>
                     )}
+                    {updateState.available &&
+                      updateState.phase !== "downloading" &&
+                      (updateState.available.releaseNotes ||
+                        updateState.available.notes) && (
+                        <div className="hw-row">
+                          <span className="hw-update-msg">
+                            {updateState.available.releaseNotes ||
+                              updateState.available.notes}
+                          </span>
+                        </div>
+                      )}
                     {updateState.phase === "downloading" && (
                       <div className="hw-row">
                         <div className="update-progress-track" aria-hidden="true">
@@ -2872,6 +2968,12 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+      {whatsNewOpen && (
+        <WhatsNewModal
+          currentVersion={appVersion}
+          onDismiss={handleDismissWhatsNew}
+        />
       )}
     </div>
   );

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import {
   DeckIcon,
+  LAST_SEEN_VERSION_STORAGE_KEY,
+  normalizeVersion,
   type ActiveAppThemePayload,
   type DeckConfig,
 } from "@pocketdeck/protocol";
@@ -15,6 +18,9 @@ import {
   type PairedDeviceInfo,
   type PairingInfo,
 } from "./components/PairingPanel";
+import { WhatsNewModal } from "./components/WhatsNewModal";
+
+declare const __APP_VERSION__: string;
 
 interface StudioSettings {
   auto_create_page_for_new_apps: boolean;
@@ -80,6 +86,11 @@ export function App() {
   const [obsOpen, setObsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [autoPageOpen, setAutoPageOpen] = useState(false);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>(() =>
+    typeof __APP_VERSION__ === "string" ? normalizeVersion(__APP_VERSION__) : "1.2.4",
+  );
+  const checkedWhatsNewRef = useRef(false);
   const [activeTheme, setActiveTheme] = useState<ActiveAppThemePayload | null>(null);
   const [studioSettings, setStudioSettings] = useState<StudioSettings>({
     auto_create_page_for_new_apps: false,
@@ -185,6 +196,14 @@ export function App() {
   useEffect(() => {
     void refreshState();
 
+    void getVersion()
+      .then((ver) => {
+        if (ver) setAppVersion(normalizeVersion(ver));
+      })
+      .catch(() => {
+        // Browser preview fallback keeps __APP_VERSION__.
+      });
+
     const unlistenStatus = listen<ServerStatus>(
       "server-status-changed",
       (event) => {
@@ -240,6 +259,50 @@ export function App() {
       void unlistenTheme.then((unlisten) => unlisten());
     };
   }, [clearToastTimer, refreshState]);
+
+  const handleDismissWhatsNew = useCallback(() => {
+    try {
+      window.localStorage.setItem(
+        LAST_SEEN_VERSION_STORAGE_KEY,
+        normalizeVersion(appVersion),
+      );
+    } catch {
+      // Ignore storage errors.
+    }
+    setWhatsNewOpen(false);
+  }, [appVersion]);
+
+  useEffect(() => {
+    if (checkedWhatsNewRef.current || !config) return;
+    checkedWhatsNewRef.current = true;
+    const current = normalizeVersion(appVersion);
+    let lastSeen: string | null = null;
+    try {
+      lastSeen = window.localStorage.getItem(LAST_SEEN_VERSION_STORAGE_KEY);
+    } catch {
+      return;
+    }
+    if (!lastSeen) {
+      const hasExistingData =
+        config.revision > 1 ||
+        config.profiles.length > 1 ||
+        pairedDevices.length > 0;
+      if (!hasExistingData) {
+        // First-time install with default empty deck: record version quietly.
+        try {
+          window.localStorage.setItem(LAST_SEEN_VERSION_STORAGE_KEY, current);
+        } catch {
+          // Ignore storage errors.
+        }
+        return;
+      }
+      setWhatsNewOpen(true);
+      return;
+    }
+    if (normalizeVersion(lastSeen) !== current) {
+      setWhatsNewOpen(true);
+    }
+  }, [appVersion, config, pairedDevices.length]);
 
   useEffect(() => {
     if (!pairOpen && !obsOpen && !settingsOpen) return;
@@ -573,43 +636,6 @@ export function App() {
           <button
             type="button"
             className="pill-btn"
-            aria-expanded={obsOpen}
-            aria-haspopup="dialog"
-            onClick={() => {
-              setPairOpen(false);
-              setSettingsOpen(false);
-              setObsOpen((open) => !open);
-            }}
-            title={
-              obsStatus.connected
-                ? `Connected to ${obsStatus.url}`
-                : obsStatus.last_error || "Configure OBS Studio WebSocket v5"
-            }
-          >
-            <span
-              className="obs-dot"
-              data-state={
-                !obsStatus.enabled
-                  ? "off"
-                  : obsStatus.streaming || obsStatus.recording
-                    ? "live"
-                    : obsStatus.connected
-                      ? "connected"
-                      : "waiting"
-              }
-              aria-hidden="true"
-            />
-            OBS
-            {obsStatus.connected && (obsStatus.streaming || obsStatus.recording) && (
-              <span className="count">
-                {obsStatus.streaming ? "LIVE" : "REC"}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            className="pill-btn"
             aria-expanded={pairOpen}
             aria-haspopup="dialog"
             onClick={() => {
@@ -693,6 +719,31 @@ export function App() {
                 app icon, and brand color when you open a known or new app with
                 no profile yet.
               </p>
+              <button
+                type="button"
+                className="btn2"
+                style={{ alignSelf: "flex-start", marginTop: 4 }}
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setPairOpen(false);
+                  setObsOpen(true);
+                }}
+              >
+                <DeckIcon name="live" size={13} />
+                OBS WebSocket Settings…
+              </button>
+              <button
+                type="button"
+                className="btn2"
+                style={{ alignSelf: "flex-start", marginTop: 4 }}
+                onClick={() => {
+                  setSettingsOpen(false);
+                  setWhatsNewOpen(true);
+                }}
+              >
+                <DeckIcon name="sparkles" size={13} />
+                What&apos;s New (v{appVersion})
+              </button>
               <button
                 type="button"
                 className="btn2"
@@ -844,6 +895,13 @@ export function App() {
           <b>Loading PocketDeck Studio…</b>
           Waiting for Tauri host runtime to load configuration.
         </div>
+      )}
+
+      {whatsNewOpen && (
+        <WhatsNewModal
+          currentVersion={appVersion}
+          onDismiss={handleDismissWhatsNew}
+        />
       )}
 
       {toastMsg && (

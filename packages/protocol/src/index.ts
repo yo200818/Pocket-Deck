@@ -16,6 +16,16 @@ export {
   resolveBrandAccentForAction,
   sampleVibrantAccentFromRgba,
 } from "./iconColor";
+export {
+  LAST_SEEN_VERSION_STORAGE_KEY,
+  RELEASE_NOTES,
+  formatVersionNotesFallback,
+  getReleaseNoteForVersion,
+  normalizeVersion,
+  type ReleaseNoteEntry,
+  type ReleaseNoteItem,
+  type ReleaseNoteTag,
+} from "./releaseNotes";
 
 export type ActionTarget = "windows_host" | "client_local";
 
