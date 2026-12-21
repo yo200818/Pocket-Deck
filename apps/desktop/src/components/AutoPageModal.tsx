@@ -24,6 +24,78 @@ interface AutoPageModalProps {
   onError: (msg: string) => void;
 }
 
+const APP_CATEGORY_BY_EXE: Record<string, string> = {
+  "code.exe": "IDE",
+  "code - insiders.exe": "IDE",
+  "cursor.exe": "IDE",
+  "windsurf.exe": "IDE",
+  "devenv.exe": "IDE",
+  "idea64.exe": "IDE",
+  "pycharm64.exe": "IDE",
+  "webstorm64.exe": "IDE",
+  "chrome.exe": "Browser",
+  "msedge.exe": "Browser",
+  "firefox.exe": "Browser",
+  "brave.exe": "Browser",
+  "opera.exe": "Browser",
+  "opera_gx.exe": "Browser",
+  "vivaldi.exe": "Browser",
+  "arc.exe": "Browser",
+  "discord.exe": "Chat",
+  "discordptb.exe": "Chat",
+  "discordcanary.exe": "Chat",
+  "whatsapp.exe": "Chat",
+  "whatsapp.root.exe": "Chat",
+  "whatsapp.root": "Chat",
+  "slack.exe": "Chat",
+  "teams.exe": "Chat",
+  "ms-teams.exe": "Chat",
+  "telegram.exe": "Chat",
+  "spotify.exe": "Media",
+  "vlc.exe": "Media",
+  "wmplayer.exe": "Media",
+  "microsoft.media.player.exe": "Media",
+  "audacity.exe": "Media",
+  "obs64.exe": "Streaming",
+  "obs32.exe": "Streaming",
+  "streamlabs obs.exe": "Streaming",
+  "explorer.exe": "System",
+  "windowsterminal.exe": "System",
+  "powershell.exe": "System",
+  "pwsh.exe": "System",
+  "cmd.exe": "System",
+  "taskmgr.exe": "System",
+  "notepad.exe": "System",
+  "notepad++.exe": "System",
+  "calc.exe": "System",
+  "calculatorapp.exe": "System",
+};
+
+function resolveAppCategory(app: RunningAppInfo): string | null {
+  const exe = app.exeName.trim().toLowerCase();
+  if (APP_CATEGORY_BY_EXE[exe]) {
+    return APP_CATEGORY_BY_EXE[exe];
+  }
+  switch (app.templateKind.trim().toLowerCase()) {
+    case "vs code":
+      return "IDE";
+    case "browser":
+      return "Browser";
+    case "discord":
+    case "whatsapp":
+      return "Chat";
+    case "spotify":
+      return "Media";
+    case "obs studio":
+      return "Streaming";
+    case "generic":
+    case "":
+      return null;
+    default:
+      return null;
+  }
+}
+
 export function AutoPageModal({
   activeProfileId,
   activeProfileName,
@@ -147,30 +219,35 @@ export function AutoPageModal({
               No windowed apps found. Browse for any .exe below.
             </p>
           ) : (
-            apps.map((app) => (
-              <button
-                key={app.fullPath}
-                type="button"
-                className="auto-page-row"
-                role="listitem"
-                disabled={busyPath !== null}
-                onClick={() => void handleGenerate(app.fullPath, app.displayName)}
-              >
-                <span
-                  className="swatch-dot"
-                  style={{ background: app.accentHex }}
-                  aria-hidden="true"
-                />
-                <span className="auto-page-meta">
-                  <strong>{app.displayName}</strong>
-                  <small>{app.exeName}</small>
-                </span>
-                <span className="auto-page-badge">{app.templateKind}</span>
-                {busyPath === app.fullPath && (
-                  <span className="auto-page-badge">Building…</span>
-                )}
-              </button>
-            ))
+            apps.map((app) => {
+              const category = resolveAppCategory(app);
+              return (
+                <button
+                  key={app.fullPath}
+                  type="button"
+                  className="auto-page-row"
+                  role="listitem"
+                  disabled={busyPath !== null}
+                  onClick={() => void handleGenerate(app.fullPath, app.displayName)}
+                >
+                  <span
+                    className="swatch-dot"
+                    style={{ background: app.accentHex }}
+                    aria-hidden="true"
+                  />
+                  <span className="auto-page-meta">
+                    <strong>{app.displayName}</strong>
+                    <small>{app.exeName}</small>
+                  </span>
+                  {category && (
+                    <span className="auto-page-badge">{category}</span>
+                  )}
+                  {busyPath === app.fullPath && (
+                    <span className="auto-page-badge">Building…</span>
+                  )}
+                </button>
+              );
+            })
           )}
         </div>
 

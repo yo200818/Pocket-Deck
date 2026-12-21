@@ -943,6 +943,26 @@ pub fn get_foreground_process_info() -> Option<(String, String)> {
     platform::get_foreground_process_info()
 }
 
+pub fn is_excluded_system_app(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "textinputhost.exe"
+            | "nvidia overlay.exe"
+            | "nvidia share.exe"
+            | "searchhost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "lockapp.exe"
+            | "applicationframehost.exe"
+            | "dwm.exe"
+            | "systemsettings.exe"
+            | "runtimebroker.exe"
+            | "ctfmon.exe"
+            | "pocketdeck-desktop.exe"
+    )
+}
+
 pub fn enumerate_running_windowed_apps() -> Vec<(String, String)> {
     platform::enumerate_running_windowed_apps()
 }
@@ -1530,7 +1550,7 @@ mod platform {
                     .and_then(|n| n.to_str())
                     .map(|s| (s.to_ascii_lowercase(), s.to_string()));
                 if let Some((lower, exe_name)) = exe_opt {
-                    if lower.ends_with(".exe") {
+                    if lower.ends_with(".exe") && !super::is_excluded_system_app(&lower) {
                         map.entry(lower).or_insert((exe_name, full));
                     }
                 }

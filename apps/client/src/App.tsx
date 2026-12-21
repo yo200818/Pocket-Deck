@@ -21,6 +21,7 @@ import {
   type ButtonStateEntry,
   type ButtonVisualState,
   type ObsLiveState,
+  type Profile,
   type SystemTelemetryPayload,
 } from "@pocketdeck/protocol";
 import { AudioMixerDrawer } from "./components/AudioMixerDrawer";
@@ -249,6 +250,103 @@ function canUseFullscreen(): boolean {
 }
 
 const FOLDER_BACK_BUTTON_ID = "__pocketdeck_folder_back__";
+
+const KNOWN_APP_DISPLAY_NAMES: Record<string, string> = {
+  whatsapp: "WhatsApp",
+  "whatsapp.root": "WhatsApp",
+  "whatsapp.desktop": "WhatsApp",
+  discord: "Discord",
+  discordptb: "Discord",
+  discordcanary: "Discord",
+  spotify: "Spotify",
+  chrome: "Google Chrome",
+  msedge: "Microsoft Edge",
+  firefox: "Firefox",
+  brave: "Brave",
+  opera: "Opera",
+  opera_gx: "Opera",
+  vivaldi: "Vivaldi",
+  arc: "Arc",
+  code: "VS Code",
+  "code - insiders": "VS Code",
+  cursor: "Cursor",
+  windsurf: "Windsurf",
+  obs64: "OBS Studio",
+  obs32: "OBS Studio",
+  slack: "Slack",
+  teams: "Microsoft Teams",
+  "ms-teams": "Microsoft Teams",
+  notion: "Notion",
+  telegram: "Telegram",
+  "telegram.desktop": "Telegram",
+  explorer: "File Explorer",
+  notepad: "Notepad",
+  windowsterminal: "Windows Terminal",
+  powershell: "PowerShell",
+  pwsh: "PowerShell",
+  pocketdeck: "PocketDeck",
+  "pocketdeck-desktop": "PocketDeck",
+  "pocketdeck-client": "PocketDeck",
+};
+
+function normalizeExeBasename(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw.trim().replace(/\\/g, "/");
+  if (!trimmed) return "";
+  const base = trimmed.split("/").pop() ?? "";
+  return base.trim().toLowerCase();
+}
+
+function matchProfileByExe(
+  profiles: readonly Profile[],
+  rawExe: string | null | undefined,
+): Profile | null {
+  const target = normalizeExeBasename(rawExe);
+  if (!target) return null;
+  return (
+    profiles.find((p) => {
+      const rule = normalizeExeBasename(p.auto_switch_exe);
+      return rule.length > 0 && rule === target;
+    }) ?? null
+  );
+}
+
+function formatCleanAppName(
+  rawName: string | null | undefined,
+  exeName: string | null | undefined,
+): string | null {
+  const candidates = [rawName, exeName];
+  for (const candidate of candidates) {
+    const base = normalizeExeBasename(candidate);
+    if (!base) continue;
+    const withoutExe = base.replace(/\.exe$/i, "");
+    if (!withoutExe || withoutExe === "applicationframehost") continue;
+    if (KNOWN_APP_DISPLAY_NAMES[withoutExe]) {
+      return KNOWN_APP_DISPLAY_NAMES[withoutExe];
+    }
+    const rawTrimmed = candidate?.trim() ?? "";
+    if (
+      rawTrimmed &&
+      !rawTrimmed.toLowerCase().includes(".root") &&
+      !rawTrimmed.toLowerCase().endsWith(".exe") &&
+      !rawTrimmed.toLowerCase().includes("applicationframehost")
+    ) {
+      return rawTrimmed;
+    }
+    let cleaned = withoutExe;
+    while (/\.(root|desktop|uwp|app|bin)$/i.test(cleaned)) {
+      cleaned = cleaned.replace(/\.(root|desktop|uwp|app|bin)$/i, "");
+    }
+    const words = cleaned
+      .split(/[._\-\s]+/)
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1));
+    if (words.length > 0) {
+      return words.join(" ");
+    }
+  }
+  return null;
+}
 
 function formatActionTypeLabel(action?: ActionConfig): string {
   if (!action) return "Unassigned";
@@ -1096,31 +1194,11 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [peekTarget]);
 
-  // Clear pausedAutoSwitchForExe once Windows switches to a different foreground app.
-  const currentFgExeLower = activeAppTheme?.exeName?.trim().toLowerCase() || null;
-  const prevFgExeRef = useRef<string | null>(null);
-  useEffect(() => {
-    const prevFg = prevFgExeRef.current;
-    prevFgExeRef.current = currentFgExeLower;
-    if (!pausedAutoSwitchForExe || !currentFgExeLower) return;
-    if (pausedAutoSwitchForExe === "__manual__") {
-      // Promote initial unknown foreground app so pausing before the first theme
-      // frame never immediately snaps the user back onto the app page.
-      if (prevFg && prevFg !== currentFgExeLower) {
-        setPausedAutoSwitchForExe(null);
-        setManualProfileId(null);
-        setSelectedPageId(null);
-      } else {
-        setPausedAutoSwitchForExe(currentFgExeLower);
-      }
-      return;
-    }
-    if (currentFgExeLower !== pausedAutoSwitchForExe) {
-      setPausedAutoSwitchForExe(null);
-      setManualProfileId(null);
-      setSelectedPageId(null);
-    }
-  }, [currentFgExeLower, pausedAutoSwitchForExe]);
+  const currentFgExeLower = normalizeExeBasename(activeAppTheme?.exeName) || null;
+  const cleanActiveAppName = useMemo(
+    () => formatCleanAppName(activeAppTheme?.appName, activeAppTheme?.exeName),
+    [activeAppTheme?.appName, activeAppTheme?.exeName],
+  );
 
   const homeProfile = useMemo(() => {
     if (!config || config.profiles.length === 0) return null;
@@ -1130,28 +1208,74 @@ export function App() {
     );
   }, [config]);
 
+  // Strict exact case-insensitive match on the normalized .exe basename.
+  // Never uses empty-string or substring fallbacks.
+  const matchedFgProfile = useMemo(() => {
+    if (!config || !currentFgExeLower) return null;
+    return matchProfileByExe(config.profiles, currentFgExeLower);
+  }, [config, currentFgExeLower]);
+
+  // Clear pausedAutoSwitchForExe and hide the Resume popup whenever the paused app
+  // is closed, no longer foreground, or has no matching auto-switch profile.
+  useEffect(() => {
+    if (!pausedAutoSwitchForExe) return;
+    if (
+      !currentFgExeLower ||
+      currentFgExeLower !== pausedAutoSwitchForExe ||
+      !matchedFgProfile
+    ) {
+      setPausedAutoSwitchForExe(null);
+      setManualProfileId(null);
+      setSelectedPageId(null);
+    }
+  }, [currentFgExeLower, matchedFgProfile, pausedAutoSwitchForExe]);
+
   const hostActiveProfile = useMemo(() => {
     if (!config || config.profiles.length === 0) return null;
     return (
       config.profiles.find((p) => p.id === config.active_profile_id) ??
-      config.profiles[0]
+      homeProfile
     );
-  }, [config]);
+  }, [config, homeProfile]);
 
   const activeProfile = useMemo(() => {
     if (!config || config.profiles.length === 0) return null;
-    if (pausedAutoSwitchForExe && manualProfileId) {
+    if (
+      pausedAutoSwitchForExe &&
+      currentFgExeLower === pausedAutoSwitchForExe &&
+      matchedFgProfile &&
+      manualProfileId
+    ) {
       const pinned = config.profiles.find((p) => p.id === manualProfileId);
       if (pinned) return pinned;
     }
-    return hostActiveProfile;
-  }, [config, hostActiveProfile, manualProfileId, pausedAutoSwitchForExe]);
+    if (matchedFgProfile) {
+      return matchedFgProfile;
+    }
+    // Never fall back to a stale auto-switch profile (e.g. Discord) when the live
+    // foreground app has no matching profile of its own.
+    if (hostActiveProfile && !hostActiveProfile.auto_switch_exe?.trim()) {
+      return hostActiveProfile;
+    }
+    return homeProfile;
+  }, [
+    config,
+    currentFgExeLower,
+    homeProfile,
+    hostActiveProfile,
+    manualProfileId,
+    matchedFgProfile,
+    pausedAutoSwitchForExe,
+  ]);
 
   const showResumeAutoSwitch = Boolean(
     !settingsOpen &&
       !mixerDrawerOpen &&
       pairingState === "paired" &&
-      pausedAutoSwitchForExe !== null,
+      pausedAutoSwitchForExe !== null &&
+      currentFgExeLower !== null &&
+      currentFgExeLower === pausedAutoSwitchForExe &&
+      matchedFgProfile !== null,
   );
 
   const activePageIndex = useMemo(() => {
@@ -1467,13 +1591,12 @@ export function App() {
       const wrapped = ((index % count) + count) % count;
       const nextPage = activeProfile.pages[wrapped];
       if (!nextPage || nextPage.id === activePage?.id) return;
-      const lockExe =
-        currentFgExeLower ||
-        activeProfile.auto_switch_exe?.trim().toLowerCase() ||
-        hostActiveProfile?.auto_switch_exe?.trim().toLowerCase() ||
-        null;
-      if (lockExe && activeProfile.auto_switch_exe?.trim()) {
-        setPausedAutoSwitchForExe(lockExe);
+      if (
+        currentFgExeLower &&
+        matchedFgProfile &&
+        activeProfile.auto_switch_exe?.trim()
+      ) {
+        setPausedAutoSwitchForExe(currentFgExeLower);
         setManualProfileId(activeProfile.id);
       }
       setDir(explicitDir ?? (wrapped > activePageIndex ? 1 : -1));
@@ -1485,7 +1608,7 @@ export function App() {
       activePageIndex,
       activeProfile,
       currentFgExeLower,
-      hostActiveProfile?.auto_switch_exe,
+      matchedFgProfile,
     ],
   );
 
@@ -1493,13 +1616,13 @@ export function App() {
     if (!homeProfile) return;
     fireHaptic(8);
     wakeLock.ensureFromGesture();
-    const lockExe =
-      currentFgExeLower ||
-      activeProfile?.auto_switch_exe?.trim().toLowerCase() ||
-      hostActiveProfile?.auto_switch_exe?.trim().toLowerCase() ||
-      "__manual__";
-    setPausedAutoSwitchForExe(lockExe);
-    setManualProfileId(homeProfile.id);
+    if (currentFgExeLower && matchedFgProfile) {
+      setPausedAutoSwitchForExe(currentFgExeLower);
+      setManualProfileId(homeProfile.id);
+    } else {
+      setPausedAutoSwitchForExe(null);
+      setManualProfileId(null);
+    }
     setDir(-1);
     setEnterKey((k) => k + 1);
     setSelectedPageId(homeProfile.pages[0]?.id ?? null);
@@ -1509,11 +1632,10 @@ export function App() {
       return { ...prev, [homePageId]: [] };
     });
   }, [
-    activeProfile?.auto_switch_exe,
     currentFgExeLower,
     fireHaptic,
     homeProfile,
-    hostActiveProfile?.auto_switch_exe,
+    matchedFgProfile,
     wakeLock,
   ]);
 
@@ -1524,8 +1646,10 @@ export function App() {
     setManualProfileId(null);
     setDir(1);
     setEnterKey((k) => k + 1);
-    setSelectedPageId(hostActiveProfile?.pages[0]?.id ?? null);
-  }, [fireHaptic, hostActiveProfile?.pages, wakeLock]);
+    // Switch strictly to the current live foreground app's matched page, or Home if none.
+    const targetProfile = matchedFgProfile ?? homeProfile;
+    setSelectedPageId(targetProfile?.pages[0]?.id ?? null);
+  }, [fireHaptic, homeProfile, matchedFgProfile, wakeLock]);
 
   useEffect(() => {
     if (pairingState !== "paired") return;
@@ -1844,8 +1968,8 @@ export function App() {
     !settingsOpen && !mixerDrawerOpen && pairingState === "paired" && activeProfile
       ? activeFolder && activePage
         ? `${activeProfile.name} · ${activePage.name}`
-        : dynamicColorsEnabled && activeAppTheme?.appName
-          ? `${activeProfile.name} · ${activeAppTheme.appName}`
+        : dynamicColorsEnabled && cleanActiveAppName
+          ? `${activeProfile.name} · ${cleanActiveAppName}`
           : activeProfile.name
       : null;
 
@@ -2022,11 +2146,15 @@ export function App() {
         </button>
       </header>
 
-      {showResumeAutoSwitch && (
+      {showResumeAutoSwitch && matchedFgProfile && (
         <div className="autoswitch-bar" role="status" aria-live="polite">
           <span className="autoswitch-bar-label">
             Auto-switch paused
-            {activeAppTheme?.appName ? ` (${activeAppTheme.appName})` : ""}
+            {matchedFgProfile.name
+              ? ` (${matchedFgProfile.name})`
+              : cleanActiveAppName
+                ? ` (${cleanActiveAppName})`
+                : ""}
           </span>
           <button
             type="button"

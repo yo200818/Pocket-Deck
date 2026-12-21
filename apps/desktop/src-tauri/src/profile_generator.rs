@@ -66,6 +66,7 @@ fn short_id(prefix: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTemplateKind {
     Discord,
+    WhatsApp,
     Spotify,
     Browser,
     VsCode,
@@ -77,6 +78,7 @@ impl AppTemplateKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Discord => "Discord",
+            Self::WhatsApp => "WhatsApp",
             Self::Spotify => "Spotify",
             Self::Browser => "Browser",
             Self::VsCode => "VS Code",
@@ -90,6 +92,7 @@ pub fn detect_template_kind(exe_name: &str) -> AppTemplateKind {
     let lower = exe_name.trim().to_ascii_lowercase();
     match lower.as_str() {
         "discord.exe" | "discordptb.exe" | "discordcanary.exe" => AppTemplateKind::Discord,
+        "whatsapp.exe" | "whatsapp.root.exe" | "whatsapp.root" => AppTemplateKind::WhatsApp,
         "spotify.exe" => AppTemplateKind::Spotify,
         "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe"
         | "opera_gx.exe" | "vivaldi.exe" | "arc.exe" => AppTemplateKind::Browser,
@@ -166,8 +169,8 @@ fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Ve
     let has_valid_exe = app_exe_path.is_some_and(|p| crate::config::validate_app_path(p).is_ok());
 
     let mut specs = match kind {
-        // Only out-of-the-box Discord desktop default hotkeys + Open/Focus + Media/Volume.
-        // No custom/unbound keybinds are generated.
+        // Complete 15-tile set using only out-of-the-box Discord default hotkeys,
+        // Focus/Launch, media/volume controls, and Windows window controls.
         AppTemplateKind::Discord => {
             let mut list = vec![
                 TileSpec {
@@ -182,17 +185,28 @@ fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Ve
                     color: Some("#FF9F0A"),
                     ..key_tile("Toggle Deafen", "mute", "Ctrl+Shift+D")
                 },
-                key_tile("Quick Switcher", "globe", "Ctrl+K"),
                 TileSpec {
                     label: "Jump to Call",
                     icon: "phone",
                     color: Some("#5865F2"),
                     ..key_tile("Jump to Call", "phone", "Ctrl+Shift+Alt+V")
                 },
+                key_tile("Quick Switcher", "globe", "Ctrl+K"),
+                key_tile("Search", "globe", "Ctrl+F"),
+                key_tile("Prev Channel", "arrow-up", "Alt+Up"),
+                key_tile("Next Channel", "arrow-down", "Alt+Down"),
                 sys_tile("Play / Pause", "play", SystemControlKind::MediaPlayPause),
+                sys_tile("Mute Audio", "mute", SystemControlKind::MuteToggle),
                 sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
                 sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
-                sys_tile("Mute Audio", "mute", SystemControlKind::MuteToggle),
+                key_tile("Minimize", "arrow-down", "Meta+Down"),
+                key_tile("Maximize", "monitor", "Meta+Up"),
+                TileSpec {
+                    label: "Close Win",
+                    icon: "x",
+                    color: Some("#FF453A"),
+                    ..key_tile("Close Win", "x", "Alt+F4")
+                },
             ];
             if !has_valid_exe {
                 list.insert(
@@ -211,6 +225,27 @@ fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Ve
             }
             list
         }
+        AppTemplateKind::WhatsApp => vec![
+            key_tile("New Chat", "plus", "Ctrl+N"),
+            key_tile("Search", "globe", "Ctrl+F"),
+            key_tile("Prev Chat", "arrow-up", "Ctrl+Shift+LBracket"),
+            key_tile("Next Chat", "arrow-down", "Ctrl+Shift+RBracket"),
+            key_tile("Archive", "folder", "Ctrl+E"),
+            key_tile("Mark Unread", "message", "Ctrl+Shift+U"),
+            key_tile("Back", "arrow-left", "Alt+Left"),
+            sys_tile("Play / Pause", "play", SystemControlKind::MediaPlayPause),
+            sys_tile("Mute Audio", "mute", SystemControlKind::MuteToggle),
+            sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
+            sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
+            key_tile("Minimize", "arrow-down", "Meta+Down"),
+            key_tile("Maximize", "monitor", "Meta+Up"),
+            TileSpec {
+                label: "Close Win",
+                icon: "x",
+                color: Some("#FF453A"),
+                ..key_tile("Close Win", "x", "Alt+F4")
+            },
+        ],
         AppTemplateKind::Spotify => vec![
             sys_tile("Previous", "prev", SystemControlKind::MediaPrev),
             TileSpec {
@@ -220,25 +255,48 @@ fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Ve
                 ..sys_tile("Play / Pause", "play", SystemControlKind::MediaPlayPause)
             },
             sys_tile("Next", "next", SystemControlKind::MediaNext),
+            key_tile("Like Song", "star", "Alt+Shift+B"),
+            key_tile("Search", "globe", "Ctrl+K"),
+            key_tile("Shuffle", "repeat", "Ctrl+S"),
+            key_tile("Repeat", "refresh", "Ctrl+R"),
+            key_tile("Back", "arrow-left", "Alt+Left"),
+            sys_tile("Mute Audio", "mute", SystemControlKind::MuteToggle),
             sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
             sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
-            sys_tile("Mute", "mute", SystemControlKind::MuteToggle),
-            key_tile("Search", "globe", "Ctrl+K"),
-            key_tile("Like Song", "star", "Alt+Shift+B"),
+            key_tile("Minimize", "arrow-down", "Meta+Down"),
+            key_tile("Maximize", "monitor", "Meta+Up"),
+            TileSpec {
+                label: "Close Win",
+                icon: "x",
+                color: Some("#FF453A"),
+                ..key_tile("Close Win", "x", "Alt+F4")
+            },
         ],
         AppTemplateKind::Browser => vec![
-            sys_tile("Play / Pause", "play", SystemControlKind::MediaPlayPause),
-            sys_tile("Previous", "prev", SystemControlKind::MediaPrev),
-            sys_tile("Next", "next", SystemControlKind::MediaNext),
-            sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
-            sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
-            sys_tile("Mute", "mute", SystemControlKind::MuteToggle),
             key_tile("New Tab", "plus", "Ctrl+T"),
             key_tile("Reopen Tab", "refresh", "Ctrl+Shift+T"),
+            key_tile("Close Tab", "x", "Ctrl+W"),
+            key_tile("Address Bar", "globe", "Ctrl+L"),
+            key_tile("Back", "arrow-left", "Alt+Left"),
+            key_tile("Forward", "arrow-right", "Alt+Right"),
+            key_tile("Reload", "refresh", "Ctrl+R"),
+            sys_tile("Play / Pause", "play", SystemControlKind::MediaPlayPause),
+            sys_tile("Mute Audio", "mute", SystemControlKind::MuteToggle),
+            sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
+            sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
+            key_tile("Minimize", "arrow-down", "Meta+Down"),
+            key_tile("Maximize", "monitor", "Meta+Up"),
+            TileSpec {
+                label: "Close Win",
+                icon: "x",
+                color: Some("#FF453A"),
+                ..key_tile("Close Win", "x", "Alt+F4")
+            },
         ],
         AppTemplateKind::VsCode => vec![
-            key_tile("Terminal", "terminal", "Ctrl+Backquote"),
             key_tile("Cmd Palette", "keyboard", "Ctrl+Shift+P"),
+            key_tile("Quick Open", "globe", "Ctrl+P"),
+            key_tile("Terminal", "terminal", "Ctrl+Backquote"),
             key_tile("Save", "file", "Ctrl+S"),
             TileSpec {
                 label: "Run / Debug",
@@ -247,9 +305,19 @@ fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Ve
                 ..key_tile("Run / Debug", "play", "F5")
             },
             key_tile("Format", "code", "Alt+Shift+F"),
-            key_tile("Git Sync", "refresh", "Ctrl+Shift+G"),
-            key_tile("Quick Open", "globe", "Ctrl+P"),
             key_tile("Sidebar", "layers", "Ctrl+B"),
+            key_tile("Git Sync", "refresh", "Ctrl+Shift+G"),
+            key_tile("Find", "globe", "Ctrl+F"),
+            key_tile("Undo", "arrow-left", "Ctrl+Z"),
+            key_tile("Redo", "refresh", "Ctrl+Y"),
+            key_tile("Minimize", "arrow-down", "Meta+Down"),
+            key_tile("Maximize", "monitor", "Meta+Up"),
+            TileSpec {
+                label: "Close Win",
+                icon: "x",
+                color: Some("#FF453A"),
+                ..key_tile("Close Win", "x", "Alt+F4")
+            },
         ],
         AppTemplateKind::Obs => vec![
             TileSpec {
@@ -296,18 +364,44 @@ fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Ve
                     ..Default::default()
                 },
             },
+            TileSpec {
+                label: "Scene 3",
+                icon: "monitor",
+                color: None,
+                action_type: ActionType::ObsSetScene,
+                params: ActionParameters {
+                    scene_name: Some("Scene 3".to_string()),
+                    ..Default::default()
+                },
+            },
             sys_tile("Play / Pause", "play", SystemControlKind::MediaPlayPause),
+            sys_tile("Mute Audio", "mute", SystemControlKind::MuteToggle),
+            key_tile("Screenshot", "camera", "Meta+Shift+S"),
             sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
             sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
+            key_tile("Minimize", "arrow-down", "Meta+Down"),
+            key_tile("Maximize", "monitor", "Meta+Up"),
+            TileSpec {
+                label: "Close Win",
+                icon: "x",
+                color: Some("#FF453A"),
+                ..key_tile("Close Win", "x", "Alt+F4")
+            },
         ],
         AppTemplateKind::Generic => vec![
             key_tile("New Window", "plus", "Ctrl+N"),
-            key_tile("Maximize", "monitor", "Meta+Up"),
-            key_tile("Minimize", "arrow-down", "Meta+Down"),
             key_tile("Save", "file", "Ctrl+S"),
             key_tile("Undo", "arrow-left", "Ctrl+Z"),
             key_tile("Redo", "refresh", "Ctrl+Y"),
+            key_tile("Find", "globe", "Ctrl+F"),
+            key_tile("Back", "arrow-left", "Alt+Left"),
             key_tile("Screenshot", "camera", "Meta+Shift+S"),
+            sys_tile("Play / Pause", "play", SystemControlKind::MediaPlayPause),
+            sys_tile("Mute Audio", "mute", SystemControlKind::MuteToggle),
+            sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
+            sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
+            key_tile("Minimize", "arrow-down", "Meta+Down"),
+            key_tile("Maximize", "monitor", "Meta+Up"),
             TileSpec {
                 label: "Close Win",
                 icon: "x",
@@ -338,7 +432,7 @@ fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Ve
                     ..Default::default()
                 },
             };
-            if specs.len() >= 9 {
+            if specs.len() >= 15 {
                 specs[0] = launch_tile;
             } else {
                 specs.insert(0, launch_tile);
@@ -364,12 +458,18 @@ pub fn build_basic_app_page(
         .and_then(|p| actions::extract_app_icon(p).ok())
         .filter(|url| crate::config::validate_button_icon(url).is_ok());
 
+    let columns: u16 = 5;
+    let rows: u16 = 3;
+    let capacity = (columns * rows) as usize;
+    let max_tiles = if include_monitor_tile {
+        capacity - 1
+    } else {
+        capacity
+    };
+
     let mut specs = build_template_specs(kind, exe_path);
-    let max_tiles = if include_monitor_tile { 8 } else { 9 };
     specs.truncate(max_tiles);
 
-    let columns: u16 = 3;
-    let rows: u16 = 3;
     let mut buttons = Vec::new();
     let mut actions_out = Vec::new();
 
@@ -514,6 +614,7 @@ mod tests {
     #[test]
     fn template_detection_matches_popular_apps() {
         assert_eq!(detect_template_kind("Discord.exe"), AppTemplateKind::Discord);
+        assert_eq!(detect_template_kind("WhatsApp.Root.exe"), AppTemplateKind::WhatsApp);
         assert_eq!(detect_template_kind("spotify.exe"), AppTemplateKind::Spotify);
         assert_eq!(detect_template_kind("chrome.exe"), AppTemplateKind::Browser);
         assert_eq!(detect_template_kind("Code.exe"), AppTemplateKind::VsCode);
@@ -528,6 +629,7 @@ mod tests {
         let base = crate::config::default_config();
         let exes = [
             "Discord.exe",
+            "WhatsApp.Root.exe",
             "spotify.exe",
             "chrome.exe",
             "Code.exe",
@@ -539,10 +641,21 @@ mod tests {
                 let (next, pid, _pgid) =
                     insert_generated_page(&base, exe, exe_path, None, true, &cache)
                         .unwrap_or_else(|e| panic!("generated {exe} profile must validate: {e}"));
-                assert!(next
+                let created_profile = next
                     .profiles
                     .iter()
-                    .any(|p| p.id == pid && p.auto_switch_exe.as_deref() == Some(exe)));
+                    .find(|p| p.id == pid && p.auto_switch_exe.as_deref() == Some(exe))
+                    .unwrap_or_else(|| panic!("missing created profile for {exe}"));
+                assert_ne!(created_profile.name, "WhatsApp.Root");
+                assert_ne!(created_profile.name, "whatsapp.root");
+                let page = &created_profile.pages[0];
+                assert_eq!(page.grid.columns, 5);
+                assert_eq!(page.grid.rows, 3);
+                assert!(
+                    page.buttons.len() >= 14,
+                    "expected complete button set (>=14) for {exe}, got {}",
+                    page.buttons.len()
+                );
                 for action in &next.actions {
                     crate::config::validate_action(action)
                         .unwrap_or_else(|e| panic!("{exe} action '{}' invalid: {e}", action.name));
@@ -560,7 +673,14 @@ mod tests {
                                             || tok.as_bytes()[0].is_ascii_digit()))
                                     || matches!(
                                         tok.as_str(),
-                                        "BACKQUOTE" | "UP" | "DOWN" | "LEFT" | "RIGHT" | "ENTER"
+                                        "BACKQUOTE"
+                                            | "LBRACKET"
+                                            | "RBRACKET"
+                                            | "UP"
+                                            | "DOWN"
+                                            | "LEFT"
+                                            | "RIGHT"
+                                            | "ENTER"
                                     ),
                                 "{exe} shortcut '{shortcut}' produced unknown token '{tok}'"
                             );
@@ -576,10 +696,12 @@ mod tests {
     fn discord_template_only_uses_default_out_of_box_hotkeys() {
         let temp = std::env::temp_dir().join("pocketdeck_discord_test_cache.json");
         let cache = AppThemeCache::load_or_init(temp.clone());
-        let (_page, actions, _accent, kind) =
+        let (page, actions, _accent, kind) =
             build_basic_app_page("Discord.exe", None, &cache, false);
         assert_eq!(kind, AppTemplateKind::Discord);
-        assert_eq!(actions.len(), 9);
+        assert_eq!(page.grid.columns, 5);
+        assert_eq!(page.grid.rows, 3);
+        assert_eq!(actions.len(), 15);
 
         let shortcuts: Vec<&str> = actions
             .iter()
@@ -588,7 +710,18 @@ mod tests {
             .collect();
         assert_eq!(
             shortcuts,
-            vec!["Ctrl+Shift+M", "Ctrl+Shift+D", "Ctrl+K", "Ctrl+Shift+Alt+V"]
+            vec![
+                "Ctrl+Shift+M",
+                "Ctrl+Shift+D",
+                "Ctrl+Shift+Alt+V",
+                "Ctrl+K",
+                "Ctrl+F",
+                "Alt+Up",
+                "Alt+Down",
+                "Meta+Down",
+                "Meta+Up",
+                "Alt+F4",
+            ]
         );
         assert!(actions.iter().any(|a| a.action_type == ActionType::LaunchApp));
         assert!(actions.iter().any(|a| a.action_type == ActionType::SystemControl

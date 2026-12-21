@@ -7,7 +7,7 @@ import {
   useState,
   type ChangeEvent,
   type CSSProperties,
-  type DragEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -1301,9 +1301,9 @@ function Keycap({
   size,
   selected,
   dragging,
+  dragOffset,
   onClick,
-  onDragStart,
-  onDragEnd,
+  onPointerDown,
   capRef,
 }: {
   k: ButtonDraft & { id: string };
@@ -1312,9 +1312,9 @@ function Keycap({
   size: number;
   selected: boolean;
   dragging: boolean;
+  dragOffset?: { x: number; y: number } | null;
   onClick: () => void;
-  onDragStart: (e: DragEvent<HTMLButtonElement>) => void;
-  onDragEnd: () => void;
+  onPointerDown: (e: ReactPointerEvent<HTMLButtonElement>) => void;
   capRef: (el: HTMLButtonElement | null) => void;
 }) {
   const glyph = Math.round(size * 0.34);
@@ -1332,17 +1332,25 @@ function Keycap({
   const autoResolvedColor = useAutoTileColor(displayIcon, k.action, k.color);
   const displayColor = activeToggle?.color || autoResolvedColor;
   const isPlaying = Boolean(liveState?.playing);
+  const style = (
+    dragging && dragOffset
+      ? {
+          "--c": displayColor,
+          transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0) scale(1.06)`,
+        }
+      : { "--c": displayColor }
+  ) as unknown as CSSProperties;
 
   return (
     <button
       ref={capRef}
       type="button"
       className={`cap${selected ? " sel-ring" : ""}${dragging ? " dragging" : ""}${isPlaying ? " is-playing" : ""}`}
-      style={{ "--c": displayColor } as CSSProperties}
-      draggable
+      style={style}
+      draggable={false}
+      onDragStart={(e) => e.preventDefault()}
       onClick={onClick}
-      onDragStart={onDragStart}
-      onDragEnd={onDragEnd}
+      onPointerDown={onPointerDown}
       aria-pressed={selected}
       aria-label={displayLabel || "Unnamed key"}
     >
@@ -1375,6 +1383,8 @@ function Keycap({
   );
 }
 
+const DRAG_THRESHOLD_PX = 6;
+
 function DeckStage({
   surface,
   isFolder,
@@ -1399,9 +1409,25 @@ function DeckStage({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [box, setBox] = useState({ w: 560, h: 520 });
   const [dragFrom, setDragFrom] = useState<SlotPos | null>(null);
+  const [dragOffset, setDragOffset] = useState<{ x: number; y: number } | null>(
+    null,
+  );
   const [over, setOver] = useState<SlotPos | null>(null);
   const els = useRef<Map<string, HTMLButtonElement>>(new Map());
   const prevRects = useRef<Map<string, DOMRect> | null>(null);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    from: SlotPos;
+    active: boolean;
+    over: SlotPos | null;
+  } | null>(null);
+  const didDragRef = useRef(false);
+  const onSwapRef = useRef(onSwap);
+  onSwapRef.current = onSwap;
+  const isFolderRef = useRef(isFolder);
+  isFolderRef.current = isFolder;
 
   useLayoutEffect(() => {
     const el = stageRef.current;
@@ -1432,6 +1458,98 @@ function DeckStage({
     });
   }, [surface.buttons]);
 
+  useEffect(() => {
+    const findTargetSlot = (clientX: number, clientY: number): SlotPos | null => {
+      const stack =
+        typeof document.elementsFromPoint === "function"
+          ? document.elementsFromPoint(clientX, clientY)
+          : [];
+      for (const el of stack) {
+        if (!(el instanceof HTMLElement)) continue;
+        const slotEl = el.closest("[data-slot-r][data-slot-c]");
+        if (!(slotEl instanceof HTMLElement)) continue;
+        const r = Number(slotEl.dataset.slotR);
+        const c = Number(slotEl.dataset.slotC);
+        if (!Number.isInteger(r) || !Number.isInteger(c)) continue;
+        if (isFolderRef.current && r === 0 && c === 0) return null;
+        return { r, c };
+      }
+      return null;
+    };
+
+    const clearDrag = () => {
+      document.body.classList.remove("deck-dragging");
+      dragStateRef.current = null;
+      setDragFrom(null);
+      setDragOffset(null);
+      setOver(null);
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const state = dragStateRef.current;
+      if (!state || e.pointerId !== state.pointerId) return;
+      const dx = e.clientX - state.startX;
+      const dy = e.clientY - state.startY;
+      if (!state.active) {
+        if (Math.hypot(dx, dy) <= DRAG_THRESHOLD_PX) return;
+        state.active = true;
+        document.body.classList.add("deck-dragging");
+        window.getSelection()?.removeAllRanges();
+        setDragFrom(state.from);
+      }
+      e.preventDefault();
+      setDragOffset({ x: dx, y: dy });
+      const target = findTargetSlot(e.clientX, e.clientY);
+      const changed =
+        (target?.r ?? -1) !== (state.over?.r ?? -1) ||
+        (target?.c ?? -1) !== (state.over?.c ?? -1);
+      if (changed) {
+        state.over = target;
+        setOver(target);
+      }
+    };
+
+    const handlePointerEnd = (e: PointerEvent) => {
+      const state = dragStateRef.current;
+      if (!state || e.pointerId !== state.pointerId) return;
+      const wasActive = state.active;
+      const from = state.from;
+      const target =
+        e.type === "pointerup"
+          ? findTargetSlot(e.clientX, e.clientY) ?? state.over
+          : null;
+      clearDrag();
+      if (wasActive) {
+        didDragRef.current = true;
+        window.setTimeout(() => {
+          didDragRef.current = false;
+        }, 0);
+        if (
+          target &&
+          !(isFolderRef.current && target.r === 0 && target.c === 0) &&
+          (target.r !== from.r || target.c !== from.c)
+        ) {
+          const snap = new Map<string, DOMRect>();
+          els.current.forEach((el, id) => {
+            snap.set(id, el.getBoundingClientRect());
+          });
+          prevRects.current = snap;
+          onSwapRef.current(from, target);
+        }
+      }
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerEnd);
+    window.addEventListener("pointercancel", handlePointerEnd);
+    return () => {
+      document.body.classList.remove("deck-dragging");
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerEnd);
+      window.removeEventListener("pointercancel", handlePointerEnd);
+    };
+  }, []);
+
   const { columns: cols, rows } = surface.grid;
   const gap = 12;
   const pad = 18;
@@ -1451,17 +1569,20 @@ function DeckStage({
     (k) => k.row >= rows || k.col >= cols || (isFolder && k.row === 0 && k.col === 0),
   ).length;
 
-  const drop = (r: number, c: number) => {
-    setOver(null);
-    if (isFolder && r === 0 && c === 0) return;
-    if (!dragFrom || (dragFrom.r === r && dragFrom.c === c)) return;
-    const snap = new Map<string, DOMRect>();
-    els.current.forEach((el, id) => {
-      snap.set(id, el.getBoundingClientRect());
-    });
-    prevRects.current = snap;
-    onSwap(dragFrom, { r, c });
-    setDragFrom(null);
+  const startPendingDrag = (
+    e: ReactPointerEvent<HTMLButtonElement>,
+    r: number,
+    c: number,
+  ) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    dragStateRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      from: { r, c },
+      active: false,
+      over: null,
+    };
   };
 
   const slots = [];
@@ -1470,29 +1591,24 @@ function DeckStage({
       const isReservedBack = isFolder && r === 0 && c === 0;
       const k = isReservedBack ? undefined : at(r, c);
       const isSel = selected !== null && selected.r === r && selected.c === c;
+      const isDraggingThis =
+        dragFrom !== null && dragFrom.r === r && dragFrom.c === c;
+      const isDropTarget =
+        dragFrom !== null &&
+        !isReservedBack &&
+        over !== null &&
+        over.r === r &&
+        over.c === c &&
+        !(dragFrom.r === r && dragFrom.c === c);
       const glyphSize = Math.round(size * 0.34);
       const fs = clamp(size * 0.12, 10, 13);
       slots.push(
         <div
           key={`${r}-${c}`}
-          className={`slot${over && over.r === r && over.c === c && dragFrom ? " over" : ""}`}
+          data-slot-r={r}
+          data-slot-c={c}
+          className={`slot${isDropTarget ? " over" : ""}`}
           style={{ width: size, height: size }}
-          onDragOver={(e) => {
-            if (dragFrom && !isReservedBack) {
-              e.preventDefault();
-              e.dataTransfer.dropEffect = "move";
-              if (!over || over.r !== r || over.c !== c) {
-                setOver({ r, c });
-              }
-            }
-          }}
-          onDragLeave={() =>
-            setOver((o) => (o && o.r === r && o.c === c ? null : o))
-          }
-          onDrop={(e) => {
-            e.preventDefault();
-            drop(r, c);
-          }}
         >
           {isReservedBack ? (
             <button
@@ -1517,28 +1633,26 @@ function DeckStage({
               telemetry={telemetry}
               size={size}
               selected={isSel}
-              dragging={dragFrom !== null && dragFrom.r === r && dragFrom.c === c}
+              dragging={isDraggingThis}
+              dragOffset={isDraggingThis ? dragOffset : null}
               capRef={(el) => {
                 if (el) els.current.set(k.id, el);
                 else els.current.delete(k.id);
               }}
-              onClick={() => setSelected({ r, c })}
-              onDragStart={(e) => {
-                e.dataTransfer.effectAllowed = "move";
-                e.dataTransfer.setData("text/plain", k.id);
-                setDragFrom({ r, c });
+              onClick={() => {
+                if (didDragRef.current) return;
                 setSelected({ r, c });
               }}
-              onDragEnd={() => {
-                setDragFrom(null);
-                setOver(null);
-              }}
+              onPointerDown={(e) => startPendingDrag(e, r, c)}
             />
           ) : (
             <button
               type="button"
               className={`slot-empty${isSel ? " sel sel-ring" : ""}`}
-              onClick={() => setSelected({ r, c })}
+              onClick={() => {
+                if (didDragRef.current) return;
+                setSelected({ r, c });
+              }}
               aria-label={`Empty slot row ${r + 1} column ${c + 1}`}
             >
               <DeckIcon name="plus" size={Math.round(size * 0.22)} />
@@ -2480,20 +2594,99 @@ export function DeckEditor({
   };
 
   const onSwap = (a: SlotPos, b: SlotPos) => {
+    if (!profile || !pg) return;
     if (activeFolder && ((a.r === 0 && a.c === 0) || (b.r === 0 && b.c === 0))) {
       return;
     }
-    updateActiveSurface((s) => ({
-      ...s,
-      buttons: s.buttons.map((k) =>
+    const swapButtons = (buttons: ButtonItem[]): ButtonItem[] =>
+      buttons.map((k) =>
         k.row === a.r && k.col === a.c
           ? { ...k, row: b.r, col: b.c }
           : k.row === b.r && k.col === b.c
             ? { ...k, row: a.r, col: a.c }
             : k,
-      ),
+      );
+
+    const activeButtons = activeSurface?.buttons ?? [];
+    const btnA = activeButtons.find((k) => k.row === a.r && k.col === a.c);
+    const btnB = activeButtons.find((k) => k.row === b.r && k.col === b.c);
+    if (!btnA && !btnB) return;
+
+    // Optimistically update working surface so the keycaps stay in place immediately.
+    updateActiveSurface((s) => ({
+      ...s,
+      buttons: swapButtons(s.buttons),
     }));
     setSelected(b);
+
+    // Do not persist a swap referencing unsaved newly-created keys; Save & Sync commits those.
+    if (
+      (btnA && newKeyIds.has(btnA.id)) ||
+      (btnB && newKeyIds.has(btnB.id))
+    ) {
+      return;
+    }
+
+    let nextSaved: DeckConfig | null = null;
+    if (activeFolder) {
+      const fid = activeFolder.action.id;
+      const existsInSaved = config.actions.some(
+        (act) => act.id === fid && act.type === "folder",
+      );
+      if (existsInSaved) {
+        nextSaved = {
+          ...config,
+          actions: config.actions.map((act) => {
+            if (act.id !== fid || act.type !== "folder") return act;
+            const currentBtns = act.parameters.buttons ?? [];
+            return {
+              ...act,
+              parameters: {
+                ...act.parameters,
+                buttons: swapButtons(currentBtns),
+              },
+            };
+          }),
+        };
+      }
+    } else {
+      nextSaved = {
+        ...config,
+        profiles: config.profiles.map((p) =>
+          p.id !== profile.id
+            ? p
+            : {
+                ...p,
+                pages: p.pages.map((g) =>
+                  g.id !== pg.id
+                    ? g
+                    : { ...g, buttons: swapButtons(g.buttons) },
+                ),
+              },
+        ),
+      };
+    }
+
+    if (!nextSaved) return;
+    const hasPendingEdits = dirtyCount > 0;
+    void invoke<DeckConfig>("save_config", {
+      config: nextSaved,
+      expectedRevision: config.revision,
+    })
+      .then((updated) => {
+        lastRevisionRef.current = updated.revision;
+        if (!hasPendingEdits) {
+          setWorkingConfig(structuredClone(updated));
+        }
+        onConfigUpdated(
+          updated,
+          `Rearranged keys · synced to ${deviceCount} device${deviceCount === 1 ? "" : "s"}`,
+        );
+      })
+      .catch((err) => {
+        setWorkingConfig(structuredClone(config));
+        onToast(`Reorder failed: ${String(err)}`, false);
+      });
   };
 
   const onRemoveKey = () => {

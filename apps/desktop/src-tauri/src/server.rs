@@ -618,6 +618,7 @@ impl ServerRuntime {
     async fn run_foreground_window_watcher(&self) {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let mut last_fg_exe: Option<String> = None;
+        let mut none_ticks: u8 = 0;
 
         loop {
             if *shutdown_rx.borrow() {
@@ -634,6 +635,7 @@ impl ServerRuntime {
 
             if !has_rules && !auto_create && !has_clients {
                 last_fg_exe = None;
+                none_ticks = 0;
                 tokio::select! {
                     _ = shutdown_rx.wait_for(|v| *v) => break,
                     _ = self.config_changed_notify.notified() => continue,
@@ -647,11 +649,14 @@ impl ServerRuntime {
                 .flatten();
 
             if let Some((exe_name, full_path)) = fg_info {
-                let changed = last_fg_exe
-                    .as_deref()
-                    .is_none_or(|prev| !prev.eq_ignore_ascii_case(&exe_name));
+                none_ticks = 0;
+                let norm_exe = normalize_exe_basename(&exe_name);
+                let changed = !norm_exe.is_empty()
+                    && last_fg_exe
+                        .as_deref()
+                        .is_none_or(|prev| prev != norm_exe);
                 if changed {
-                    last_fg_exe = Some(exe_name.clone());
+                    last_fg_exe = Some(norm_exe.clone());
 
                     // 1. Resolve & broadcast Dynamic Per-App Dashboard Color Theme.
                     let theme_cache = Arc::clone(&self.theme_cache);
@@ -672,7 +677,8 @@ impl ServerRuntime {
                         }
                     }
 
-                    // 2. Auto-switch to existing matching profile, or auto-create if enabled.
+                    // 2. Auto-switch strictly by exact normalized exe basename, auto-create if enabled,
+                    //    or return to Home if switching to a different app with no profile.
                     if let Some(target_profile_id) = match_auto_switch_profile(&config, &exe_name) {
                         if config.active_profile_id != target_profile_id {
                             if let Ok((updated, patch)) = self
@@ -712,6 +718,77 @@ impl ServerRuntime {
                                 self.publish_config_update(&updated, patch).await;
                             }
                         }
+                    } else if !is_pocketdeck_exe(&exe_name) {
+                        let current_is_auto_profile = config
+                            .profiles
+                            .iter()
+                            .find(|p| p.id == config.active_profile_id)
+                            .is_some_and(|p| {
+                                p.auto_switch_exe
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                            });
+                        if current_is_auto_profile {
+                            if let Some(home_id) = find_home_profile_id(&config) {
+                                if config.active_profile_id != home_id {
+                                    if let Ok((updated, patch)) = self
+                                        .config_store
+                                        .commit_update(Some(config.revision), |prev| {
+                                            let mut next = prev.clone();
+                                            next.active_profile_id = home_id.clone();
+                                            Ok(next)
+                                        })
+                                        .await
+                                    {
+                                        self.publish_config_update(&updated, patch).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if last_fg_exe.is_some() {
+                // Wait two ticks before clearing so transient alt-tab focus gaps don't flicker.
+                none_ticks = none_ticks.saturating_add(1);
+                if none_ticks >= 2 {
+                    none_ticks = 0;
+                    last_fg_exe = None;
+                    *self.current_theme.write().await = None;
+                    let cleared = ActiveAppThemePayload {
+                        app_name: String::new(),
+                        exe_name: String::new(),
+                        accent_hex: "#0A84FF".to_string(),
+                        secondary_hex: "#5E5CE6".to_string(),
+                        bg_tint_hex: "#0B0D14".to_string(),
+                    };
+                    let _ = self
+                        .broadcast_tx
+                        .send(ProtocolEnvelope::active_app_theme(config.revision, &cleared));
+                    let current_is_auto_profile = config
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == config.active_profile_id)
+                        .is_some_and(|p| {
+                            p.auto_switch_exe
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                        });
+                    if current_is_auto_profile {
+                        if let Some(home_id) = find_home_profile_id(&config) {
+                            if config.active_profile_id != home_id {
+                                if let Ok((updated, patch)) = self
+                                    .config_store
+                                    .commit_update(Some(config.revision), |prev| {
+                                        let mut next = prev.clone();
+                                        next.active_profile_id = home_id.clone();
+                                        Ok(next)
+                                    })
+                                    .await
+                                {
+                                    self.publish_config_update(&updated, patch).await;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -721,6 +798,7 @@ impl ServerRuntime {
                 _ = self.config_changed_notify.notified() => {
                     // Re-evaluate immediately when profile rules or settings change.
                     last_fg_exe = None;
+                    none_ticks = 0;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(750)) => {}
             }
@@ -1618,18 +1696,55 @@ async fn handle_action_request(
     }
 }
 
-/// Finds the first profile whose `auto_switch_exe` matches `fg_exe` (case-insensitive).
+/// Normalizes an executable path or name to its lowercase `.exe` basename.
+pub fn normalize_exe_basename(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_pocketdeck_exe(exe_name: &str) -> bool {
+    matches!(
+        normalize_exe_basename(exe_name).as_str(),
+        "pocketdeck.exe" | "pocketdeck-desktop.exe" | "pocketdeck-client.exe"
+    )
+}
+
+/// Returns the first non-auto-switch profile id (Home/Default), if any.
+pub fn find_home_profile_id(config: &DeckConfig) -> Option<String> {
+    config
+        .profiles
+        .iter()
+        .find(|p| {
+            p.auto_switch_exe
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        })
+        .map(|p| p.id.clone())
+}
+
+/// Finds the first profile whose `auto_switch_exe` exactly matches the normalized
+/// foreground `.exe` basename (case-insensitive, never empty-string or substring).
 pub fn match_auto_switch_profile(config: &DeckConfig, fg_exe: &str) -> Option<String> {
-    let clean_fg = fg_exe.trim();
+    let clean_fg = normalize_exe_basename(fg_exe);
     if clean_fg.is_empty() {
         return None;
     }
     config.profiles.iter().find_map(|p| {
-        p.auto_switch_exe
-            .as_deref()
-            .map(str::trim)
-            .filter(|exe| !exe.is_empty() && exe.eq_ignore_ascii_case(clean_fg))
-            .map(|_| p.id.clone())
+        let rule = p.auto_switch_exe.as_deref()?;
+        let clean_rule = normalize_exe_basename(rule);
+        if !clean_rule.is_empty() && clean_rule == clean_fg {
+            Some(p.id.clone())
+        } else {
+            None
+        }
     })
 }
 
@@ -2528,5 +2643,45 @@ mod tests {
         let _ = std::fs::remove_file(cfg_path);
         let _ = std::fs::remove_file(dev_path);
         let _ = std::fs::remove_file(obs_path);
+    }
+
+    #[test]
+    fn auto_switch_matching_is_strict_and_never_falls_back_to_discord() {
+        use crate::config::{default_config, Profile};
+
+        let mut cfg = default_config();
+        cfg.profiles[0].auto_switch_exe = None; // Home profile
+        cfg.profiles.push(Profile {
+            id: "pf-discord".to_string(),
+            name: "Discord".to_string(),
+            auto_switch_exe: Some("discord.exe".to_string()),
+            pages: vec![],
+        });
+        cfg.profiles.push(Profile {
+            id: "pf-empty-rule".to_string(),
+            name: "No Rule".to_string(),
+            auto_switch_exe: Some("   ".to_string()),
+            pages: vec![],
+        });
+
+        assert_eq!(
+            match_auto_switch_profile(&cfg, "discord.exe").as_deref(),
+            Some("pf-discord")
+        );
+        assert_eq!(
+            match_auto_switch_profile(&cfg, "DISCORD.EXE").as_deref(),
+            Some("pf-discord")
+        );
+        assert_eq!(
+            match_auto_switch_profile(&cfg, r"C:\Users\me\AppData\Local\Discord\Discord.exe")
+                .as_deref(),
+            Some("pf-discord")
+        );
+        assert_eq!(match_auto_switch_profile(&cfg, "chrome.exe"), None);
+        assert_eq!(match_auto_switch_profile(&cfg, "notepad.exe"), None);
+        assert_eq!(match_auto_switch_profile(&cfg, "discord"), None);
+        assert_eq!(match_auto_switch_profile(&cfg, ""), None);
+        assert_eq!(match_auto_switch_profile(&cfg, "   "), None);
+        assert_eq!(find_home_profile_id(&cfg).as_deref(), Some("default"));
     }
 }

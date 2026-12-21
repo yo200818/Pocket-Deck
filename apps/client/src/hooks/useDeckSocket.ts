@@ -627,7 +627,13 @@ export function useDeckSocket() {
           }
           case "ACTIVE_APP_THEME": {
             const payload = parsed.payload as ActiveAppThemePayload;
-            if (payload?.accentHex) {
+            if (
+              !payload ||
+              !payload.exeName?.trim() ||
+              !payload.appName?.trim()
+            ) {
+              setActiveAppTheme(null);
+            } else if (payload.accentHex) {
               setActiveAppTheme(payload);
             }
             break;

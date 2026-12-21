@@ -65,7 +65,9 @@ impl AppThemeCache {
 
         if let Ok(guard) = self.entries.read() {
             if let Some(hit) = guard.get(&cache_key) {
-                return hit.clone().into_payload();
+                let mut payload = hit.clone().into_payload();
+                payload.app_name = friendly_app_name(&payload.exe_name);
+                return payload;
             }
         }
 
@@ -110,93 +112,152 @@ impl AppThemeCache {
     }
 }
 
+fn normalize_app_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+fn title_case_identifier(stem: &str) -> String {
+    let mut cleaned = stem.trim().to_ascii_lowercase();
+    loop {
+        let stripped = cleaned
+            .strip_suffix(".exe")
+            .or_else(|| cleaned.strip_suffix(".root"))
+            .or_else(|| cleaned.strip_suffix(".desktop"))
+            .or_else(|| cleaned.strip_suffix(".uwp"))
+            .or_else(|| cleaned.strip_suffix(".app"))
+            .or_else(|| cleaned.strip_suffix(".bin"))
+            .or_else(|| cleaned.strip_suffix("-win64-shipping"))
+            .or_else(|| cleaned.strip_suffix("_win64_shipping"));
+        match stripped {
+            Some(next) if !next.is_empty() => cleaned = next.to_string(),
+            _ => break,
+        }
+    }
+
+    let words: Vec<String> = cleaned
+        .split(['.', '_', '-', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect();
+
+    if words.is_empty() {
+        stem.trim().to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
 pub fn friendly_app_name(exe_name: &str) -> String {
-    let lower = exe_name.trim().to_ascii_lowercase();
-    let known = match lower.as_str() {
-        "discord.exe" | "discordptb.exe" | "discordcanary.exe" => Some("Discord"),
-        "spotify.exe" => Some("Spotify"),
-        "chrome.exe" => Some("Google Chrome"),
-        "msedge.exe" => Some("Microsoft Edge"),
-        "firefox.exe" => Some("Firefox"),
-        "brave.exe" => Some("Brave"),
-        "opera.exe" | "opera_gx.exe" => Some("Opera"),
-        "code.exe" | "code - insiders.exe" => Some("VS Code"),
-        "cursor.exe" => Some("Cursor"),
-        "obs64.exe" | "obs32.exe" => Some("OBS Studio"),
-        "adobe premiere pro.exe" => Some("Premiere Pro"),
-        "afterfx.exe" => Some("After Effects"),
-        "photoshop.exe" => Some("Photoshop"),
-        "illustrator.exe" => Some("Illustrator"),
-        "steam.exe" | "steamwebhelper.exe" => Some("Steam"),
-        "valorant.exe" | "valorant-win64-shipping.exe" => Some("VALORANT"),
-        "cs2.exe" | "csgo.exe" => Some("Counter-Strike 2"),
-        "fortniteclient-win64-shipping.exe" => Some("Fortnite"),
-        "minecraft.exe" | "javaw.exe" => Some("Minecraft"),
-        "slack.exe" => Some("Slack"),
-        "teams.exe" | "ms-teams.exe" => Some("Microsoft Teams"),
-        "notion.exe" => Some("Notion"),
-        "telegram.exe" => Some("Telegram"),
-        "blender.exe" => Some("Blender"),
-        "figma.exe" => Some("Figma"),
-        "windowsterminal.exe" => Some("Windows Terminal"),
-        "powershell.exe" | "pwsh.exe" => Some("PowerShell"),
-        "explorer.exe" => Some("File Explorer"),
-        "pocketdeck.exe" | "pocketdeck-desktop.exe" => Some("PocketDeck"),
+    let key = normalize_app_key(exe_name);
+    let known = match key.as_str() {
+        "discord" | "discordptb" | "discordcanary" => Some("Discord"),
+        "whatsapp" | "whatsapp.root" | "whatsapp.desktop" => Some("WhatsApp"),
+        "applicationframehost" => Some("Windows App"),
+        "spotify" => Some("Spotify"),
+        "chrome" => Some("Google Chrome"),
+        "msedge" => Some("Microsoft Edge"),
+        "firefox" => Some("Firefox"),
+        "brave" => Some("Brave"),
+        "opera" | "opera_gx" => Some("Opera"),
+        "vivaldi" => Some("Vivaldi"),
+        "arc" => Some("Arc"),
+        "code" | "code - insiders" => Some("VS Code"),
+        "cursor" => Some("Cursor"),
+        "windsurf" => Some("Windsurf"),
+        "obs64" | "obs32" => Some("OBS Studio"),
+        "adobe premiere pro" => Some("Premiere Pro"),
+        "afterfx" => Some("After Effects"),
+        "photoshop" => Some("Photoshop"),
+        "illustrator" => Some("Illustrator"),
+        "steam" | "steamwebhelper" => Some("Steam"),
+        "valorant" | "valorant-win64-shipping" => Some("VALORANT"),
+        "cs2" | "csgo" => Some("Counter-Strike 2"),
+        "fortniteclient-win64-shipping" => Some("Fortnite"),
+        "minecraft" | "javaw" => Some("Minecraft"),
+        "slack" => Some("Slack"),
+        "teams" | "ms-teams" | "ms-teamsupdate" => Some("Microsoft Teams"),
+        "notion" => Some("Notion"),
+        "telegram" | "telegram.desktop" => Some("Telegram"),
+        "blender" => Some("Blender"),
+        "figma" => Some("Figma"),
+        "davinci resolve" | "resolve" => Some("DaVinci Resolve"),
+        "windowsterminal" => Some("Windows Terminal"),
+        "powershell" | "pwsh" => Some("PowerShell"),
+        "explorer" => Some("File Explorer"),
+        "notepad" => Some("Notepad"),
+        "notepad++" => Some("Notepad++"),
+        "calc" | "calculatorapp" => Some("Calculator"),
+        "windowscamera" => Some("Camera"),
+        "microsoft.photos" | "photosapp" => Some("Photos"),
+        "microsoft.media.player" | "wmplayer" => Some("Media Player"),
+        "vlc" => Some("VLC"),
+        "zoom" => Some("Zoom"),
+        "pocketdeck" | "pocketdeck-desktop" | "pocketdeck-client" => Some("PocketDeck"),
         _ => None,
     };
     if let Some(name) = known {
         return name.to_string();
     }
 
-    let stem = Path::new(exe_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(exe_name);
-    let mut chars = stem.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => exe_name.to_string(),
-    }
+    title_case_identifier(&key)
 }
 
 /// Curated dominant accent & secondary colors for popular desktop apps.
 pub fn curated_brand_accent(exe_name: &str) -> Option<(&'static str, &'static str)> {
-    let lower = exe_name.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "discord.exe" | "discordptb.exe" | "discordcanary.exe" => Some(("#5865F2", "#7983F5")),
-        "spotify.exe" => Some(("#1DB954", "#1ED760")),
-        "chrome.exe" => Some(("#4285F4", "#34A853")),
-        "msedge.exe" => Some(("#0078D4", "#00B4D8")),
-        "firefox.exe" => Some(("#FF7139", "#9059FF")),
-        "brave.exe" => Some(("#FB542B", "#FF7F50")),
-        "opera.exe" | "opera_gx.exe" => Some(("#FA1E4E", "#FF4B6E")),
-        "code.exe" | "code - insiders.exe" => Some(("#007ACC", "#3FA9F5")),
-        "cursor.exe" => Some(("#6E56CF", "#9E8CFC")),
-        "obs64.exe" | "obs32.exe" => Some(("#4A9EFF", "#302E31")),
-        "adobe premiere pro.exe" => Some(("#9999FF", "#EA77FF")),
-        "afterfx.exe" => Some(("#9999FF", "#CF96FD")),
-        "photoshop.exe" => Some(("#31A8FF", "#001E36")),
-        "illustrator.exe" => Some(("#FF9A00", "#FFBC42")),
-        "steam.exe" | "steamwebhelper.exe" => Some(("#66C0F4", "#1B2838")),
-        "valorant.exe" | "valorant-win64-shipping.exe" => Some(("#FF4655", "#FD4556")),
-        "cs2.exe" | "csgo.exe" => Some(("#DE9B35", "#F2C14E")),
-        "fortniteclient-win64-shipping.exe" => Some(("#9D4DFF", "#00D2FF")),
-        "rocketleague.exe" => Some(("#0099FF", "#FF8800")),
-        "leagueclient.exe" | "league of legends.exe" => Some(("#C8AA6E", "#0AC8B9")),
-        "minecraft.exe" | "javaw.exe" => Some(("#62B47A", "#8B6F4E")),
-        "epicgameslauncher.exe" => Some(("#4E9EFF", "#2A2A2E")),
-        "slack.exe" => Some(("#E01E5A", "#36C5F0")),
-        "teams.exe" | "ms-teams.exe" => Some(("#6264A7", "#8B8CC7")),
-        "notion.exe" => Some(("#E2E2E8", "#787774")),
-        "telegram.exe" => Some(("#26A5E4", "#54C1F0")),
-        "blender.exe" => Some(("#F5792A", "#265787")),
-        "figma.exe" => Some(("#A259FF", "#1ABCFE")),
-        "davinci resolve.exe" | "resolve.exe" => Some(("#FF5E5B", "#4ECDC4")),
-        "windowsterminal.exe" => Some(("#4EC9B0", "#0A84FF")),
-        "powershell.exe" | "pwsh.exe" => Some(("#2B7DE9", "#54A0FF")),
-        "explorer.exe" => Some(("#F5C542", "#0A84FF")),
-        "vlc.exe" => Some(("#FF8800", "#FFB020")),
-        "zoom.exe" => Some(("#2D8CFF", "#0B5CFF")),
+    let key = normalize_app_key(exe_name);
+    match key.as_str() {
+        "discord" | "discordptb" | "discordcanary" => Some(("#5865F2", "#7983F5")),
+        "whatsapp" | "whatsapp.root" | "whatsapp.desktop" => Some(("#25D366", "#128C7E")),
+        "spotify" => Some(("#1DB954", "#1ED760")),
+        "chrome" => Some(("#4285F4", "#34A853")),
+        "msedge" => Some(("#0078D4", "#00B4D8")),
+        "firefox" => Some(("#FF7139", "#9059FF")),
+        "brave" => Some(("#FB542B", "#FF7F50")),
+        "opera" | "opera_gx" => Some(("#FA1E4E", "#FF4B6E")),
+        "vivaldi" => Some(("#EF3939", "#FF6B6B")),
+        "arc" => Some(("#5A7BFF", "#8AA2FF")),
+        "code" | "code - insiders" => Some(("#007ACC", "#3FA9F5")),
+        "cursor" => Some(("#6E56CF", "#9E8CFC")),
+        "windsurf" => Some(("#09B6A2", "#2BD4C0")),
+        "obs64" | "obs32" => Some(("#4A9EFF", "#302E31")),
+        "adobe premiere pro" => Some(("#9999FF", "#EA77FF")),
+        "afterfx" => Some(("#9999FF", "#CF96FD")),
+        "photoshop" => Some(("#31A8FF", "#001E36")),
+        "illustrator" => Some(("#FF9A00", "#FFBC42")),
+        "steam" | "steamwebhelper" => Some(("#66C0F4", "#1B2838")),
+        "valorant" | "valorant-win64-shipping" => Some(("#FF4655", "#FD4556")),
+        "cs2" | "csgo" => Some(("#DE9B35", "#F2C14E")),
+        "fortniteclient-win64-shipping" => Some(("#9D4DFF", "#00D2FF")),
+        "rocketleague" => Some(("#0099FF", "#FF8800")),
+        "leagueclient" | "league of legends" => Some(("#C8AA6E", "#0AC8B9")),
+        "minecraft" | "javaw" => Some(("#62B47A", "#8B6F4E")),
+        "epicgameslauncher" => Some(("#4E9EFF", "#2A2A2E")),
+        "slack" => Some(("#E01E5A", "#36C5F0")),
+        "teams" | "ms-teams" => Some(("#6264A7", "#8B8CC7")),
+        "notion" => Some(("#E2E2E8", "#787774")),
+        "telegram" | "telegram.desktop" => Some(("#26A5E4", "#54C1F0")),
+        "blender" => Some(("#F5792A", "#265787")),
+        "figma" => Some(("#A259FF", "#1ABCFE")),
+        "davinci resolve" | "resolve" => Some(("#FF5E5B", "#4ECDC4")),
+        "windowsterminal" => Some(("#4EC9B0", "#0A84FF")),
+        "powershell" | "pwsh" => Some(("#2B7DE9", "#54A0FF")),
+        "explorer" => Some(("#F5C542", "#0A84FF")),
+        "notepad++" => Some(("#90E59A", "#4CAF50")),
+        "vlc" => Some(("#FF8800", "#FFB020")),
+        "zoom" => Some(("#2D8CFF", "#0B5CFF")),
         _ => None,
     }
 }
@@ -413,5 +474,16 @@ mod tests {
         let tint = derive_bg_tint_hex("#5865F2");
         let (r, g, b) = parse_hex(&tint).expect("valid hex");
         assert!(r < 0.25 && g < 0.25 && b < 0.3, "expected dark tint, got {tint}");
+    }
+
+    #[test]
+    fn friendly_app_name_cleans_uwp_and_raw_process_names() {
+        assert_eq!(friendly_app_name("WhatsApp.Root"), "WhatsApp");
+        assert_eq!(friendly_app_name("whatsapp.root.exe"), "WhatsApp");
+        assert_eq!(friendly_app_name("WhatsApp.exe"), "WhatsApp");
+        assert_eq!(friendly_app_name("ApplicationFrameHost.exe"), "Windows App");
+        assert_eq!(friendly_app_name("discord.exe"), "Discord");
+        assert_eq!(friendly_app_name("my_cool-tool.root.exe"), "My Cool Tool");
+        assert_eq!(curated_brand_accent("WhatsApp.Root.exe"), Some(("#25D366", "#128C7E")));
     }
 }

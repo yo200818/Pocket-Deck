@@ -875,6 +875,8 @@ svg.i {
 .slot {
   position: relative;
   border-radius: 22%;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .slot.over::after {
@@ -882,8 +884,18 @@ svg.i {
   position: absolute;
   inset: -4px;
   border-radius: 24%;
-  box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.7);
+  background: rgba(10, 132, 255, 0.1);
+  box-shadow:
+    0 0 0 2.5px rgba(10, 132, 255, 0.9),
+    0 0 18px rgba(10, 132, 255, 0.42);
   pointer-events: none;
+}
+
+body.deck-dragging,
+body.deck-dragging * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  cursor: grabbing !important;
 }
 
 .slot-empty {
@@ -933,6 +945,9 @@ svg.i {
   transition: transform 0.12s cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 0.15s,
     background 0.15s;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+  touch-action: none;
   position: relative;
   overflow: hidden;
 }
@@ -986,7 +1001,14 @@ svg.i {
 }
 
 .cap.dragging {
-  opacity: 0.35;
+  z-index: 40;
+  opacity: 0.94;
+  pointer-events: none;
+  transition: none;
+  cursor: grabbing;
+  box-shadow:
+    0 16px 36px rgba(0, 0, 0, 0.75),
+    0 0 0 2px rgba(10, 132, 255, 0.85);
 }
 
 .cap.folder-back-cap {
@@ -1003,15 +1025,21 @@ svg.i {
   display: grid;
   place-items: center;
   filter: drop-shadow(0 0 6px color-mix(in srgb, var(--c) 28%, transparent));
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .cap .glyph svg {
   stroke-width: 1.6;
+  pointer-events: none;
 }
 
 .cap .glyph img {
   border-radius: 22%;
   object-fit: cover;
+  pointer-events: none;
+  -webkit-user-drag: none;
 }
 
 .cap .lbl {
@@ -1023,6 +1051,9 @@ svg.i {
   text-overflow: ellipsis;
   line-height: 1.2;
   letter-spacing: -0.005em;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .stage-foot {
@@ -2166,6 +2197,25 @@ textarea.input {
   max-height: 300px;
   overflow-y: auto;
   padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: #2e323c transparent;
+}
+
+.auto-page-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.auto-page-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.auto-page-list::-webkit-scrollbar-thumb {
+  background: #2e323c;
+  border-radius: 999px;
+}
+
+.auto-page-list::-webkit-scrollbar-thumb:hover {
+  background: #3d4250;
 }
 
 .auto-page-row {

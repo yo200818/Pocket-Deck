@@ -1,6 +1,6 @@
 [package]
 name = "pocketdeck-client"
-version = "1.2.3"
+version = "1.2.4"
 description = "PocketDeck mobile and web deck client"
 edition = "2021"
 
