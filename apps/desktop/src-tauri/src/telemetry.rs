@@ -73,7 +73,7 @@ impl TelemetryCollector {
 
         let mut rx_bytes = 0_u64;
         let mut tx_bytes = 0_u64;
-        for (_name, data) in self.networks.list() {
+        for data in self.networks.list().values() {
             rx_bytes = rx_bytes.saturating_add(data.received());
             tx_bytes = tx_bytes.saturating_add(data.transmitted());
         }

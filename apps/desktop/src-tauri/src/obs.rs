@@ -229,7 +229,7 @@ impl ObsClient {
             enum ConnectAttempt {
                 Shutdown,
                 Reload,
-                Connected(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>),
+                Connected(Box<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>),
                 Retry(String),
             }
 
@@ -237,7 +237,7 @@ impl ObsClient {
                 _ = shutdown_rx.wait_for(|v| *v) => ConnectAttempt::Shutdown,
                 _ = self.settings_notify.notified() => ConnectAttempt::Reload,
                 res = connect_fut => match res {
-                    Ok(Ok((stream, _))) => ConnectAttempt::Connected(stream),
+                    Ok(Ok((stream, _))) => ConnectAttempt::Connected(Box::new(stream)),
                     Ok(Err(err)) => ConnectAttempt::Retry(format!("OBS offline ({err})")),
                     Err(_) => ConnectAttempt::Retry("OBS connection timed out".to_string()),
                 },
@@ -246,7 +246,7 @@ impl ObsClient {
             let ws_stream = match attempt {
                 ConnectAttempt::Shutdown => break,
                 ConnectAttempt::Reload => continue,
-                ConnectAttempt::Connected(stream) => stream,
+                ConnectAttempt::Connected(stream) => *stream,
                 ConnectAttempt::Retry(msg) => {
                     self.clear_connection_state(Some(msg)).await;
                     tokio::select! {
@@ -680,6 +680,7 @@ impl ObsClient {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn execute_action(&self, action: &ActionConfig) -> Result<String, String> {
         self.execute_leaf(action.action_type, &action.parameters).await
     }

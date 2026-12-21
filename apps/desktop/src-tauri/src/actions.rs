@@ -249,15 +249,17 @@ fn validate_action_request_preamble<'a>(
     config: &'a DeckConfig,
     req: &ActionRequestPayload,
     request_message_id: &str,
-) -> Result<&'a ActionConfig, ActionResultPayload> {
-    let reject = |code: &str, message: String| ActionResultPayload {
-        request_message_id: request_message_id.to_string(),
-        button_id: req.button_id.clone(),
-        action_id: req.action_id.clone(),
-        status: ActionStatus::Rejected,
-        code: Some(code.to_string()),
-        message,
-        deduplicated: false,
+) -> Result<&'a ActionConfig, Box<ActionResultPayload>> {
+    let reject = |code: &str, message: String| {
+        Box::new(ActionResultPayload {
+            request_message_id: request_message_id.to_string(),
+            button_id: req.button_id.clone(),
+            action_id: req.action_id.clone(),
+            status: ActionStatus::Rejected,
+            code: Some(code.to_string()),
+            message,
+            deduplicated: false,
+        })
     };
 
     if !session.can_execute_actions() {
@@ -353,15 +355,24 @@ fn build_execution_result(
             message,
             deduplicated: false,
         },
-        Err(message) => ActionResultPayload {
-            request_message_id: request_message_id.to_string(),
-            button_id: req.button_id.clone(),
-            action_id: req.action_id.clone(),
-            status: ActionStatus::Failed,
-            code: Some("execution_failed".to_string()),
-            message,
-            deduplicated: false,
-        },
+        Err(message) => {
+            append_log(
+                "action",
+                &format!(
+                    "Action '{}' (button '{}', req '{}') failed: {message}",
+                    req.action_id, req.button_id, request_message_id
+                ),
+            );
+            ActionResultPayload {
+                request_message_id: request_message_id.to_string(),
+                button_id: req.button_id.clone(),
+                action_id: req.action_id.clone(),
+                status: ActionStatus::Failed,
+                code: Some("execution_failed".to_string()),
+                message,
+                deduplicated: false,
+            }
+        }
     }
 }
 
@@ -390,7 +401,7 @@ where
 {
     let action = match validate_action_request_preamble(session, config, req, request_message_id) {
         Ok(a) => a,
-        Err(rejected) => return rejected,
+        Err(rejected) => return *rejected,
     };
 
     build_execution_result(request_message_id, req, runner(action, config.revision))
@@ -409,7 +420,7 @@ pub async fn validate_and_execute_action_async(
 ) -> ActionResultPayload {
     let action = match validate_action_request_preamble(session, config, req, request_message_id) {
         Ok(a) => a.clone(),
-        Err(rejected) => return rejected,
+        Err(rejected) => return *rejected,
     };
 
     let revision = config.revision;
@@ -878,6 +889,56 @@ pub fn get_foreground_process_exe_name() -> Option<String> {
     platform::get_foreground_process_info().map(|(exe, _path)| exe)
 }
 
+pub fn append_log(tag: &str, message: &str) {
+    platform::append_log(tag, message);
+}
+
+pub fn read_diagnostic_log() -> Result<String, String> {
+    platform::read_diagnostic_log()
+}
+
+pub fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        append_log("panic", &format!("PANIC at {location}: {info}"));
+        prev(info);
+    }));
+}
+
+/// Returns true if `raw` parses as a shortcut containing exclusively media/volume
+/// virtual keys (which should be sent globally without focusing any app window).
+pub fn is_media_only_shortcut(raw: &str) -> bool {
+    let Ok(tokens) = parse_keyboard_shortcut(raw) else {
+        return false;
+    };
+    !tokens.is_empty()
+        && tokens.iter().all(|tok| {
+            matches!(
+                tok.as_str(),
+                "MEDIA_PLAY_PAUSE"
+                    | "MEDIA_NEXT"
+                    | "MEDIA_PREV"
+                    | "MEDIA_STOP"
+                    | "VOLUME_UP"
+                    | "VOLUME_DOWN"
+                    | "VOLUME_MUTE"
+            )
+        })
+}
+
+#[allow(dead_code)]
+pub fn force_focus_window(hwnd: isize) -> Result<(), String> {
+    platform::force_focus_window(hwnd)
+}
+
+pub fn focus_window_for_exe(exe_name: &str) -> Result<bool, String> {
+    platform::focus_window_for_exe(exe_name)
+}
+
 pub fn get_foreground_process_info() -> Option<(String, String)> {
     platform::get_foreground_process_info()
 }
@@ -1252,7 +1313,13 @@ mod platform {
         ) -> usize;
         fn KillTimer(hwnd: isize, u_id_event: usize) -> i32;
         fn GetForegroundWindow() -> isize;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
         fn EnumWindows(
             lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
             l_param: isize,
@@ -1263,6 +1330,7 @@ mod platform {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetLastError() -> u32;
         fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
         fn OpenProcess(
@@ -1322,6 +1390,128 @@ mod platform {
         Some((exe, full))
     }
 
+    pub fn force_focus_window(hwnd: isize) -> Result<(), String> {
+        const SW_RESTORE: i32 = 9;
+        if hwnd == 0 {
+            let msg = "force_focus_window called with null hwnd".to_string();
+            append_log("focus", &msg);
+            return Err(msg);
+        }
+
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+
+            let fg_hwnd = GetForegroundWindow();
+            if fg_hwnd == hwnd {
+                return Ok(());
+            }
+
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if fg_hwnd != 0 {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(fg_hwnd, &mut pid)
+            } else {
+                0
+            };
+            let target_tid = {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid)
+            };
+
+            let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+            let _ = BringWindowToTop(hwnd);
+            let mut set_ok = SetForegroundWindow(hwnd);
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let mut actual_fg = GetForegroundWindow();
+            if actual_fg != hwnd {
+                // Fallback: zero-input keybd_event tap unlocks Windows foreground lock
+                // for background processes when AttachThreadInput alone is denied.
+                keybd_event(0, 0, 0, 0);
+                let _ = BringWindowToTop(hwnd);
+                set_ok = SetForegroundWindow(hwnd);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                actual_fg = GetForegroundWindow();
+            }
+            if actual_fg != hwnd {
+                let win32_err = GetLastError();
+                let msg = format!(
+                    "force_focus_window failed: target_hwnd=0x{hwnd:X} actual_fg=0x{actual_fg:X} set_ok={set_ok} attached_fg={attached_fg} attached_target={attached_target} win32_err={win32_err}"
+                );
+                append_log("focus", &msg);
+                return Err(msg);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn find_window_for_exe(exe_name: &str) -> Option<isize> {
+        let want = exe_name.trim().to_ascii_lowercase();
+        if want.is_empty() {
+            return None;
+        }
+        struct SearchState {
+            want_exe: String,
+            found_hwnd: isize,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: isize, l_param: isize) -> i32 {
+            if IsWindowVisible(hwnd) == 0 || GetWindowTextLengthW(hwnd) <= 0 {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return 1;
+            }
+            let state = &mut *(l_param as *mut SearchState);
+            if let Some(full) = query_process_image_path(pid) {
+                let matches = Path::new(&full)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&state.want_exe));
+                if matches {
+                    state.found_hwnd = hwnd;
+                    return 0;
+                }
+            }
+            1
+        }
+        let mut state = SearchState {
+            want_exe: want,
+            found_hwnd: 0,
+        };
+        unsafe {
+            EnumWindows(enum_proc, (&mut state as *mut _) as isize);
+        }
+        if state.found_hwnd != 0 {
+            Some(state.found_hwnd)
+        } else {
+            None
+        }
+    }
+
+    pub fn focus_window_for_exe(exe_name: &str) -> Result<bool, String> {
+        let Some(hwnd) = find_window_for_exe(exe_name) else {
+            return Ok(false);
+        };
+        force_focus_window(hwnd)?;
+        Ok(true)
+    }
+
     pub fn enumerate_running_windowed_apps() -> Vec<(String, String)> {
         use std::collections::HashMap;
         unsafe extern "system" fn enum_proc(hwnd: isize, l_param: isize) -> i32 {
@@ -1352,7 +1542,7 @@ mod platform {
             EnumWindows(enum_proc, (&mut map as *mut _) as isize);
         }
         let mut out: Vec<(String, String)> = map.into_values().collect();
-        out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        out.sort_by_key(|a| a.0.to_ascii_lowercase());
         out
     }
 
@@ -1545,7 +1735,7 @@ mod platform {
     }
 
     fn is_extended_vk(vk: u16) -> bool {
-        matches!(vk, 0x21..=0x28 | 0x2C..=0x2E | 0x5B | 0x5C)
+        matches!(vk, 0x21..=0x28 | 0x2C..=0x2E | 0x5B | 0x5C | 0xAD..=0xB3)
     }
 
     fn key_input(vk: u16, flags: u32) -> WinInput {
@@ -1601,7 +1791,13 @@ mod platform {
             )
         };
         if sent != inputs.len() as u32 {
-            return Err("Windows SendInput did not accept all key events".to_string());
+            let win32_err = unsafe { GetLastError() };
+            let msg = format!(
+                "Windows SendInput failed: sent {sent}/{} key events (win32_err={win32_err})",
+                inputs.len()
+            );
+            append_log("input", &msg);
+            return Err(msg);
         }
         Ok(())
     }
@@ -1623,6 +1819,80 @@ mod platform {
             return Err(format!("ShellExecuteW failed with code {res}"));
         }
         Ok(())
+    }
+
+    const MAX_LOG_BYTES: u64 = 512 * 1024;
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn diagnostic_log_path() -> std::path::PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("PocketDeck").join("logs").join("pocketdeck.log")
+    }
+
+    pub fn append_log(tag: &str, message: &str) {
+        use std::io::Write;
+        let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let log_path = diagnostic_log_path();
+        if let Some(log_dir) = log_path.parent() {
+            if std::fs::create_dir_all(log_dir).is_err() {
+                return;
+            }
+        }
+        if let Ok(meta) = std::fs::metadata(&log_path) {
+            if meta.len() >= MAX_LOG_BYTES {
+                let backup = log_path.with_extension("log.1");
+                let _ = std::fs::remove_file(&backup);
+                let _ = std::fs::rename(&log_path, &backup);
+            }
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let _ = writeln!(file, "[{secs}] [{tag}] {message}");
+        }
+    }
+
+    pub fn read_diagnostic_log() -> Result<String, String> {
+        let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let log_path = diagnostic_log_path();
+        if !log_path.is_file() {
+            return Ok(format!(
+                "No diagnostic log entries yet.\nLog path: {}",
+                log_path.display()
+            ));
+        }
+        let mut out = String::new();
+        let backup = log_path.with_extension("log.1");
+        if backup.is_file() {
+            if let Ok(prev) = std::fs::read_to_string(&backup) {
+                let tail_start = prev
+                    .char_indices()
+                    .rev()
+                    .nth(8000)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
+                if !prev.is_empty() {
+                    out.push_str("--- Previous log (rotated) ---\n");
+                    out.push_str(&prev[tail_start..]);
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("--- Current log ---\n");
+                }
+            }
+        }
+        let current = std::fs::read_to_string(&log_path)
+            .map_err(|err| format!("Failed to read diagnostic log: {err}"))?;
+        out.push_str(&current);
+        Ok(out)
     }
 
     pub fn send_system_control(control: SystemControlKind) -> Result<String, String> {
@@ -1733,7 +2003,9 @@ mod platform {
 
         let hr_init = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) };
         if hr_init != S_OK && hr_init != S_FALSE && hr_init != RPC_E_CHANGED_MODE {
-            return Err(format!("COM initialization failed (0x{hr_init:08X})"));
+            let msg = format!("COM initialization failed (HRESULT 0x{hr_init:08X})");
+            append_log("audio_com", &msg);
+            return Err(msg);
         }
         let com_guard = ComInitGuard(hr_init == S_OK || hr_init == S_FALSE);
 
@@ -1748,9 +2020,9 @@ mod platform {
             )
         };
         if hr_enum < 0 || enum_raw.is_null() {
-            return Err(format!(
-                "Failed to create MMDeviceEnumerator (0x{hr_enum:08X})"
-            ));
+            let msg = format!("Failed to create MMDeviceEnumerator (HRESULT 0x{hr_enum:08X})");
+            append_log("audio_com", &msg);
+            return Err(msg);
         }
         let enumerator = ComObject(enum_raw.cast());
 
@@ -1847,7 +2119,9 @@ mod platform {
         let mut muted: i32 = 0;
         let hr_get = unsafe { get_mute(primary.0, &mut muted) };
         if hr_get < 0 {
-            return Err(format!("Failed to read microphone mute state (0x{hr_get:08X})"));
+            let msg = format!("Failed to read microphone mute state (HRESULT 0x{hr_get:08X})");
+            append_log("audio_com", &msg);
+            return Err(msg);
         }
 
         let next_mute = if muted == 0 { 1 } else { 0 };
@@ -1861,7 +2135,9 @@ mod platform {
             if hr_set >= 0 {
                 any_ok = true;
             } else {
-                last_err = Some(format!("Failed to toggle microphone mute (0x{hr_set:08X})"));
+                let msg = format!("Failed to toggle microphone mute (HRESULT 0x{hr_set:08X})");
+                append_log("audio_com", &msg);
+                last_err = Some(msg);
             }
         }
 
@@ -1939,6 +2215,13 @@ mod platform {
             "BACKSLASH" => 0xDC,
             "RBRACKET" => 0xDD,
             "QUOTE" => 0xDE,
+            "VOLUME_MUTE" => 0xAD,
+            "VOLUME_DOWN" => 0xAE,
+            "VOLUME_UP" => 0xAF,
+            "MEDIA_NEXT" => 0xB0,
+            "MEDIA_PREV" => 0xB1,
+            "MEDIA_STOP" => 0xB2,
+            "MEDIA_PLAY_PAUSE" => 0xB3,
             _ => return None,
         })
     }
@@ -2561,7 +2844,7 @@ mod platform {
         }
         let raw_bgra = unsafe { std::slice::from_raw_parts(bits, pixel_bytes) }.to_vec();
 
-        let all_alpha_zero = raw_bgra.chunks_exact(4).all(|px| px[3] == 0);
+        let all_alpha_zero = raw_bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
         let mask_bgra = if all_alpha_zero {
             unsafe {
                 std::ptr::write_bytes(bits, 0xFF, pixel_bytes);
@@ -2577,7 +2860,7 @@ mod platform {
 
         let mut rgba = Vec::with_capacity(pixel_bytes);
         if let Some(mask) = mask_bgra {
-            for (px, mpx) in raw_bgra.chunks_exact(4).zip(mask.chunks_exact(4)) {
+            for (px, mpx) in raw_bgra.as_chunks::<4>().0.iter().zip(mask.as_chunks::<4>().0) {
                 let opaque = mpx[0] == 0 && mpx[1] == 0 && mpx[2] == 0;
                 rgba.push(px[2]);
                 rgba.push(px[1]);
@@ -2585,7 +2868,7 @@ mod platform {
                 rgba.push(if opaque { 255 } else { 0 });
             }
         } else {
-            for px in raw_bgra.chunks_exact(4) {
+            for px in raw_bgra.as_chunks::<4>().0 {
                 rgba.push(px[2]);
                 rgba.push(px[1]);
                 rgba.push(px[0]);
@@ -3162,6 +3445,20 @@ mod platform {
         None
     }
 
+    pub fn append_log(_tag: &str, _message: &str) {}
+
+    pub fn read_diagnostic_log() -> Result<String, String> {
+        Ok("Diagnostic file logging is only supported on Windows.".to_string())
+    }
+
+    pub fn force_focus_window(_hwnd: isize) -> Result<(), String> {
+        Err("force_focus_window is only supported on Windows".to_string())
+    }
+
+    pub fn focus_window_for_exe(_exe_name: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
     pub fn get_foreground_process_info() -> Option<(String, String)> {
         None
     }
@@ -3350,9 +3647,23 @@ mod tests {
     }
 
     #[test]
+    fn media_only_shortcut_detection_matches_normalized_and_alias_names() {
+        assert!(is_media_only_shortcut("MediaPlayPause"));
+        assert!(is_media_only_shortcut("MediaNextTrack"));
+        assert!(is_media_only_shortcut("MediaPrevTrack"));
+        assert!(is_media_only_shortcut("VolumeUp"));
+        assert!(is_media_only_shortcut("VolumeDown"));
+        assert!(is_media_only_shortcut("VolumeMute"));
+        assert!(is_media_only_shortcut("MEDIA_PLAY_PAUSE"));
+        assert!(!is_media_only_shortcut("Ctrl+Shift+M"));
+        assert!(!is_media_only_shortcut("Ctrl+MediaPlayPause"));
+        assert!(!is_media_only_shortcut("NotAKey"));
+    }
+
+    #[test]
     fn encode_rgba_png_data_url_produces_valid_compact_data_url() {
         let mut rgba = vec![0_u8; 4 * 4 * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[79, 140, 255, 255]);
         }
         let url = encode_rgba_png_data_url(4, 4, &rgba).expect("encode png");

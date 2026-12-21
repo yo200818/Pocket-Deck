@@ -1555,11 +1555,25 @@ async fn handle_action_request(
         }
         BeginOutcome::Proceed => {
             let config = runtime.config_store.get().await;
-            let is_mic_mute = config
-                .actions
-                .iter()
-                .find(|a| a.id == req.action_id)
-                .is_some_and(action_contains_mic_mute);
+            let action_ref = config.actions.iter().find(|a| a.id == req.action_id);
+            let is_mic_mute = action_ref.is_some_and(action_contains_mic_mute);
+            let is_kbd_shortcut = action_ref.is_some_and(|a| {
+                a.action_type == ActionType::KeyboardShortcut
+                    && !a
+                        .parameters
+                        .shortcut
+                        .as_deref()
+                        .is_some_and(crate::actions::is_media_only_shortcut)
+            });
+            if is_kbd_shortcut {
+                if let Some(target_exe) = find_auto_switch_exe_for_button(&config, &req.button_id) {
+                    let exe_owned = target_exe.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::actions::focus_window_for_exe(&exe_owned);
+                    })
+                    .await;
+                }
+            }
             let toggle_index = runtime.get_toggle_index(&req.button_id).await;
             let session_snapshot = session.clone();
             let req_snapshot = req.clone();
@@ -1617,6 +1631,26 @@ pub fn match_auto_switch_profile(config: &DeckConfig, fg_exe: &str) -> Option<St
             .filter(|exe| !exe.is_empty() && exe.eq_ignore_ascii_case(clean_fg))
             .map(|_| p.id.clone())
     })
+}
+
+/// Returns the `auto_switch_exe` of the profile containing `button_id`, if any.
+fn find_auto_switch_exe_for_button<'a>(config: &'a DeckConfig, button_id: &str) -> Option<&'a str> {
+    for profile in &config.profiles {
+        let Some(exe) = profile
+            .auto_switch_exe
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        for page in &profile.pages {
+            if page.buttons.iter().any(|b| b.id == button_id) {
+                return Some(exe);
+            }
+        }
+    }
+    None
 }
 
 /// Computes live visual states for stateful buttons (OBS, mic mute, toggle cycle, soundboard playback).

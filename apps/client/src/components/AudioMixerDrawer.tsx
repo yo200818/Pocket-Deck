@@ -548,16 +548,18 @@ function MixerStripRow({
           onChange={(e) => {
             const val = Number(e.target.value);
             currentPctRef.current = val;
-            if (!activeRef.current) {
-              activeRef.current = true;
-              onDragStart(sliderKey);
+            if (activeRef.current) {
+              onDragChange(sliderKey, val);
+            } else {
+              // Keyboard/accessibility or post-release synthetic change: send and lock cleanly.
+              onDragEnd(sliderKey, val);
             }
-            onDragChange(sliderKey, val);
           }}
           onPointerUp={(e) => handleRelease(Number(e.currentTarget.value))}
           onPointerCancel={() => handleRelease()}
           onTouchEnd={(e) => handleRelease(Number(e.currentTarget.value))}
           onTouchCancel={() => handleRelease()}
+          onKeyUp={(e) => handleRelease(Number(e.currentTarget.value))}
           onBlur={() => handleRelease()}
         />
       </div>

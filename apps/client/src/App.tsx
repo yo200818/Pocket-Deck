@@ -770,6 +770,10 @@ export function App() {
     connectionState === "connected" && pairingState === "paired",
   );
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
+  const [pausedAutoSwitchForExe, setPausedAutoSwitchForExe] = useState<
+    string | null
+  >(null);
+  const [manualProfileId, setManualProfileId] = useState<string | null>(null);
   const [folderStackByPage, setFolderStackByPage] = useState<
     Record<string, string[]>
   >({});
@@ -1092,13 +1096,63 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [peekTarget]);
 
-  const activeProfile = useMemo(() => {
+  // Clear pausedAutoSwitchForExe once Windows switches to a different foreground app.
+  const currentFgExeLower = activeAppTheme?.exeName?.trim().toLowerCase() || null;
+  const prevFgExeRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prevFg = prevFgExeRef.current;
+    prevFgExeRef.current = currentFgExeLower;
+    if (!pausedAutoSwitchForExe || !currentFgExeLower) return;
+    if (pausedAutoSwitchForExe === "__manual__") {
+      // Promote initial unknown foreground app so pausing before the first theme
+      // frame never immediately snaps the user back onto the app page.
+      if (prevFg && prevFg !== currentFgExeLower) {
+        setPausedAutoSwitchForExe(null);
+        setManualProfileId(null);
+        setSelectedPageId(null);
+      } else {
+        setPausedAutoSwitchForExe(currentFgExeLower);
+      }
+      return;
+    }
+    if (currentFgExeLower !== pausedAutoSwitchForExe) {
+      setPausedAutoSwitchForExe(null);
+      setManualProfileId(null);
+      setSelectedPageId(null);
+    }
+  }, [currentFgExeLower, pausedAutoSwitchForExe]);
+
+  const homeProfile = useMemo(() => {
+    if (!config || config.profiles.length === 0) return null;
+    return (
+      config.profiles.find((p) => !p.auto_switch_exe?.trim()) ??
+      config.profiles[0]
+    );
+  }, [config]);
+
+  const hostActiveProfile = useMemo(() => {
     if (!config || config.profiles.length === 0) return null;
     return (
       config.profiles.find((p) => p.id === config.active_profile_id) ??
       config.profiles[0]
     );
   }, [config]);
+
+  const activeProfile = useMemo(() => {
+    if (!config || config.profiles.length === 0) return null;
+    if (pausedAutoSwitchForExe && manualProfileId) {
+      const pinned = config.profiles.find((p) => p.id === manualProfileId);
+      if (pinned) return pinned;
+    }
+    return hostActiveProfile;
+  }, [config, hostActiveProfile, manualProfileId, pausedAutoSwitchForExe]);
+
+  const showResumeAutoSwitch = Boolean(
+    !settingsOpen &&
+      !mixerDrawerOpen &&
+      pairingState === "paired" &&
+      pausedAutoSwitchForExe !== null,
+  );
 
   const activePageIndex = useMemo(() => {
     if (!activeProfile || activeProfile.pages.length === 0) return -1;
@@ -1141,6 +1195,16 @@ export function App() {
     activeFolderChain.length > 0
       ? activeFolderChain[activeFolderChain.length - 1]
       : null;
+
+  const showHomeBackButton = Boolean(
+    !settingsOpen &&
+      !mixerDrawerOpen &&
+      pairingState === "paired" &&
+      activeFolderChain.length === 0 &&
+      homeProfile &&
+      activeProfile &&
+      activeProfile.id !== homeProfile.id,
+  );
 
   const activeSurface = useMemo(() => {
     if (!activePage) return null;
@@ -1403,12 +1467,65 @@ export function App() {
       const wrapped = ((index % count) + count) % count;
       const nextPage = activeProfile.pages[wrapped];
       if (!nextPage || nextPage.id === activePage?.id) return;
+      const lockExe =
+        currentFgExeLower ||
+        activeProfile.auto_switch_exe?.trim().toLowerCase() ||
+        hostActiveProfile?.auto_switch_exe?.trim().toLowerCase() ||
+        null;
+      if (lockExe && activeProfile.auto_switch_exe?.trim()) {
+        setPausedAutoSwitchForExe(lockExe);
+        setManualProfileId(activeProfile.id);
+      }
       setDir(explicitDir ?? (wrapped > activePageIndex ? 1 : -1));
       setEnterKey((k) => k + 1);
       setSelectedPageId(nextPage.id);
     },
-    [activePage?.id, activePageIndex, activeProfile],
+    [
+      activePage?.id,
+      activePageIndex,
+      activeProfile,
+      currentFgExeLower,
+      hostActiveProfile?.auto_switch_exe,
+    ],
   );
+
+  const handleReturnHome = useCallback(() => {
+    if (!homeProfile) return;
+    fireHaptic(8);
+    wakeLock.ensureFromGesture();
+    const lockExe =
+      currentFgExeLower ||
+      activeProfile?.auto_switch_exe?.trim().toLowerCase() ||
+      hostActiveProfile?.auto_switch_exe?.trim().toLowerCase() ||
+      "__manual__";
+    setPausedAutoSwitchForExe(lockExe);
+    setManualProfileId(homeProfile.id);
+    setDir(-1);
+    setEnterKey((k) => k + 1);
+    setSelectedPageId(homeProfile.pages[0]?.id ?? null);
+    setFolderStackByPage((prev) => {
+      const homePageId = homeProfile.pages[0]?.id;
+      if (!homePageId || !prev[homePageId]?.length) return prev;
+      return { ...prev, [homePageId]: [] };
+    });
+  }, [
+    activeProfile?.auto_switch_exe,
+    currentFgExeLower,
+    fireHaptic,
+    homeProfile,
+    hostActiveProfile?.auto_switch_exe,
+    wakeLock,
+  ]);
+
+  const handleResumeAutoSwitch = useCallback(() => {
+    fireHaptic(8);
+    wakeLock.ensureFromGesture();
+    setPausedAutoSwitchForExe(null);
+    setManualProfileId(null);
+    setDir(1);
+    setEnterKey((k) => k + 1);
+    setSelectedPageId(hostActiveProfile?.pages[0]?.id ?? null);
+  }, [fireHaptic, hostActiveProfile?.pages, wakeLock]);
 
   useEffect(() => {
     if (pairingState !== "paired") return;
@@ -1747,6 +1864,17 @@ export function App() {
       style={dynamicThemeStyle}
     >
       <header className="header">
+        {showHomeBackButton && (
+          <button
+            type="button"
+            className="home-back-btn"
+            aria-label="Back to Home page"
+            title="Return to Home and pause auto-switch for this app"
+            onClick={handleReturnHome}
+          >
+            ← Home
+          </button>
+        )}
         <div className="title-wrap">
           <h1
             className="title"
@@ -1893,6 +2021,22 @@ export function App() {
           <HeaderIcon kind={settingsOpen ? "close" : "settings"} />
         </button>
       </header>
+
+      {showResumeAutoSwitch && (
+        <div className="autoswitch-bar" role="status" aria-live="polite">
+          <span className="autoswitch-bar-label">
+            Auto-switch paused
+            {activeAppTheme?.appName ? ` (${activeAppTheme.appName})` : ""}
+          </span>
+          <button
+            type="button"
+            className="autoswitch-resume-btn"
+            onClick={handleResumeAutoSwitch}
+          >
+            Resume Auto-Switch
+          </button>
+        </div>
+      )}
 
       {isAndroidNative &&
         !updateState.dismissed &&

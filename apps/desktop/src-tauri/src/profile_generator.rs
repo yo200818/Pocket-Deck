@@ -163,27 +163,54 @@ fn sys_tile(label: &'static str, icon: &'static str, control: SystemControlKind)
 }
 
 fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Vec<TileSpec> {
+    let has_valid_exe = app_exe_path.is_some_and(|p| crate::config::validate_app_path(p).is_ok());
+
     let mut specs = match kind {
-        AppTemplateKind::Discord => vec![
-            TileSpec {
-                label: "Mute",
-                icon: "mic",
-                color: Some("#FF453A"),
-                ..key_tile("Mute", "mic", "CTRL+SHIFT+M")
-            },
-            TileSpec {
-                label: "Deafen",
-                icon: "mute",
-                color: Some("#FF9F0A"),
-                ..key_tile("Deafen", "mute", "CTRL+SHIFT+D")
-            },
-            key_tile("PTT / Toggle", "zap", "CTRL+SHIFT+P"),
-            key_tile("Screen Share", "monitor", "CTRL+SHIFT+S"),
-            key_tile("Answer Call", "phone", "CTRL+ENTER"),
-            key_tile("Leave Voice", "power", "CTRL+SHIFT+E"),
-            sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
-            sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
-        ],
+        // Only out-of-the-box Discord desktop default hotkeys + Open/Focus + Media/Volume.
+        // No custom/unbound keybinds are generated.
+        AppTemplateKind::Discord => {
+            let mut list = vec![
+                TileSpec {
+                    label: "Toggle Mute",
+                    icon: "mic",
+                    color: Some("#FF453A"),
+                    ..key_tile("Toggle Mute", "mic", "Ctrl+Shift+M")
+                },
+                TileSpec {
+                    label: "Toggle Deafen",
+                    icon: "mute",
+                    color: Some("#FF9F0A"),
+                    ..key_tile("Toggle Deafen", "mute", "Ctrl+Shift+D")
+                },
+                key_tile("Quick Switcher", "globe", "Ctrl+K"),
+                TileSpec {
+                    label: "Jump to Call",
+                    icon: "phone",
+                    color: Some("#5865F2"),
+                    ..key_tile("Jump to Call", "phone", "Ctrl+Shift+Alt+V")
+                },
+                sys_tile("Play / Pause", "play", SystemControlKind::MediaPlayPause),
+                sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
+                sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
+                sys_tile("Mute Audio", "mute", SystemControlKind::MuteToggle),
+            ];
+            if !has_valid_exe {
+                list.insert(
+                    0,
+                    TileSpec {
+                        label: "Focus Discord",
+                        icon: "app",
+                        color: Some("#5865F2"),
+                        action_type: ActionType::LaunchApp,
+                        params: ActionParameters {
+                            app_path: Some("discord://-/channels/@me".to_string()),
+                            ..Default::default()
+                        },
+                    },
+                );
+            }
+            list
+        }
         AppTemplateKind::Spotify => vec![
             sys_tile("Previous", "prev", SystemControlKind::MediaPrev),
             TileSpec {
@@ -196,8 +223,8 @@ fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Ve
             sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
             sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
             sys_tile("Mute", "mute", SystemControlKind::MuteToggle),
-            key_tile("Search", "globe", "CTRL+K"),
-            key_tile("Like Song", "star", "ALT+SHIFT+B"),
+            key_tile("Search", "globe", "Ctrl+K"),
+            key_tile("Like Song", "star", "Alt+Shift+B"),
         ],
         AppTemplateKind::Browser => vec![
             sys_tile("Play / Pause", "play", SystemControlKind::MediaPlayPause),
@@ -206,25 +233,23 @@ fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Ve
             sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
             sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
             sys_tile("Mute", "mute", SystemControlKind::MuteToggle),
-            key_tile("New Tab", "plus", "CTRL+T"),
-            key_tile("Reopen Tab", "refresh", "CTRL+SHIFT+T"),
-            key_tile("Close Tab", "x", "CTRL+W"),
+            key_tile("New Tab", "plus", "Ctrl+T"),
+            key_tile("Reopen Tab", "refresh", "Ctrl+Shift+T"),
         ],
         AppTemplateKind::VsCode => vec![
-            key_tile("Terminal", "terminal", "CTRL+BACKQUOTE"),
-            key_tile("Cmd Palette", "command", "CTRL+SHIFT+P"),
-            key_tile("Save All", "file", "CTRL+K"),
+            key_tile("Terminal", "terminal", "Ctrl+Backquote"),
+            key_tile("Cmd Palette", "keyboard", "Ctrl+Shift+P"),
+            key_tile("Save", "file", "Ctrl+S"),
             TileSpec {
                 label: "Run / Debug",
                 icon: "play",
                 color: Some("#30D158"),
                 ..key_tile("Run / Debug", "play", "F5")
             },
-            key_tile("Format", "code", "SHIFT+ALT+F"),
-            key_tile("Git Sync", "refresh", "CTRL+SHIFT+G"),
-            key_tile("Quick Open", "globe", "CTRL+P"),
-            key_tile("Sidebar", "layers", "CTRL+B"),
-            key_tile("Find All", "zap", "CTRL+SHIFT+F"),
+            key_tile("Format", "code", "Alt+Shift+F"),
+            key_tile("Git Sync", "refresh", "Ctrl+Shift+G"),
+            key_tile("Quick Open", "globe", "Ctrl+P"),
+            key_tile("Sidebar", "layers", "Ctrl+B"),
         ],
         AppTemplateKind::Obs => vec![
             TileSpec {
@@ -241,7 +266,6 @@ fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Ve
                 action_type: ActionType::ObsToggleRecord,
                 params: ActionParameters::default(),
             },
-            key_tile("Studio Mode", "layers", "CTRL+SHIFT+M"),
             TileSpec {
                 label: "Mic Mute",
                 icon: "mic",
@@ -272,34 +296,42 @@ fn build_template_specs(kind: AppTemplateKind, app_exe_path: Option<&str>) -> Ve
                     ..Default::default()
                 },
             },
+            sys_tile("Play / Pause", "play", SystemControlKind::MediaPlayPause),
             sys_tile("Vol Down", "voldown", SystemControlKind::VolumeDown),
             sys_tile("Vol Up", "volume", SystemControlKind::VolumeUp),
         ],
         AppTemplateKind::Generic => vec![
-            key_tile("New Window", "plus", "CTRL+N"),
-            key_tile("Maximize", "monitor", "WIN+UP"),
-            key_tile("Minimize", "arrow-down", "WIN+DOWN"),
-            key_tile("Save", "file", "CTRL+S"),
-            key_tile("Undo", "arrow-left", "CTRL+Z"),
-            key_tile("Redo", "refresh", "CTRL+Y"),
-            key_tile("Screenshot", "camera", "WIN+SHIFT+S"),
+            key_tile("New Window", "plus", "Ctrl+N"),
+            key_tile("Maximize", "monitor", "Meta+Up"),
+            key_tile("Minimize", "arrow-down", "Meta+Down"),
+            key_tile("Save", "file", "Ctrl+S"),
+            key_tile("Undo", "arrow-left", "Ctrl+Z"),
+            key_tile("Redo", "refresh", "Ctrl+Y"),
+            key_tile("Screenshot", "camera", "Meta+Shift+S"),
             TileSpec {
                 label: "Close Win",
                 icon: "x",
                 color: Some("#FF453A"),
-                ..key_tile("Close Win", "x", "ALT+F4")
+                ..key_tile("Close Win", "x", "Alt+F4")
             },
-            key_tile("Task Mgr", "activity", "CTRL+SHIFT+ESC"),
         ],
     };
 
-    // If a valid app executable path was provided, add a Focus/Launch tile using its real icon!
-    if let Some(p) = app_exe_path {
-        if crate::config::validate_app_path(p).is_ok() {
+    // If a valid app executable path was provided, insert a Focus/Launch tile at slot 0 using its real icon.
+    if has_valid_exe {
+        if let Some(p) = app_exe_path {
             let launch_tile = TileSpec {
-                label: "Focus App",
+                label: if kind == AppTemplateKind::Discord {
+                    "Focus Discord"
+                } else {
+                    "Focus App"
+                },
                 icon: "app",
-                color: None,
+                color: if kind == AppTemplateKind::Discord {
+                    Some("#5865F2")
+                } else {
+                    None
+                },
                 action_type: ActionType::LaunchApp,
                 params: ActionParameters {
                     app_path: Some(p.to_string()),
@@ -445,28 +477,30 @@ pub fn insert_generated_page(
     let mut next = current.clone();
     next.actions.extend(new_actions);
 
-    let profile_id = if create_new_profile || target_profile_id.is_none() {
-        let new_pid = short_id("prof");
-        next.profiles.push(Profile {
-            id: new_pid.clone(),
-            name: display_name,
-            auto_switch_exe: Some(clean_exe),
-            pages: vec![page],
-        });
-        next.active_profile_id = new_pid.clone();
-        new_pid
-    } else {
-        let pid = target_profile_id.unwrap();
-        let profile = next
-            .profiles
-            .iter_mut()
-            .find(|p| p.id == pid)
-            .ok_or_else(|| format!("Profile '{pid}' not found"))?;
-        if profile.auto_switch_exe.is_none() {
-            profile.auto_switch_exe = Some(clean_exe);
+    let profile_id = match target_profile_id {
+        Some(pid) if !create_new_profile => {
+            let profile = next
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == pid)
+                .ok_or_else(|| format!("Profile '{pid}' not found"))?;
+            if profile.auto_switch_exe.is_none() {
+                profile.auto_switch_exe = Some(clean_exe);
+            }
+            profile.pages.push(page);
+            pid.to_string()
         }
-        profile.pages.push(page);
-        pid.to_string()
+        _ => {
+            let new_pid = short_id("prof");
+            next.profiles.push(Profile {
+                id: new_pid.clone(),
+                name: display_name,
+                auto_switch_exe: Some(clean_exe),
+                pages: vec![page],
+            });
+            next.active_profile_id = new_pid.clone();
+            new_pid
+        }
     };
 
     crate::config::validate_config(&next)?;
@@ -492,10 +526,73 @@ mod tests {
         let temp = std::env::temp_dir().join("pocketdeck_gen_test_cache.json");
         let cache = AppThemeCache::load_or_init(temp.clone());
         let base = crate::config::default_config();
-        let (next, pid, _pgid) =
-            insert_generated_page(&base, "Discord.exe", None, None, true, &cache)
-                .expect("generated Discord profile must validate");
-        assert!(next.profiles.iter().any(|p| p.id == pid && p.auto_switch_exe.as_deref() == Some("Discord.exe")));
+        let exes = [
+            "Discord.exe",
+            "spotify.exe",
+            "chrome.exe",
+            "Code.exe",
+            "obs64.exe",
+            "notepad.exe",
+        ];
+        for exe in exes {
+            for exe_path in [None, Some(r"C:\Apps\Example.exe")] {
+                let (next, pid, _pgid) =
+                    insert_generated_page(&base, exe, exe_path, None, true, &cache)
+                        .unwrap_or_else(|e| panic!("generated {exe} profile must validate: {e}"));
+                assert!(next
+                    .profiles
+                    .iter()
+                    .any(|p| p.id == pid && p.auto_switch_exe.as_deref() == Some(exe)));
+                for action in &next.actions {
+                    crate::config::validate_action(action)
+                        .unwrap_or_else(|e| panic!("{exe} action '{}' invalid: {e}", action.name));
+                    if action.action_type == ActionType::KeyboardShortcut {
+                        let shortcut = action.parameters.shortcut.as_deref().unwrap_or("");
+                        let tokens = crate::config::parse_keyboard_shortcut(shortcut)
+                            .unwrap_or_else(|e| panic!("{exe} shortcut '{shortcut}' invalid: {e}"));
+                        assert!(!tokens.is_empty(), "{exe} shortcut '{shortcut}' parsed empty");
+                        for tok in &tokens {
+                            assert!(
+                                matches!(tok.as_str(), "CTRL" | "ALT" | "SHIFT" | "WIN")
+                                    || crate::config::parse_keyboard_shortcut(tok).is_ok()
+                                    || (tok.len() == 1
+                                        && (tok.as_bytes()[0].is_ascii_uppercase()
+                                            || tok.as_bytes()[0].is_ascii_digit()))
+                                    || matches!(
+                                        tok.as_str(),
+                                        "BACKQUOTE" | "UP" | "DOWN" | "LEFT" | "RIGHT" | "ENTER"
+                                    ),
+                                "{exe} shortcut '{shortcut}' produced unknown token '{tok}'"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(temp);
+    }
+
+    #[test]
+    fn discord_template_only_uses_default_out_of_box_hotkeys() {
+        let temp = std::env::temp_dir().join("pocketdeck_discord_test_cache.json");
+        let cache = AppThemeCache::load_or_init(temp.clone());
+        let (_page, actions, _accent, kind) =
+            build_basic_app_page("Discord.exe", None, &cache, false);
+        assert_eq!(kind, AppTemplateKind::Discord);
+        assert_eq!(actions.len(), 9);
+
+        let shortcuts: Vec<&str> = actions
+            .iter()
+            .filter(|a| a.action_type == ActionType::KeyboardShortcut)
+            .filter_map(|a| a.parameters.shortcut.as_deref())
+            .collect();
+        assert_eq!(
+            shortcuts,
+            vec!["Ctrl+Shift+M", "Ctrl+Shift+D", "Ctrl+K", "Ctrl+Shift+Alt+V"]
+        );
+        assert!(actions.iter().any(|a| a.action_type == ActionType::LaunchApp));
+        assert!(actions.iter().any(|a| a.action_type == ActionType::SystemControl
+            && a.parameters.control == Some(SystemControlKind::MediaPlayPause)));
         let _ = std::fs::remove_file(temp);
     }
 }

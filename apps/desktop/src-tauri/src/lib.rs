@@ -125,6 +125,13 @@ async fn get_studio_settings(
 }
 
 #[tauri::command]
+async fn read_diagnostic_log() -> Result<String, String> {
+    tokio::task::spawn_blocking(actions::read_diagnostic_log)
+        .await
+        .map_err(|err| format!("Failed to read diagnostic log: {err}"))?
+}
+
+#[tauri::command]
 async fn save_studio_settings(
     runtime: State<'_, Arc<ServerRuntime>>,
     settings: StudioSettings,
@@ -634,6 +641,7 @@ fn show_main_window(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    actions::install_panic_hook();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
@@ -693,19 +701,17 @@ pub fn run() {
                 .tooltip("PocketDeck Host")
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "open" => show_main_window(app),
-                    "quit" => {
-                        if !quit_flag.swap(true, Ordering::SeqCst) {
-                            let app_handle = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                if let Some(rt) = app_handle.try_state::<Arc<ServerRuntime>>() {
-                                    rt.shutdown_and_wait(Duration::from_secs(2)).await;
-                                }
-                                if let Some(tray_icon) = app_handle.try_state::<TrayIcon>() {
-                                    let _ = tray_icon.set_visible(false);
-                                }
-                                app_handle.exit(0);
-                            });
-                        }
+                    "quit" if !quit_flag.swap(true, Ordering::SeqCst) => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(rt) = app_handle.try_state::<Arc<ServerRuntime>>() {
+                                rt.shutdown_and_wait(Duration::from_secs(2)).await;
+                            }
+                            if let Some(tray_icon) = app_handle.try_state::<TrayIcon>() {
+                                let _ = tray_icon.set_visible(false);
+                            }
+                            app_handle.exit(0);
+                        });
                     }
                     _ => {}
                 })
@@ -758,6 +764,7 @@ pub fn run() {
             get_active_app_theme,
             get_studio_settings,
             save_studio_settings,
+            read_diagnostic_log,
             list_running_apps,
             generate_basic_page,
             get_system_telemetry,

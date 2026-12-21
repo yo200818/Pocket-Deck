@@ -468,6 +468,27 @@ export function App() {
     }
   };
 
+  const handleCopyDiagnosticLog = async () => {
+    try {
+      const text = await invoke<string>("read_diagnostic_log");
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      toast("Copied diagnostic log to clipboard");
+    } catch (err) {
+      toast(`Failed to copy diagnostic log: ${String(err)}`, false);
+    }
+  };
+
   const handleAutoPageGenerated = (res: GeneratePageResult, appName: string) => {
     handleConfigUpdated(
       res.config,
@@ -672,6 +693,15 @@ export function App() {
                 app icon, and brand color when you open a known or new app with
                 no profile yet.
               </p>
+              <button
+                type="button"
+                className="btn2"
+                style={{ alignSelf: "flex-start", marginTop: 4 }}
+                onClick={() => void handleCopyDiagnosticLog()}
+              >
+                <DeckIcon name="file" size={13} />
+                Copy Diagnostic Log
+              </button>
             </div>
           </div>
         </>

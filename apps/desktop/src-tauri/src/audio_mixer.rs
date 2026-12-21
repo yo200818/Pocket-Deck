@@ -136,8 +136,16 @@ mod platform {
                 return Ok(e.clone());
             }
             let e: IMMDeviceEnumerator =
-                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-                    .map_err(|err| format!("Core Audio enumerator failed (0x{:08X}): {err}", err.code().0 as u32))?;
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(
+                    |err| {
+                        let msg = format!(
+                            "Core Audio enumerator failed (HRESULT 0x{:08X}): {err}",
+                            err.code().0 as u32
+                        );
+                        crate::actions::append_log("audio_mixer", &msg);
+                        msg
+                    },
+                )?;
             *slot = Some(e.clone());
             Ok(e)
         };
@@ -150,10 +158,12 @@ mod platform {
                 policy_co_create_instance(&PolicyConfigClient, None, POLICY_CLSCTX_ALL)
             }
             .map_err(|err| {
-                format!(
+                let msg = format!(
                     "IPolicyConfig CoCreateInstance failed (HRESULT 0x{:08X}): {err}",
                     err.code().0 as u32
-                )
+                );
+                crate::actions::append_log("audio_mixer", &msg);
+                msg
             })?;
             *slot = Some(p.clone());
             Ok(p)
@@ -188,6 +198,10 @@ mod platform {
                 if let Ok(enumerator) = ensure_enumerator(&mut cached_enumerator) {
                     if let Err(err) = set_master_audio_impl(&enumerator, is_mic, Some(volume), None) {
                         eprintln!("[audio_mixer] SetMasterVolume failed: {err}");
+                        crate::actions::append_log(
+                            "audio_mixer",
+                            &format!("SetMasterVolume failed: {err}"),
+                        );
                         cached_enumerator = None;
                     }
                 }
@@ -200,6 +214,10 @@ mod platform {
                         set_app_audio_impl(&enumerator, id.as_deref(), pid, Some(volume), None)
                     {
                         eprintln!("[audio_mixer] SetAppVolume failed: {err}");
+                        crate::actions::append_log(
+                            "audio_mixer",
+                            &format!("SetAppVolume failed: {err}"),
+                        );
                         cached_enumerator = None;
                     }
                 }
@@ -227,7 +245,11 @@ mod platform {
                     } => {
                         let res = ensure_enumerator(&mut cached_enumerator)
                             .and_then(|e| set_app_audio_impl(&e, id.as_deref(), pid, volume, muted));
-                        if res.is_err() {
+                        if let Err(ref err) = res {
+                            crate::actions::append_log(
+                                "audio_mixer",
+                                &format!("SetAppAudioSync failed: {err}"),
+                            );
                             cached_enumerator = None;
                         }
                         let _ = reply.send(res);
@@ -240,7 +262,11 @@ mod platform {
                     } => {
                         let res = ensure_enumerator(&mut cached_enumerator)
                             .and_then(|e| set_master_audio_impl(&e, is_mic, volume, muted));
-                        if res.is_err() {
+                        if let Err(ref err) = res {
+                            crate::actions::append_log(
+                                "audio_mixer",
+                                &format!("SetMasterAudioSync failed: {err}"),
+                            );
                             cached_enumerator = None;
                         }
                         let _ = reply.send(res);
@@ -262,6 +288,10 @@ mod platform {
                         })();
                         if let Err(ref err) = res {
                             eprintln!("[audio_mixer] SetDefaultAudioDevice failed: {err}");
+                            crate::actions::append_log(
+                                "audio_mixer",
+                                &format!("SetDefaultAudioDevice failed: {err}"),
+                            );
                             cached_policy = None;
                         }
                         let _ = reply.send(res);
@@ -401,7 +431,7 @@ mod platform {
                 });
             }
 
-            devices.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            devices.sort_by_key(|a| a.name.to_ascii_lowercase());
             devices
         }
     }
@@ -506,7 +536,7 @@ mod platform {
         }
 
         let mut sessions: Vec<AudioSessionInfo> = sessions_by_exe.into_values().collect();
-        sessions.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        sessions.sort_by_key(|a| a.name.to_ascii_lowercase());
 
         AudioMixerStatePayload {
             master_volume,
@@ -664,6 +694,10 @@ mod platform {
                 let hr = err.code().0 as u32;
                 let detail = format!("{role_name}: HRESULT 0x{hr:08X} ({err})");
                 eprintln!("[audio_mixer] SetDefaultEndpoint failed for {detail}");
+                crate::actions::append_log(
+                    "audio_mixer",
+                    &format!("SetDefaultEndpoint failed for {detail}"),
+                );
                 errors.push(detail);
             }
         }

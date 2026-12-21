@@ -214,7 +214,7 @@ pub fn sample_vibrant_accent_hex(rgba: &[u8]) -> Option<String> {
     let mut fallback_g = 0.0_f64;
     let mut fallback_b = 0.0_f64;
 
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let a = px[3];
         if a < 128 {
             continue;

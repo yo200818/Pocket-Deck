@@ -128,6 +128,67 @@ button {
   text-overflow: ellipsis;
 }
 
+.home-back-btn {
+  appearance: none;
+  border: 1px solid #252830;
+  background: #16181e;
+  color: #e5e7eb;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.home-back-btn:active {
+  background: #20232b;
+}
+
+.autoswitch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 4px 2px 2px;
+  padding: 7px 10px 7px 12px;
+  border-radius: 10px;
+  background: #16181e;
+  border: 1px solid #252830;
+  flex: none;
+}
+
+.autoswitch-bar-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #9ca3af;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.autoswitch-resume-btn {
+  appearance: none;
+  border: 1px solid #303440;
+  background: #20232b;
+  color: #f3f4f6;
+  border-radius: 7px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.autoswitch-resume-btn:active {
+  background: #2a2e38;
+}
+
 .offline {
   appearance: none;
   border: 0;
@@ -1625,6 +1686,7 @@ button {
   border: 1px solid #252830;
   overflow: hidden;
   pointer-events: none;
+  touch-action: none;
 }
 
 .mixer-slider-fill {

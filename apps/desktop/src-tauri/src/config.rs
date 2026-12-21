@@ -281,7 +281,7 @@ pub enum PatchOperation {
         button_id: String,
     },
     UpsertAction {
-        action: ActionConfig,
+        action: Box<ActionConfig>,
     },
     RemoveAction {
         action_id: String,
@@ -368,11 +368,33 @@ pub fn validate_http_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Normalizes common key/modifier aliases to PocketDeck's canonical uppercase tokens.
+fn normalize_shortcut_token(raw: &str) -> String {
+    let upper = raw.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "CONTROL" | "LCTRL" | "RCTRL" => "CTRL".to_string(),
+        "OPTION" | "LALT" | "RALT" => "ALT".to_string(),
+        "LSHIFT" | "RSHIFT" => "SHIFT".to_string(),
+        "META" | "SUPER" | "COMMAND" | "CMD" | "LWIN" | "RWIN" => "WIN".to_string(),
+        "RETURN" => "ENTER".to_string(),
+        "ESCAPE" => "ESC".to_string(),
+        "BACKTICK" | "`" => "BACKQUOTE".to_string(),
+        "MEDIAPLAYPAUSE" => "MEDIA_PLAY_PAUSE".to_string(),
+        "MEDIANEXT" | "MEDIANEXTTRACK" => "MEDIA_NEXT".to_string(),
+        "MEDIAPREV" | "MEDIAPREVIOUS" | "MEDIAPREVTRACK" => "MEDIA_PREV".to_string(),
+        "MEDIASTOP" => "MEDIA_STOP".to_string(),
+        "VOLUMEUP" => "VOLUME_UP".to_string(),
+        "VOLUMEDOWN" => "VOLUME_DOWN".to_string(),
+        "VOLUMEMUTE" | "MUTE" => "VOLUME_MUTE".to_string(),
+        _ => upper,
+    }
+}
+
 /// Parses and validates an allowlisted keyboard shortcut chord such as `CTRL+SHIFT+S` or standalone `F9`.
 pub fn parse_keyboard_shortcut(raw: &str) -> Result<Vec<String>, String> {
     let tokens: Vec<String> = raw
         .split('+')
-        .map(|part| part.trim().to_ascii_uppercase())
+        .map(normalize_shortcut_token)
         .filter(|part| !part.is_empty())
         .collect();
 
@@ -388,7 +410,7 @@ pub fn parse_keyboard_shortcut(raw: &str) -> Result<Vec<String>, String> {
             return Ok(tokens);
         }
         return Err(
-            "Single-key shortcuts are limited to F1-F24 and navigation/system keys; add Ctrl/Shift/Alt/Win for letters or digits"
+            "Single-key shortcuts are limited to F1-F24 and navigation/media/system keys; add Ctrl/Shift/Alt/Win for letters or digits"
                 .to_string(),
         );
     }
@@ -429,6 +451,13 @@ fn is_standalone_shortcut_key(key: &str) -> bool {
             | "END"
             | "PAGEUP"
             | "PAGEDOWN"
+            | "MEDIA_PLAY_PAUSE"
+            | "MEDIA_NEXT"
+            | "MEDIA_PREV"
+            | "MEDIA_STOP"
+            | "VOLUME_UP"
+            | "VOLUME_DOWN"
+            | "VOLUME_MUTE"
     )
 }
 
@@ -471,6 +500,13 @@ fn is_supported_shortcut_key(key: &str) -> bool {
             | "SLASH"
             | "BACKQUOTE"
             | "BACKSLASH"
+            | "MEDIA_PLAY_PAUSE"
+            | "MEDIA_NEXT"
+            | "MEDIA_PREV"
+            | "MEDIA_STOP"
+            | "VOLUME_UP"
+            | "VOLUME_DOWN"
+            | "VOLUME_MUTE"
     )
 }
 
@@ -507,9 +543,9 @@ fn split_launch_args(raw: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
-    let mut chars = raw.chars().peekable();
+    let chars = raw.chars().peekable();
 
-    while let Some(c) = chars.next() {
+    for c in chars {
         if c.is_control() {
             return Err("Application arguments must not contain control characters".to_string());
         }
@@ -1723,7 +1759,7 @@ pub fn compute_config_patch(old: &DeckConfig, new: &DeckConfig) -> ConfigPatchPa
     for new_action in &new.actions {
         if old_actions.get(new_action.id.as_str()) != Some(&new_action) {
             operations.push(PatchOperation::UpsertAction {
-                action: new_action.clone(),
+                action: Box::new(new_action.clone()),
             });
         }
     }
@@ -2930,5 +2966,129 @@ mod tests {
                 ..
             } if exe == "Code.exe"
         )));
+    }
+
+    #[test]
+    fn serde_roundtrip_covers_toggle_soundboard_text_webhook_script_and_monitor() {
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Bearer tok".to_string());
+
+        let actions = vec![
+            ActionConfig {
+                id: "act-rt-toggle".to_string(),
+                name: "Toggle Cycle".to_string(),
+                target: ActionTarget::WindowsHost,
+                enabled: true,
+                action_type: ActionType::Toggle,
+                parameters: ActionParameters {
+                    states: Some(vec![
+                        ToggleStateItem {
+                            label: "On".to_string(),
+                            icon: Some("mic".to_string()),
+                            color: Some("#30D158".to_string()),
+                            actions: vec![SequenceStepAction {
+                                action_type: ActionType::KeyboardShortcut,
+                                parameters: ActionParameters {
+                                    shortcut: Some("Ctrl+Shift+M".to_string()),
+                                    ..Default::default()
+                                },
+                            }],
+                        },
+                        ToggleStateItem {
+                            label: "Off".to_string(),
+                            icon: Some("mute".to_string()),
+                            color: Some("#FF453A".to_string()),
+                            actions: vec![SequenceStepAction {
+                                action_type: ActionType::SystemControl,
+                                parameters: ActionParameters {
+                                    control: Some(SystemControlKind::MediaPlayPause),
+                                    ..Default::default()
+                                },
+                            }],
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            },
+            ActionConfig {
+                id: "act-rt-sound".to_string(),
+                name: "Sound Clip".to_string(),
+                target: ActionTarget::WindowsHost,
+                enabled: true,
+                action_type: ActionType::Soundboard,
+                parameters: ActionParameters {
+                    audio_path: Some(r"C:\Sounds\ding.wav".to_string()),
+                    volume: Some(75),
+                    playback_mode: Some(AudioPlaybackMode::Overlap),
+                    ..Default::default()
+                },
+            },
+            ActionConfig {
+                id: "act-rt-snippet".to_string(),
+                name: "Text Snippet".to_string(),
+                target: ActionTarget::WindowsHost,
+                enabled: true,
+                action_type: ActionType::TextSnippet,
+                parameters: ActionParameters {
+                    text: Some("On my way!".to_string()),
+                    press_enter: Some(false),
+                    ..Default::default()
+                },
+            },
+            ActionConfig {
+                id: "act-rt-webhook".to_string(),
+                name: "Home Assistant".to_string(),
+                target: ActionTarget::WindowsHost,
+                enabled: true,
+                action_type: ActionType::Webhook,
+                parameters: ActionParameters {
+                    webhook_url: Some("https://example.com/api/webhook/desk".to_string()),
+                    webhook_method: Some(WebhookMethod::Post),
+                    webhook_headers: Some(headers),
+                    webhook_body: Some(r#"{"scene":"focus"}"#.to_string()),
+                    ..Default::default()
+                },
+            },
+            ActionConfig {
+                id: "act-rt-script".to_string(),
+                name: "Run Script".to_string(),
+                target: ActionTarget::WindowsHost,
+                enabled: true,
+                action_type: ActionType::RunScript,
+                parameters: ActionParameters {
+                    script_path: Some(r"C:\Scripts\build.ps1".to_string()),
+                    script_args: Some("-Configuration Release".to_string()),
+                    ..Default::default()
+                },
+            },
+            ActionConfig {
+                id: "act-rt-monitor".to_string(),
+                name: "CPU Monitor".to_string(),
+                target: ActionTarget::ClientLocal,
+                enabled: true,
+                action_type: ActionType::SystemMonitor,
+                parameters: ActionParameters {
+                    monitor_metric: Some(MonitorMetricKind::Cpu),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        for action in &actions {
+            validate_action(action)
+                .unwrap_or_else(|e| panic!("action '{}' failed validation: {e}", action.id));
+            let json = serde_json::to_string(action).expect("serialize action");
+            let decoded: ActionConfig = serde_json::from_str(&json).expect("deserialize action");
+            assert_eq!(&decoded, action, "roundtrip mismatch for '{}'", action.id);
+            validate_action(&decoded)
+                .unwrap_or_else(|e| panic!("decoded '{}' failed validation: {e}", action.id));
+        }
+
+        let mut cfg = default_config();
+        cfg.actions.extend(actions);
+        let cfg_json = serde_json::to_string(&cfg).expect("serialize config");
+        let cfg_decoded: DeckConfig = serde_json::from_str(&cfg_json).expect("deserialize config");
+        assert_eq!(cfg_decoded, cfg);
+        assert!(validate_config(&cfg_decoded).is_ok());
     }
 }

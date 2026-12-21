@@ -3,10 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const androidAppDir = path.resolve(
-  __dirname,
-  "../src-tauri/gen/android/app",
-);
+const androidAppDir = process.env.POCKETDECK_ANDROID_APP_DIR
+  ? path.resolve(process.env.POCKETDECK_ANDROID_APP_DIR)
+  : path.resolve(__dirname, "../src-tauri/gen/android/app");
 const androidMainDir = path.join(androidAppDir, "src/main");
 const manifestPath = path.join(androidMainDir, "AndroidManifest.xml");
 const appGradlePath = path.join(androidAppDir, "build.gradle.kts");
@@ -614,11 +613,13 @@ class PocketDeckAndroidBridge(
         /(package [^\r\n]+[\r\n]+)/,
         "$1\nimport android.os.Bundle\nimport androidx.core.view.WindowCompat\n",
       );
+      ktChanged = true;
     } else if (!kt.includes("WindowCompat")) {
       kt = kt.replace(
         "import android.os.Bundle",
         "import android.os.Bundle\nimport androidx.core.view.WindowCompat",
       );
+      ktChanged = true;
     }
 
     if (!kt.includes("override fun onCreate")) {
