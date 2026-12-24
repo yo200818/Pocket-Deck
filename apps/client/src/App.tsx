@@ -840,7 +840,14 @@ const DeckTile = memo(function DeckTile({
 export function App() {
   const {
     isNativeShell,
+    discoverySupported,
     hostAddress,
+    savedHost,
+    discoveredDesktops,
+    isScanningDesktops,
+    selectedDesktop,
+    scanDesktops,
+    selectDesktop,
     connectionState,
     pairingState,
     pairingError,
@@ -886,6 +893,7 @@ export function App() {
   const [enterKey, setEnterKey] = useState<number>(0);
   const [feedbackTick, setFeedbackTick] = useState<number>(Date.now());
   const [hostInput, setHostInput] = useState<string>(hostAddress);
+  const [showManualIp, setShowManualIp] = useState<boolean>(false);
   const [pinInput, setPinInput] = useState<string>("");
   const [deviceNameInput, setDeviceNameInput] = useState<string>(() =>
     detectDefaultDeviceName(),
@@ -912,7 +920,7 @@ export function App() {
     const fallback =
       typeof __APP_VERSION__ === "string"
         ? normalizeVersion(__APP_VERSION__)
-        : "1.2.5";
+        : "1.2.6";
     if (isAndroidNative && window.PocketDeckAndroid?.getAppVersion) {
       try {
         return normalizeVersion(
@@ -1093,7 +1101,7 @@ export function App() {
             ? `Update check failed: ${
                 err instanceof Error ? err.message : String(err)
               }`
-            : prev.statusMessage,
+            : null,
         }));
       }
     },
@@ -1103,6 +1111,12 @@ export function App() {
   useEffect(() => {
     if (!isAndroidNative) return;
     void checkForAndroidUpdate(false);
+    const periodicTimer = window.setInterval(() => {
+      void checkForAndroidUpdate(false);
+    }, 6 * 60 * 60 * 1000);
+    return () => {
+      window.clearInterval(periodicTimer);
+    };
   }, [checkForAndroidUpdate, isAndroidNative]);
 
   useEffect(() => {
@@ -1997,12 +2011,13 @@ export function App() {
 
   const handlePairSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const useManual = isNativeShell && (showManualIp || !discoverySupported);
     const ok = submitPinPairing(
       pinInput,
       deviceNameInput,
-      isNativeShell ? hostInput : undefined,
+      useManual ? hostInput : undefined,
     );
-    if (ok && isNativeShell) {
+    if (ok && useManual) {
       const parsed = parseHostInput(hostInput);
       if (parsed) {
         setHostInput(parsed.host);
@@ -2234,14 +2249,14 @@ export function App() {
             <div className="update-banner-copy">
               <strong>
                 {updateState.available
-                  ? `PocketDeck v${updateState.available.version}`
+                  ? `Update Available — v${updateState.available.version}`
                   : `PocketDeck v${appVersion}`}
               </strong>
               <span>
                 {updateState.statusMessage ||
                   updateState.available?.releaseNotes ||
                   updateState.available?.notes ||
-                  "A newer Android release is available."}
+                  "A newer Android release is ready to install."}
               </span>
               {updateState.available &&
                 updateState.phase !== "downloading" &&
@@ -2280,7 +2295,7 @@ export function App() {
                     ? "Install"
                     : updateState.phase === "permission_required"
                       ? "Allow Install"
-                      : "Download"}
+                      : "Download / Update Now"}
                 </button>
               )}
               {updateState.phase === "downloading" && (
@@ -2298,7 +2313,7 @@ export function App() {
                     }))
                   }
                 >
-                  Dismiss
+                  Later
                 </button>
               )}
             </div>
@@ -2425,8 +2440,12 @@ export function App() {
                 <div className="hw-row">
                   <span className="hw-row-label">Host PC</span>
                   <code className="hw-code">
-                    {hostAddress ||
-                      (typeof window !== "undefined" ? window.location.host : "Not set")}
+                    {savedHost?.pcName
+                      ? `${savedHost.pcName}${hostAddress ? ` · ${hostAddress}` : ""}`
+                      : hostAddress ||
+                        (typeof window !== "undefined"
+                          ? window.location.host
+                          : "Not set")}
                   </code>
                 </div>
                 <div className="hw-row">
@@ -2614,28 +2633,123 @@ export function App() {
             {pairingState === "needs_pin" ? (
               <form className="pair-form" onSubmit={handlePairSubmit}>
                 {isNativeShell && (
-                  <label className="pair-field">
-                    <span className="pair-field-head">
-                      <span>Host Address (IP, .local, or QR URL)</span>
+                  <div className="nearby-pcs-card">
+                    <div className="nearby-pcs-head">
+                      <span className="nearby-pcs-title">
+                        <span>Nearby PCs</span>
+                        {isScanningDesktops && (
+                          <span
+                            className="spinner nearby-spinner"
+                            aria-label="Scanning for PCs"
+                          />
+                        )}
+                      </span>
+                      {discoverySupported && (
+                        <button
+                          type="button"
+                          className="pair-inline-btn"
+                          disabled={isScanningDesktops}
+                          onClick={() => void scanDesktops()}
+                        >
+                          {isScanningDesktops ? "Scanning…" : "Rescan"}
+                        </button>
+                      )}
+                    </div>
+
+                    {discoveredDesktops.length > 0 ? (
+                      <div className="nearby-pcs-list" role="radiogroup" aria-label="Nearby PocketDeck PCs">
+                        {discoveredDesktops.map((pc) => {
+                          const isSelected = selectedDesktop?.pcId === pc.pcId;
+                          return (
+                            <button
+                              key={pc.pcId}
+                              type="button"
+                              role="radio"
+                              aria-checked={isSelected}
+                              className={`nearby-pc-row${isSelected ? " is-selected" : ""}`}
+                              onClick={() => {
+                                fireHaptic(8);
+                                setShowManualIp(false);
+                                selectDesktop(pc);
+                              }}
+                            >
+                              <span className="nearby-pc-icon" aria-hidden="true">
+                                <DeckIcon name="monitor" size={16} />
+                              </span>
+                              <span className="nearby-pc-meta">
+                                <strong>{pc.pcName}</strong>
+                                <span>
+                                  {pc.ip}:{pc.port}
+                                  {pc.version ? ` · v${pc.version}` : ""}
+                                </span>
+                              </span>
+                              <span
+                                className="nearby-pc-check"
+                                aria-hidden="true"
+                              >
+                                {isSelected && <DeckIcon name="check" size={14} />}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="nearby-pcs-empty">
+                        {isScanningDesktops ? (
+                          <span>Scanning your Wi-Fi for PocketDeck Studio…</span>
+                        ) : discoverySupported ? (
+                          <span>
+                            No PCs found yet. Make sure PocketDeck Studio is running on the same Wi-Fi, then tap Rescan.
+                          </span>
+                        ) : (
+                          <span>
+                            Automatic LAN discovery is available in the Android app. Use Advanced → Manual IP below to connect.
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="advanced-ip-wrap">
                       <button
                         type="button"
-                        className="pair-inline-btn"
-                        onClick={() => void handlePasteQrUrl()}
+                        className="advanced-ip-toggle"
+                        aria-expanded={showManualIp || !discoverySupported}
+                        onClick={() => setShowManualIp((v) => !v)}
                       >
-                        Paste QR URL
+                        <span>Advanced → Manual IP</span>
+                        <span
+                          className={`advanced-ip-arrow${showManualIp || !discoverySupported ? " open" : ""}`}
+                          aria-hidden="true"
+                        >
+                          ▾
+                        </span>
                       </button>
-                    </span>
-                    <input
-                      type="text"
-                      inputMode="url"
-                      autoCapitalize="none"
-                      autoCorrect="off"
-                      value={hostInput}
-                      onChange={(e) => handleHostInputChange(e.target.value)}
-                      placeholder="192.168.1.50:9420"
-                      required
-                    />
-                  </label>
+
+                      {(showManualIp || !discoverySupported) && (
+                        <label className="pair-field advanced-ip-field">
+                          <span className="pair-field-head">
+                            <span>Host Address (VLAN / VPN fallback)</span>
+                            <button
+                              type="button"
+                              className="pair-inline-btn"
+                              onClick={() => void handlePasteQrUrl()}
+                            >
+                              Paste QR URL
+                            </button>
+                          </span>
+                          <input
+                            type="text"
+                            inputMode="url"
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            value={hostInput}
+                            onChange={(e) => handleHostInputChange(e.target.value)}
+                            placeholder="192.168.1.50:9420"
+                          />
+                        </label>
+                      )}
+                    </div>
+                  </div>
                 )}
 
                 <label className="pair-field">
@@ -2670,7 +2784,15 @@ export function App() {
                 <button
                   type="submit"
                   className="pair-submit-btn"
-                  disabled={pinInput.length !== 6}
+                  disabled={
+                    pinInput.length !== 6 ||
+                    (isNativeShell &&
+                      !selectedDesktop &&
+                      !(showManualIp || !discoverySupported)) ||
+                    (isNativeShell &&
+                      (showManualIp || !discoverySupported) &&
+                      !hostInput.trim())
+                  }
                 >
                   Pair Device
                 </button>

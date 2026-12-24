@@ -2860,3 +2860,126 @@ textarea.input {
     transition-duration: 0s !important;
   }
 }
+
+/* Proactive Update Available banner (matte charcoal) */
+.update-available-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 8px 14px 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: #16181e;
+  border: 1px solid #252830;
+  color: #f5f5f7;
+  font-family: "Inter", system-ui, sans-serif;
+  flex: none;
+  z-index: 15;
+}
+
+.update-available-copy {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.update-available-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #30d158;
+  box-shadow: 0 0 0 3px rgba(48, 209, 88, 0.16);
+  flex: none;
+}
+
+.update-available-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.update-available-text strong {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: #f5f5f7;
+}
+
+.update-available-text span {
+  font-size: 12px;
+  color: #9ca3af;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.update-available-progress {
+  width: 120px;
+  height: 5px;
+  border-radius: 999px;
+  background: #252830;
+  overflow: hidden;
+  flex: none;
+}
+
+.update-available-progress > div {
+  height: 100%;
+  background: #30d158;
+  transition: width 0.15s ease;
+}
+
+.update-available-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.update-btn-primary {
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0c0d10;
+  background: #f5f5f7;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.update-btn-primary:hover:not(:disabled) {
+  background: #ffffff;
+}
+
+.update-btn-primary:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.update-btn-later {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #a1a1aa;
+  background: #0c0d10;
+  border: 1px solid #252830;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.update-btn-later:hover:not(:disabled) {
+  color: #f5f5f7;
+  border-color: #3f4452;
+}
+
+.update-btn-later:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

@@ -39,6 +39,8 @@ let manifestChanged = false;
 const requiredPermissions = [
   "android.permission.INTERNET",
   "android.permission.ACCESS_NETWORK_STATE",
+  "android.permission.ACCESS_WIFI_STATE",
+  "android.permission.CHANGE_WIFI_MULTICAST_STATE",
   "android.permission.WAKE_LOCK",
   "android.permission.VIBRATE",
   "android.permission.REQUEST_INSTALL_PACKAGES",
@@ -210,6 +212,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -223,12 +226,18 @@ import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -238,6 +247,7 @@ class PocketDeckAndroidBridge(
   private val webView: WebView,
 ) {
   private val downloading = AtomicBoolean(false)
+  private val discovering = AtomicBoolean(false)
 
   private fun emitUpdateEvent(
     status: String,
@@ -320,9 +330,135 @@ class PocketDeckAndroidBridge(
         @Suppress("DEPRECATION")
         pm.getPackageInfo(activity.packageName, 0)
       }
-      info.versionName ?: "1.2.2"
+      info.versionName ?: "1.2.6"
     } catch (_: Exception) {
-      "1.2.2"
+      "1.2.6"
+    }
+  }
+
+  @JavascriptInterface
+  fun discoverDesktops() {
+    if (!discovering.compareAndSet(false, true)) {
+      return
+    }
+
+    thread(name = "PocketDeckDiscovery") {
+      val discovered = LinkedHashMap<String, JSONObject>()
+      var multicastLock: WifiManager.MulticastLock? = null
+      var socket: DatagramSocket? = null
+      try {
+        val wifiMgr = activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wifiMgr != null) {
+          try {
+            multicastLock = wifiMgr.createMulticastLock("PocketDeckDiscovery").apply {
+              setReferenceCounted(false)
+              acquire()
+            }
+          } catch (_: Exception) {
+            multicastLock = null
+          }
+        }
+
+        val targets = LinkedHashSet<InetAddress>()
+        try {
+          val interfaces = NetworkInterface.getNetworkInterfaces()
+          while (interfaces != null && interfaces.hasMoreElements()) {
+            val iface = interfaces.nextElement()
+            if (!iface.isUp || iface.isLoopback) continue
+            for (addr in iface.interfaceAddresses) {
+              val bcast = addr.broadcast
+              if (bcast is Inet4Address) {
+                targets.add(bcast)
+              }
+            }
+          }
+        } catch (_: Exception) {
+          // Always fall back to limited broadcast 255.255.255.255 below.
+        }
+        try {
+          targets.add(InetAddress.getByName("255.255.255.255"))
+        } catch (_: Exception) {
+          // Ignore malformed broadcast fallback.
+        }
+
+        val discoveryPort = 9421
+        val probeBytes = "POCKETDECK_DISCOVER".toByteArray(Charsets.UTF_8)
+        socket = DatagramSocket().apply {
+          broadcast = true
+          soTimeout = 250
+        }
+
+        fun sendProbe() {
+          for (target in targets) {
+            try {
+              val pkt = DatagramPacket(probeBytes, probeBytes.size, target, discoveryPort)
+              socket?.send(pkt)
+            } catch (_: Exception) {
+              // Ignore per-interface send errors (e.g. cellular/VPN interfaces).
+            }
+          }
+        }
+
+        sendProbe()
+        val startedAt = System.currentTimeMillis()
+        val deadline = startedAt + 1500L
+        var sentSecondProbe = false
+        val recvBuf = ByteArray(2048)
+
+        while (System.currentTimeMillis() < deadline) {
+          if (!sentSecondProbe && System.currentTimeMillis() - startedAt >= 350L) {
+            sentSecondProbe = true
+            sendProbe()
+          }
+          try {
+            val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
+            socket.receive(recvPkt)
+            val sourceIp = recvPkt.address?.hostAddress?.trim()
+            if (sourceIp.isNullOrEmpty()) continue
+            val text = String(recvPkt.data, recvPkt.offset, recvPkt.length, Charsets.UTF_8).trim()
+            val json = JSONObject(text)
+            if (json.optString("service") != "pocketdeck") continue
+            val pcId = json.optString("pcId").trim()
+            if (pcId.isEmpty()) continue
+            val pcName = json.optString("pcName").trim().ifEmpty { "PocketDeck PC" }
+            val port = json.optInt("port", 9420).let { if (it in 1..65535) it else 9420 }
+            val version = json.optString("version").trim()
+            discovered[pcId] = JSONObject().apply {
+              put("pcId", pcId)
+              put("pcName", pcName)
+              put("ip", sourceIp)
+              put("port", port)
+              put("version", version)
+            }
+          } catch (_: Exception) {
+            // Timeout tick or malformed UDP packet; continue listening until deadline.
+          }
+        }
+      } catch (_: Exception) {
+        // Return any desktops discovered so far.
+      } finally {
+        try {
+          socket?.close()
+        } catch (_: Exception) {
+          // Ignore close errors.
+        }
+        try {
+          if (multicastLock?.isHeld == true) {
+            multicastLock.release()
+          }
+        } catch (_: Exception) {
+          // Ignore lock release errors.
+        }
+        discovering.set(false)
+        val results = JSONArray()
+        for (entry in discovered.values) {
+          results.put(entry)
+        }
+        val script = "window.__pocketdeckDiscoveryResult && window.__pocketdeckDiscoveryResult($results);"
+        webView.post {
+          webView.evaluateJavascript(script, null)
+        }
+      }
     }
   }
 

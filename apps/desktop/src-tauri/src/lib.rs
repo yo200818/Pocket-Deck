@@ -9,6 +9,7 @@ use tauri::{Manager, RunEvent, State, WindowEvent};
 mod actions;
 mod audio_mixer;
 mod config;
+mod discovery;
 mod mdns;
 mod obs;
 mod pairing;
@@ -24,6 +25,7 @@ use config::{
     import_profile_from_json, write_atomic_json, ActionConfig, ActionType, ButtonItem, ConfigStore,
     DeckConfig, GridConfig, CONFIG_FILE_NAME,
 };
+use discovery::{HostIdentity, HOST_IDENTITY_FILE_NAME};
 use obs::{ObsClient, ObsStatusSnapshot, OBS_SETTINGS_FILE_NAME};
 use pairing::{PairedDeviceInfo, PairedDeviceStore, PAIRED_DEVICES_FILE_NAME};
 use profile_generator::{
@@ -676,12 +678,15 @@ pub fn run() {
             let theme_cache = Arc::new(AppThemeCache::load_or_init(theme_cache_path));
             let settings_path = app_data_dir.join(STUDIO_SETTINGS_FILE_NAME);
             let settings_store = Arc::new(StudioSettingsStore::load_or_init(settings_path));
+            let identity_path = app_data_dir.join(HOST_IDENTITY_FILE_NAME);
+            let host_identity = HostIdentity::load_or_init(identity_path);
             let runtime = ServerRuntime::new(
                 Arc::clone(&config_store),
                 Arc::clone(&device_store),
                 Arc::clone(&obs_client),
                 Arc::clone(&theme_cache),
                 Arc::clone(&settings_store),
+                host_identity,
             )
             .map_err(std::io::Error::other)?;
             app.manage(config_store);

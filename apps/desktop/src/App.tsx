@@ -88,7 +88,9 @@ export function App() {
   const [autoPageOpen, setAutoPageOpen] = useState(false);
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
   const [appVersion, setAppVersion] = useState<string>(() =>
-    typeof __APP_VERSION__ === "string" ? normalizeVersion(__APP_VERSION__) : "1.2.5",
+    typeof __APP_VERSION__ === "string"
+      ? normalizeVersion(__APP_VERSION__)
+      : "1.2.6",
   );
   const checkedWhatsNewRef = useRef(false);
   const [activeTheme, setActiveTheme] = useState<ActiveAppThemePayload | null>(null);
@@ -102,6 +104,9 @@ export function App() {
   const [savingObs, setSavingObs] = useState(false);
   const [checking, setChecking] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<number | null>(null);
   const [toastMsg, setToastMsg] = useState<{
     msg: string;
     tone: "ok" | "error" | "progress";
@@ -114,6 +119,7 @@ export function App() {
 
   const toastTimerRef = useRef<number | null>(null);
   const pendingUpdateRef = useRef<Update | null>(null);
+  const checkingRef = useRef(false);
 
   const clearToastTimer = useCallback(() => {
     if (toastTimerRef.current !== null) {
@@ -390,6 +396,7 @@ export function App() {
     async (update: Update) => {
       if (installingUpdate) return;
       setInstallingUpdate(true);
+      setUpdateProgress(0);
       let downloaded = 0;
       let contentLength = 0;
 
@@ -403,6 +410,7 @@ export function App() {
           if (event.event === "Started") {
             contentLength = event.data.contentLength ?? 0;
             downloaded = 0;
+            setUpdateProgress(0);
           } else if (event.event === "Progress") {
             downloaded += event.data.chunkLength;
             if (contentLength > 0) {
@@ -410,12 +418,14 @@ export function App() {
                 100,
                 Math.round((downloaded / contentLength) * 100),
               );
+              setUpdateProgress(pct);
               toast(`Downloading v${update.version}… ${pct}%`, {
                 tone: "progress",
                 sticky: true,
               });
             }
           } else if (event.event === "Finished") {
+            setUpdateProgress(100);
             toast(`Installing v${update.version} & restarting…`, {
               tone: "progress",
               sticky: true,
@@ -425,6 +435,7 @@ export function App() {
         if (pendingUpdateRef.current === update) {
           pendingUpdateRef.current = null;
         }
+        setAvailableUpdate(null);
         await relaunch();
       } catch (err) {
         toast(`Update failed: ${String(err)}`, {
@@ -433,55 +444,89 @@ export function App() {
         });
       } finally {
         setInstallingUpdate(false);
+        setUpdateProgress(null);
       }
     },
     [installingUpdate, toast],
   );
 
-  const handleCheckUpdates = async () => {
-    if (checking || installingUpdate) return;
-    setChecking(true);
-
-    if (pendingUpdateRef.current) {
-      const previous = pendingUpdateRef.current;
-      pendingUpdateRef.current = null;
-      void previous.close().catch(() => {});
-    }
-
-    toast("Checking for updates…", {
-      tone: "progress",
-      sticky: true,
-    });
-
-    try {
-      const update = await check({ timeout: 15000 });
-      if (update) {
-        pendingUpdateRef.current = update;
-        toast(`Update v${update.version} available —`, {
-          tone: "ok",
+  const checkForDesktopUpdates = useCallback(
+    async (manual: boolean) => {
+      if (checkingRef.current || installingUpdate) return;
+      checkingRef.current = true;
+      if (manual) {
+        setChecking(true);
+        toast("Checking for updates…", {
+          tone: "progress",
           sticky: true,
-          actionLabel: "Install & Restart",
-          onAction: () => {
-            void handleInstallUpdate(update);
-          },
-          dismissible: true,
-        });
-      } else {
-        toast("PocketDeck Studio is up to date", {
-          tone: "ok",
-          durationMs: 3000,
         });
       }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      toast(`Update check failed: ${message}`, {
-        tone: "error",
-        durationMs: 4500,
-      });
-    } finally {
-      setChecking(false);
-    }
+
+      try {
+        const update = await check({ timeout: 15000 });
+        if (update) {
+          if (
+            pendingUpdateRef.current &&
+            pendingUpdateRef.current !== update &&
+            pendingUpdateRef.current.version !== update.version
+          ) {
+            const previous = pendingUpdateRef.current;
+            void previous.close().catch(() => {});
+          }
+          pendingUpdateRef.current = update;
+          setAvailableUpdate(update);
+          setUpdateBannerDismissed(false);
+          if (manual) {
+            dismissToast();
+          }
+        } else {
+          if (pendingUpdateRef.current) {
+            const previous = pendingUpdateRef.current;
+            pendingUpdateRef.current = null;
+            void previous.close().catch(() => {});
+          }
+          setAvailableUpdate(null);
+          if (manual) {
+            toast("PocketDeck Studio is up to date", {
+              tone: "ok",
+              durationMs: 3000,
+            });
+          }
+        }
+      } catch (err) {
+        if (manual) {
+          const message = err instanceof Error ? err.message : String(err);
+          toast(`Update check failed: ${message}`, {
+            tone: "error",
+            durationMs: 4500,
+          });
+        }
+      } finally {
+        checkingRef.current = false;
+        if (manual) {
+          setChecking(false);
+        }
+      }
+    },
+    [dismissToast, installingUpdate, toast],
+  );
+
+  const handleCheckUpdates = () => {
+    void checkForDesktopUpdates(true);
   };
+
+  useEffect(() => {
+    const startupTimer = window.setTimeout(() => {
+      void checkForDesktopUpdates(false);
+    }, 2500);
+    const periodicTimer = window.setInterval(() => {
+      void checkForDesktopUpdates(false);
+    }, 6 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(startupTimer);
+      window.clearInterval(periodicTimer);
+    };
+  }, [checkForDesktopUpdates]);
 
   const handleSaveObsSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -749,6 +794,23 @@ export function App() {
                 type="button"
                 className="btn2"
                 style={{ alignSelf: "flex-start", marginTop: 4 }}
+                disabled={checking || installingUpdate}
+                onClick={() => {
+                  setSettingsOpen(false);
+                  void handleCheckUpdates();
+                }}
+              >
+                {checking ? (
+                  <span className="spinner" aria-hidden="true" />
+                ) : (
+                  <DeckIcon name="download" size={13} />
+                )}
+                {checking ? "Checking…" : "Check for Updates"}
+              </button>
+              <button
+                type="button"
+                className="btn2"
+                style={{ alignSelf: "flex-start", marginTop: 4 }}
                 onClick={() => void handleCopyDiagnosticLog()}
               >
                 <DeckIcon name="file" size={13} />
@@ -772,6 +834,54 @@ export function App() {
       {serverStatus.error && (
         <div className="error-banner" role="alert">
           Server error: {serverStatus.error}
+        </div>
+      )}
+
+      {availableUpdate && !updateBannerDismissed && (
+        <div
+          className="update-available-banner"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="update-available-copy">
+            <span className="update-available-dot" aria-hidden="true" />
+            <div className="update-available-text">
+              <strong>Update Available — v{normalizeVersion(availableUpdate.version)}</strong>
+              <span>
+                {installingUpdate
+                  ? updateProgress !== null
+                    ? `Downloading update… ${updateProgress}%`
+                    : "Downloading & installing update…"
+                  : `You are running v${appVersion}. Ready to install.`}
+              </span>
+            </div>
+          </div>
+          {installingUpdate && updateProgress !== null && (
+            <div className="update-available-progress" aria-hidden="true">
+              <div style={{ width: `${updateProgress}%` }} />
+            </div>
+          )}
+          <div className="update-available-actions">
+            <button
+              type="button"
+              className="update-btn-primary"
+              disabled={installingUpdate}
+              onClick={() => void handleInstallUpdate(availableUpdate)}
+            >
+              {installingUpdate && (
+                <span className="spinner dark" aria-hidden="true" />
+              )}
+              {installingUpdate ? "Updating…" : "Download / Update Now"}
+            </button>
+            <button
+              type="button"
+              className="update-btn-later"
+              disabled={installingUpdate}
+              onClick={() => setUpdateBannerDismissed(true)}
+            >
+              Later
+            </button>
+          </div>
         </div>
       )}
 

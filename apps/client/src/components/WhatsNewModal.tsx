@@ -25,16 +25,10 @@ export function WhatsNewModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [onDismiss]);
 
-  const currentEntry: ReleaseNoteEntry | undefined = RELEASE_NOTES.find(
-    (entry) => normalizeVersion(entry.version) === cleanVersion,
-  );
-  const previousEntries = RELEASE_NOTES.filter(
-    (entry) => normalizeVersion(entry.version) !== cleanVersion,
-  );
-  const primaryEntry = currentEntry ?? RELEASE_NOTES[0];
-  const secondaryEntries = currentEntry
-    ? previousEntries
-    : RELEASE_NOTES.slice(1);
+  const currentEntry: ReleaseNoteEntry | undefined =
+    RELEASE_NOTES.find(
+      (entry) => normalizeVersion(entry.version) === cleanVersion,
+    ) ?? RELEASE_NOTES[0];
 
   return (
     <div
@@ -48,8 +42,8 @@ export function WhatsNewModal({
         <div className="whatsnew-head">
           <div>
             <h2>What&apos;s New in v{cleanVersion}</h2>
-            {primaryEntry?.date && (
-              <span className="whatsnew-date">{primaryEntry.date}</span>
+            {currentEntry?.date && (
+              <span className="whatsnew-date">{currentEntry.date}</span>
             )}
           </div>
           <button
@@ -63,10 +57,13 @@ export function WhatsNewModal({
         </div>
 
         <div className="whatsnew-body">
-          {primaryEntry && (
+          {currentEntry && (
             <ul className="whatsnew-list">
-              {primaryEntry.highlights.map((item, idx) => (
-                <li key={`${primaryEntry.version}-${idx}`} className="whatsnew-item">
+              {currentEntry.highlights.map((item, idx) => (
+                <li
+                  key={`${currentEntry.version}-${idx}`}
+                  className="whatsnew-item"
+                >
                   <span
                     className={`whatsnew-badge is-${item.tag.toLowerCase()}`}
                   >
@@ -76,32 +73,6 @@ export function WhatsNewModal({
                 </li>
               ))}
             </ul>
-          )}
-
-          {secondaryEntries.length > 0 && (
-            <div className="whatsnew-history">
-              <div className="whatsnew-history-label">Previous Updates</div>
-              {secondaryEntries.map((entry) => (
-                <div key={entry.version} className="whatsnew-prev-block">
-                  <div className="whatsnew-prev-head">
-                    <strong>v{entry.version}</strong>
-                    <span>{entry.date}</span>
-                  </div>
-                  <ul className="whatsnew-list">
-                    {entry.highlights.map((item, idx) => (
-                      <li key={`${entry.version}-${idx}`} className="whatsnew-item">
-                        <span
-                          className={`whatsnew-badge is-${item.tag.toLowerCase()}`}
-                        >
-                          {item.tag}
-                        </span>
-                        <span className="whatsnew-text">{item.text}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ))}
-            </div>
           )}
         </div>
 

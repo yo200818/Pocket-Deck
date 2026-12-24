@@ -1027,8 +1027,8 @@ button {
   margin: 0 2px 6px;
   padding: 10px 12px;
   border-radius: 14px;
-  background: rgba(48, 209, 88, 0.12);
-  border: 1px solid rgba(48, 209, 88, 0.34);
+  background: #16181e;
+  border: 1px solid #252830;
   flex: none;
 }
 
@@ -2217,4 +2217,156 @@ button {
   align-items: center;
   justify-content: center;
   gap: 7px;
+}
+
+/* ---------- Plug-and-Play LAN Discovery (Nearby PCs) ---------- */
+.nearby-pcs-card {
+  background: #16181e;
+  border: 1px solid #252830;
+  border-radius: 14px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.nearby-pcs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.nearby-pcs-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f5f5f7;
+}
+
+.nearby-spinner {
+  width: 12px;
+  height: 12px;
+}
+
+.nearby-pcs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.nearby-pc-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: #0c0d10;
+  border: 1px solid #252830;
+  color: #f5f5f7;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.nearby-pc-row.is-selected {
+  border-color: #30d158;
+  background: rgba(48, 209, 88, 0.08);
+}
+
+.nearby-pc-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: #16181e;
+  border: 1px solid #252830;
+  display: grid;
+  place-items: center;
+  color: #c8ccd6;
+  flex: none;
+}
+
+.nearby-pc-row.is-selected .nearby-pc-icon {
+  color: #30d158;
+  border-color: rgba(48, 209, 88, 0.4);
+}
+
+.nearby-pc-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nearby-pc-meta strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f5f5f7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nearby-pc-meta span {
+  font-size: 11px;
+  color: #8e929e;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.nearby-pc-check {
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  color: #30d158;
+  flex: none;
+}
+
+.nearby-pcs-empty {
+  padding: 10px 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #8e929e;
+  background: #0c0d10;
+  border: 1px dashed #252830;
+  border-radius: 10px;
+}
+
+.advanced-ip-wrap {
+  border-top: 1px solid #252830;
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.advanced-ip-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: none;
+  border: 0;
+  padding: 2px 0;
+  color: #8e929e;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.advanced-ip-arrow {
+  font-size: 11px;
+  transition: transform 0.16s ease;
+}
+
+.advanced-ip-arrow.open {
+  transform: rotate(180deg);
+}
+
+.advanced-ip-field {
+  margin-top: 2px;
 }

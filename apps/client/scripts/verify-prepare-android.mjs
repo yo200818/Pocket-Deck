@@ -110,6 +110,8 @@ class MainActivity : TauriActivity() {
   for (const perm of [
     "android.permission.INTERNET",
     "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.ACCESS_WIFI_STATE",
+    "android.permission.CHANGE_WIFI_MULTICAST_STATE",
     "android.permission.WAKE_LOCK",
     "android.permission.VIBRATE",
     "android.permission.REQUEST_INSTALL_PACKAGES",
@@ -132,6 +134,7 @@ class MainActivity : TauriActivity() {
     "import android.content.Intent",
     "import android.content.pm.PackageManager",
     "import android.net.Uri",
+    "import android.net.wifi.WifiManager",
     "import android.os.Build",
     "import android.os.VibrationEffect",
     "import android.os.Vibrator",
@@ -145,18 +148,29 @@ class MainActivity : TauriActivity() {
     "import androidx.core.view.WindowCompat",
     "import androidx.core.view.WindowInsetsCompat",
     "import androidx.core.view.WindowInsetsControllerCompat",
+    "import org.json.JSONArray",
     "import org.json.JSONObject",
     "import java.io.BufferedReader",
     "import java.io.File",
     "import java.io.FileOutputStream",
     "import java.io.InputStreamReader",
+    "import java.net.DatagramPacket",
+    "import java.net.DatagramSocket",
     "import java.net.HttpURLConnection",
+    "import java.net.Inet4Address",
+    "import java.net.InetAddress",
+    "import java.net.NetworkInterface",
     "import java.net.URL",
     "import java.util.concurrent.atomic.AtomicBoolean",
     "import kotlin.concurrent.thread",
   ]) {
     assert.ok(firstBridge.includes(imp), `PocketDeckAndroidBridge.kt missing ${imp}`);
   }
+  assert.ok(firstBridge.includes("fun discoverDesktops()"), "Missing discoverDesktops()");
+  assert.ok(firstBridge.includes("MulticastLock"), "Missing WifiManager.MulticastLock");
+  assert.ok(firstBridge.includes("POCKETDECK_DISCOVER"), "Missing POCKETDECK_DISCOVER probe");
+  assert.ok(firstBridge.includes("255.255.255.255"), "Missing 255.255.255.255 broadcast target");
+  assert.ok(firstBridge.includes("9421"), "Missing discovery port 9421");
   assert.ok(firstBridge.startsWith("package com.pocketdeck.mobile\n"));
   assert.ok(!firstBridge.includes("\\$"), "Broken template escape '\\$' found in PocketDeckAndroidBridge.kt");
   assert.ok(!firstBridge.includes("undefined"), "'undefined' leaked into PocketDeckAndroidBridge.kt");

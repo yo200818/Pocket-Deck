@@ -12,6 +12,7 @@ import {
   type ConfigPatchPayload,
   type ConfigSnapshotPayload,
   type DeckConfig,
+  type DiscoveredDesktop,
   type ErrorPayload,
   type HostStatePayload,
   type MediaControlCommand,
@@ -40,13 +41,103 @@ interface StoredDeviceAuth {
   device_name: string;
 }
 
+export interface SavedHostRecord {
+  pcId: string;
+  pcName: string;
+  pairingToken: string;
+}
+
 const CONFIG_STORAGE_KEY = "pocketdeck:config_cache:v3";
 const DEVICE_AUTH_STORAGE_KEY = "pocketdeck:device_auth:v2";
+const SAVED_HOST_STORAGE_KEY = "pocketdeck:saved_host:v1";
 const HOST_STORAGE_KEY = "pocketdeck:host_address:v1";
 const DEFAULT_HOST_PORT = "9420";
 const SYNC_WATCHDOG_MS = 1500;
 const HEARTBEAT_INTERVAL_MS = 20000;
 const RESUME_DEBOUNCE_MS = 200;
+const DISCOVERY_TIMEOUT_MS = 4000;
+
+interface AndroidDiscoveryBridgeWindow {
+  PocketDeckAndroid?: {
+    discoverDesktops?: () => void;
+  };
+  __pocketdeckDiscoveryResult?: (desktops: DiscoveredDesktop[]) => void;
+}
+
+export function canDiscoverDesktops(): boolean {
+  if (typeof window === "undefined") return false;
+  const win = window as AndroidDiscoveryBridgeWindow;
+  return typeof win.PocketDeckAndroid?.discoverDesktops === "function";
+}
+
+function normalizeDiscoveredDesktop(raw: unknown): DiscoveredDesktop | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Partial<DiscoveredDesktop>;
+  const pcId = typeof item.pcId === "string" ? item.pcId.trim() : "";
+  const ip = typeof item.ip === "string" ? item.ip.trim() : "";
+  if (!pcId || !ip) return null;
+  const pcName =
+    typeof item.pcName === "string" && item.pcName.trim()
+      ? item.pcName.trim()
+      : "PocketDeck PC";
+  const port =
+    typeof item.port === "number" &&
+    Number.isInteger(item.port) &&
+    item.port >= 1 &&
+    item.port <= 65535
+      ? item.port
+      : 9420;
+  const version = typeof item.version === "string" ? item.version.trim() : "";
+  return {
+    service: "pocketdeck",
+    pcId,
+    pcName,
+    ip,
+    port,
+    version,
+  };
+}
+
+function loadSavedHost(): SavedHostRecord | null {
+  try {
+    const raw = window.localStorage.getItem(SAVED_HOST_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedHostRecord>;
+    if (
+      parsed &&
+      typeof parsed.pairingToken === "string" &&
+      parsed.pairingToken.length > 0
+    ) {
+      return {
+        pcId: typeof parsed.pcId === "string" ? parsed.pcId : "",
+        pcName:
+          typeof parsed.pcName === "string" && parsed.pcName.trim()
+            ? parsed.pcName.trim()
+            : "PocketDeck PC",
+        pairingToken: parsed.pairingToken,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function persistSavedHost(record: SavedHostRecord): void {
+  try {
+    window.localStorage.setItem(SAVED_HOST_STORAGE_KEY, JSON.stringify(record));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function clearSavedHost(): void {
+  try {
+    window.localStorage.removeItem(SAVED_HOST_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
 export function isTauriShell(): boolean {
   if (typeof window === "undefined") return false;
@@ -112,6 +203,14 @@ function loadStoredHost(): string | null {
 function persistStoredHost(host: string): void {
   try {
     window.localStorage.setItem(HOST_STORAGE_KEY, host);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function clearStoredHost(): void {
+  try {
+    window.localStorage.removeItem(HOST_STORAGE_KEY);
   } catch {
     // Ignore storage errors.
   }
@@ -234,21 +333,36 @@ function persistCachedConfig(config: DeckConfig): void {
 
 export function useDeckSocket() {
   const nativeShell = isTauriShell();
+  const discoverySupported = canDiscoverDesktops();
   const initialAuth = loadStoredAuth();
+  const initialSavedHost = loadSavedHost();
   const initialUrlPin = extractAndClearUrlPin();
-  const initialHost = nativeShell ? loadStoredHost() : null;
-  const initialConfig = initialAuth ? loadCachedConfig() : null;
+  const initialHost =
+    nativeShell && !(discoverySupported && initialSavedHost?.pcId)
+      ? loadStoredHost()
+      : null;
+  const initialConfig =
+    initialAuth || initialSavedHost ? loadCachedConfig() : null;
 
   const [hostAddress, setHostAddress] = useState<string>(initialHost ?? "");
+  const [savedHost, setSavedHost] = useState<SavedHostRecord | null>(
+    initialSavedHost,
+  );
+  const [discoveredDesktops, setDiscoveredDesktops] = useState<
+    DiscoveredDesktop[]
+  >([]);
+  const [isScanningDesktops, setIsScanningDesktops] = useState<boolean>(false);
+  const [selectedDesktop, setSelectedDesktop] =
+    useState<DiscoveredDesktop | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>(
     nativeShell && !initialHost ? "disconnected" : "connecting",
   );
   const [pairingState, setPairingState] = useState<PairingState>(
-    nativeShell && !initialHost
+    nativeShell && !initialHost && !initialSavedHost?.pcId
       ? "needs_pin"
       : initialUrlPin
         ? "pairing"
-        : initialAuth
+        : initialAuth || initialSavedHost
           ? "checking"
           : "needs_pin",
   );
@@ -260,10 +374,14 @@ export function useDeckSocket() {
   const [revision, setRevision] = useState<number>(initialConfig?.revision ?? 0);
   const [lastEvent, setLastEvent] = useState<string>(
     nativeShell && !initialHost
-      ? "Enter host IP and 6-digit PIN to pair"
+      ? initialSavedHost?.pcId
+        ? `Searching for ${initialSavedHost.pcName} on your Wi-Fi…`
+        : discoverySupported
+          ? "Scanning for nearby PocketDeck PCs…"
+          : "Select a PC or enter host address to pair"
       : initialUrlPin
         ? "Pairing with host..."
-        : initialAuth
+        : initialAuth || initialSavedHost
           ? "Authenticating..."
           : "Enter 6-digit PIN to pair",
   );
@@ -285,6 +403,10 @@ export function useDeckSocket() {
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
 
   const hostRef = useRef<string | null>(initialHost);
+  const savedHostRef = useRef<SavedHostRecord | null>(initialSavedHost);
+  const selectedDesktopRef = useRef<DiscoveredDesktop | null>(null);
+  const activeScanRef = useRef<Promise<DiscoveredDesktop[]> | null>(null);
+  const usedManualIpRef = useRef<boolean>(false);
   const lastPingSentAtRef = useRef<number | null>(null);
   const authRef = useRef<StoredDeviceAuth | null>(initialAuth);
   const pendingPinRef = useRef<{ pin: string; deviceName: string } | null>(
@@ -372,6 +494,77 @@ export function useDeckSocket() {
     sendEnvelope("PING", { timestamp: Date.now() });
   }, [sendEnvelope]);
 
+  const selectDesktop = useCallback((desktop: DiscoveredDesktop | null) => {
+    selectedDesktopRef.current = desktop;
+    setSelectedDesktop(desktop);
+    if (desktop) {
+      usedManualIpRef.current = false;
+      const endpoint = `${desktop.ip}:${desktop.port}`;
+      hostRef.current = endpoint;
+      setHostAddress(endpoint);
+      setPairingError(null);
+    }
+  }, []);
+
+  const scanDesktops = useCallback((): Promise<DiscoveredDesktop[]> => {
+    if (!canDiscoverDesktops()) {
+      return Promise.resolve([]);
+    }
+    if (activeScanRef.current) {
+      return activeScanRef.current;
+    }
+    const win = window as AndroidDiscoveryBridgeWindow;
+    setIsScanningDesktops(true);
+
+    const promise = new Promise<DiscoveredDesktop[]>((resolve) => {
+      let settled = false;
+      const finish = (rawList: unknown) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        delete win.__pocketdeckDiscoveryResult;
+        const parsed = Array.isArray(rawList)
+          ? rawList
+              .map(normalizeDiscoveredDesktop)
+              .filter((d): d is DiscoveredDesktop => d !== null)
+          : [];
+        if (!unmountedRef.current) {
+          setDiscoveredDesktops(parsed);
+          setIsScanningDesktops(false);
+          if (parsed.length > 0 && !selectedDesktopRef.current) {
+            const matchedSaved = savedHostRef.current?.pcId
+              ? parsed.find((d) => d.pcId === savedHostRef.current?.pcId)
+              : null;
+            const pick = matchedSaved ?? (parsed.length === 1 ? parsed[0] : null);
+            if (pick) {
+              selectedDesktopRef.current = pick;
+              setSelectedDesktop(pick);
+            }
+          }
+        }
+        activeScanRef.current = null;
+        resolve(parsed);
+      };
+
+      const timeoutId = window.setTimeout(() => {
+        finish([]);
+      }, DISCOVERY_TIMEOUT_MS);
+
+      win.__pocketdeckDiscoveryResult = (list) => {
+        finish(list);
+      };
+
+      try {
+        win.PocketDeckAndroid!.discoverDesktops!();
+      } catch {
+        finish([]);
+      }
+    });
+
+    activeScanRef.current = promise;
+    return promise;
+  }, []);
+
   const sendPairHandshake = useCallback(() => {
     if (pendingPinRef.current) {
       setPairingState("pairing");
@@ -383,12 +576,16 @@ export function useDeckSocket() {
       return sendEnvelope("PAIR_REQUEST", payload);
     }
 
-    if (authRef.current) {
+    const token =
+      authRef.current?.device_token ?? savedHostRef.current?.pairingToken;
+    if (token) {
       setPairingState("checking");
       setPairingError(null);
       const payload: PairRequestPayload = {
-        device_token: authRef.current.device_token,
-        device_id: authRef.current.device_id,
+        device_token: token,
+        ...(authRef.current?.device_id
+          ? { device_id: authRef.current.device_id }
+          : {}),
       };
       return sendEnvelope("PAIR_REQUEST", payload);
     }
@@ -409,9 +606,12 @@ export function useDeckSocket() {
     pairedOnSocketRef.current = false;
     pendingPinRef.current = null;
     authRef.current = null;
+    savedHostRef.current = null;
     configRef.current = null;
     revisionRef.current = 0;
     clearStoredAuth();
+    clearSavedHost();
+    setSavedHost(null);
     setConfig(null);
     setRevision(0);
     setHostMicMuted(null);
@@ -444,9 +644,45 @@ export function useDeckSocket() {
 
     const wsUrl = resolveWebSocketUrl(hostRef.current);
     if (!wsUrl) {
+      if (nativeShell && canDiscoverDesktops()) {
+        setConnectionState("disconnected");
+        if (savedHostRef.current?.pcId) {
+          setLastEvent(
+            `Searching for ${savedHostRef.current.pcName} on your Wi-Fi…`,
+          );
+          void scanDesktops().then((found) => {
+            if (unmountedRef.current || !savedHostRef.current?.pcId) return;
+            const match = found.find(
+              (d) => d.pcId === savedHostRef.current?.pcId,
+            );
+            if (match) {
+              const endpoint = `${match.ip}:${match.port}`;
+              selectedDesktopRef.current = match;
+              setSelectedDesktop(match);
+              hostRef.current = endpoint;
+              setHostAddress(endpoint);
+              clearStoredHost();
+              attemptRef.current = 0;
+              connect();
+            } else {
+              const delay = Math.min(1000 * 2 ** attemptRef.current, 10000);
+              attemptRef.current += 1;
+              clearReconnectTimer();
+              reconnectTimerRef.current = window.setTimeout(() => {
+                connect();
+              }, delay);
+            }
+          });
+        } else {
+          setPairingState("needs_pin");
+          setLastEvent("Scanning for nearby PocketDeck PCs…");
+          void scanDesktops();
+        }
+        return;
+      }
       setConnectionState("disconnected");
       setPairingState("needs_pin");
-      setLastEvent("Enter host IP and 6-digit PIN to pair");
+      setLastEvent("Select a nearby PC or use Advanced → Manual IP");
       return;
     }
 
@@ -492,6 +728,34 @@ export function useDeckSocket() {
                 };
                 authRef.current = stored;
                 persistStoredAuth(stored);
+              }
+              const nextToken =
+                res.device_token ||
+                authRef.current?.device_token ||
+                savedHostRef.current?.pairingToken ||
+                "";
+              const nextPcId =
+                res.pc_id ||
+                selectedDesktopRef.current?.pcId ||
+                savedHostRef.current?.pcId ||
+                "";
+              const nextPcName =
+                res.pc_name ||
+                selectedDesktopRef.current?.pcName ||
+                savedHostRef.current?.pcName ||
+                "PocketDeck PC";
+              if (nextToken) {
+                const nextSaved: SavedHostRecord = {
+                  pcId: nextPcId,
+                  pcName: nextPcName,
+                  pairingToken: nextToken,
+                };
+                savedHostRef.current = nextSaved;
+                setSavedHost(nextSaved);
+                persistSavedHost(nextSaved);
+                if (nextPcId && !usedManualIpRef.current) {
+                  clearStoredHost();
+                }
               }
               setPairedDeviceName(
                 authRef.current?.device_name ?? res.device_name ?? "Paired",
@@ -710,6 +974,40 @@ export function useDeckSocket() {
         setPairingError(closeDetail);
       }
 
+      if (
+        nativeShell &&
+        canDiscoverDesktops() &&
+        savedHostRef.current?.pcId &&
+        !usedManualIpRef.current
+      ) {
+        const targetPcId = savedHostRef.current.pcId;
+        const targetName = savedHostRef.current.pcName;
+        setLastEvent(`Looking for ${targetName} on your Wi-Fi…`);
+        void scanDesktops().then((found) => {
+          if (unmountedRef.current || socketRef.current) return;
+          const match = found.find((d) => d.pcId === targetPcId);
+          if (match) {
+            const nextEndpoint = `${match.ip}:${match.port}`;
+            selectedDesktopRef.current = match;
+            setSelectedDesktop(match);
+            hostRef.current = nextEndpoint;
+            setHostAddress(nextEndpoint);
+            clearStoredHost();
+            attemptRef.current = 0;
+            setLastEvent(`Found ${match.pcName} · reconnecting…`);
+            connect();
+            return;
+          }
+          const delay = Math.min(1000 * 2 ** attemptRef.current, 10000);
+          attemptRef.current += 1;
+          clearReconnectTimer();
+          reconnectTimerRef.current = window.setTimeout(() => {
+            connect();
+          }, delay);
+        });
+        return;
+      }
+
       const delay = Math.min(500 * 2 ** attemptRef.current, 10000);
       attemptRef.current += 1;
       clearReconnectTimer();
@@ -722,7 +1020,9 @@ export function useDeckSocket() {
     clearSyncWatchdog,
     closeSocketSilently,
     commitLocalConfig,
+    nativeShell,
     resetAuthToNeedsPin,
+    scanDesktops,
     sendPairHandshake,
     sendSyncCheck,
   ]);
@@ -833,16 +1133,30 @@ export function useDeckSocket() {
       let nextHost = hostRef.current;
 
       if (nativeShell) {
-        const parsedHost = parseHostInput(rawHost ?? hostRef.current ?? "");
-        if (!parsedHost) {
+        const manualProvided = Boolean(rawHost && rawHost.trim().length > 0);
+        if (manualProvided) {
+          const parsedHost = parseHostInput(rawHost ?? "");
+          if (!parsedHost) {
+            setPairingError(
+              "Enter your Windows host IP or .local address (e.g. 192.168.1.50:9420).",
+            );
+            return false;
+          }
+          nextHost = parsedHost.host;
+          usedManualIpRef.current = true;
+          if (!cleanPin && parsedHost.pin) {
+            cleanPin = parsedHost.pin;
+          }
+        } else if (selectedDesktopRef.current) {
+          nextHost = `${selectedDesktopRef.current.ip}:${selectedDesktopRef.current.port}`;
+          usedManualIpRef.current = false;
+        } else {
           setPairingError(
-            "Enter your Windows host IP or .local address (e.g. 192.168.1.50:9420).",
+            canDiscoverDesktops()
+              ? "Select a nearby PC from the list, or open Advanced → Manual IP."
+              : "Enter your Windows host IP or .local address (e.g. 192.168.1.50:9420).",
           );
           return false;
-        }
-        nextHost = parsedHost.host;
-        if (!cleanPin && parsedHost.pin) {
-          cleanPin = parsedHost.pin;
         }
       }
 
@@ -854,7 +1168,11 @@ export function useDeckSocket() {
       if (nativeShell && nextHost) {
         const hostChanged = hostRef.current !== nextHost;
         hostRef.current = nextHost;
-        persistStoredHost(nextHost);
+        if (usedManualIpRef.current) {
+          persistStoredHost(nextHost);
+        } else {
+          clearStoredHost();
+        }
         setHostAddress(nextHost);
         if (hostChanged && socketRef.current) {
           closeSocketSilently(socketRef.current);
@@ -889,14 +1207,22 @@ export function useDeckSocket() {
     pairedOnSocketRef.current = false;
     pendingPinRef.current = null;
     serverPairingErrorRef.current = null;
+    usedManualIpRef.current = false;
+    selectedDesktopRef.current = null;
+    setSelectedDesktop(null);
     clearReconnectTimer();
     clearSyncWatchdog();
     closeSocketSilently(socketRef.current);
     setConnectionState("disconnected");
     setPairingState("needs_pin");
     setPairingError(null);
-    setLastEvent("Enter host IP and 6-digit PIN to pair");
-  }, [clearReconnectTimer, clearSyncWatchdog, closeSocketSilently]);
+    if (canDiscoverDesktops()) {
+      setLastEvent("Scanning for nearby PocketDeck PCs…");
+      void scanDesktops();
+    } else {
+      setLastEvent("Select a nearby PC or use Advanced → Manual IP");
+    }
+  }, [clearReconnectTimer, clearSyncWatchdog, closeSocketSilently, scanDesktops]);
 
   const triggerAction = useCallback(
     (buttonId: string, actionId: string) => {
@@ -1059,7 +1385,14 @@ export function useDeckSocket() {
 
   return {
     isNativeShell: nativeShell,
+    discoverySupported,
     hostAddress,
+    savedHost,
+    discoveredDesktops,
+    isScanningDesktops,
+    selectedDesktop,
+    scanDesktops,
+    selectDesktop,
     connectionState,
     pairingState,
     pairingError,

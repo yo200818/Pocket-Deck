@@ -199,6 +199,10 @@ pub struct PairResultPayload {
     pub device_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pc_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pc_name: Option<String>,
     pub code: Option<String>,
     pub message: String,
 }
@@ -445,6 +449,8 @@ mod tests {
                 device_id: Some("dev-1".to_string()),
                 device_token: Some("tok-1".to_string()),
                 device_name: Some("iPhone 15".to_string()),
+                pc_id: Some("pc-1".to_string()),
+                pc_name: Some("Studio PC".to_string()),
                 code: None,
                 message: "Paired".to_string(),
             },

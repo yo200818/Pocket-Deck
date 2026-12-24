@@ -27,6 +27,7 @@ use crate::config::{
     ConfigPatchPayload, ConfigStore, DeckConfig, SystemControlKind,
 };
 use crate::audio_mixer;
+use crate::discovery::{run_discovery_loop, HostIdentity};
 use crate::mdns::MdnsAdvertiser;
 use crate::obs::ObsClient;
 use crate::pairing::{
@@ -90,6 +91,7 @@ pub struct ServerRuntime {
     status: RwLock<ServerLifecycleStatus>,
     error: RwLock<Option<String>>,
     lan_ip: RwLock<String>,
+    host_identity: HostIdentity,
     active_clients: AtomicUsize,
     config_store: Arc<ConfigStore>,
     device_store: Arc<PairedDeviceStore>,
@@ -112,6 +114,8 @@ pub struct ServerRuntime {
     config_changed_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
     server_stopped_tx: watch::Sender<bool>,
+    discovery_stopped_tx: watch::Sender<bool>,
+    discovery_active: AtomicBool,
     server_active: AtomicBool,
     mdns_advertiser: Mutex<Option<MdnsAdvertiser>>,
     app_handle: RwLock<Option<AppHandle>>,
@@ -135,9 +139,11 @@ impl ServerRuntime {
         obs_client: Arc<ObsClient>,
         theme_cache: Arc<AppThemeCache>,
         settings_store: Arc<StudioSettingsStore>,
+        host_identity: HostIdentity,
     ) -> Result<Arc<Self>, String> {
         let (shutdown_tx, _) = watch::channel(false);
         let (server_stopped_tx, _) = watch::channel(true);
+        let (discovery_stopped_tx, _) = watch::channel(true);
         let (broadcast_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (revoked_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let pin_manager = PairingPinManager::new()?;
@@ -146,6 +152,7 @@ impl ServerRuntime {
             status: RwLock::new(ServerLifecycleStatus::Starting),
             error: RwLock::new(None),
             lan_ip: RwLock::new(detect_lan_ipv4()),
+            host_identity,
             active_clients: AtomicUsize::new(0),
             config_store,
             device_store,
@@ -168,6 +175,8 @@ impl ServerRuntime {
             config_changed_notify: Arc::new(Notify::new()),
             shutdown_tx,
             server_stopped_tx,
+            discovery_stopped_tx,
+            discovery_active: AtomicBool::new(false),
             server_active: AtomicBool::new(false),
             mdns_advertiser: Mutex::new(None),
             app_handle: RwLock::new(None),
@@ -526,6 +535,18 @@ impl ServerRuntime {
                     eprintln!("PocketDeck mDNS advertisement unavailable: {err}");
                 }
             }
+
+            let disc_identity = self.host_identity.clone();
+            let disc_lan_ip = self.lan_ip.read().await.clone();
+            let disc_shutdown = self.shutdown_tx.subscribe();
+            let disc_rt = Arc::clone(self);
+            disc_rt.discovery_active.store(true, Ordering::Release);
+            let _ = disc_rt.discovery_stopped_tx.send(false);
+            tokio::spawn(async move {
+                run_discovery_loop(disc_identity, SERVER_PORT, disc_lan_ip, disc_shutdown).await;
+                disc_rt.discovery_active.store(false, Ordering::Release);
+                let _ = disc_rt.discovery_stopped_tx.send(true);
+            });
         }
 
         *self.status.write().await = ServerLifecycleStatus::Running;
@@ -579,6 +600,15 @@ impl ServerRuntime {
             let _ = tokio::time::timeout(
                 timeout,
                 stopped_rx.wait_for(|stopped| *stopped),
+            )
+            .await;
+        }
+
+        if self.discovery_active.load(Ordering::Acquire) {
+            let mut disc_stopped_rx = self.discovery_stopped_tx.subscribe();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                disc_stopped_rx.wait_for(|stopped| *stopped),
             )
             .await;
         }
@@ -1456,6 +1486,8 @@ async fn handle_pair_request(
             device_id: None,
             device_token: None,
             device_name: None,
+            pc_id: None,
+            pc_name: None,
             code: Some("invalid_payload".to_string()),
             message: "Invalid PAIR_REQUEST payload".to_string(),
         });
@@ -1482,6 +1514,8 @@ async fn handle_pair_request(
                             device_id: Some(info.device_id),
                             device_token: Some(raw_token),
                             device_name: Some(info.device_name),
+                            pc_id: Some(runtime.host_identity.pc_id.clone()),
+                            pc_name: Some(runtime.host_identity.pc_name.clone()),
                             code: None,
                             message: "Device paired successfully".to_string(),
                         })
@@ -1491,6 +1525,8 @@ async fn handle_pair_request(
                         device_id: None,
                         device_token: None,
                         device_name: None,
+                        pc_id: None,
+                        pc_name: None,
                         code: Some("pairing_store_error".to_string()),
                         message: err,
                     }),
@@ -1501,6 +1537,8 @@ async fn handle_pair_request(
                 device_id: None,
                 device_token: None,
                 device_name: None,
+                pc_id: None,
+                pc_name: None,
                 code: Some("invalid_pin".to_string()),
                 message: "Invalid 6-digit pairing PIN".to_string(),
             }),
@@ -1509,6 +1547,8 @@ async fn handle_pair_request(
                 device_id: None,
                 device_token: None,
                 device_name: None,
+                pc_id: None,
+                pc_name: None,
                 code: Some("rate_limited".to_string()),
                 message: format!("Too many failed PIN attempts. Try again in {retry_after_secs}s."),
             }),
@@ -1531,6 +1571,8 @@ async fn handle_pair_request(
                             device_id: None,
                             device_token: None,
                             device_name: None,
+                            pc_id: None,
+                            pc_name: None,
                             code: Some("invalid_token".to_string()),
                             message: "Device token does not match device_id".to_string(),
                         });
@@ -1547,6 +1589,8 @@ async fn handle_pair_request(
                     device_id: Some(info.device_id),
                     device_token: None,
                     device_name: Some(info.device_name),
+                    pc_id: Some(runtime.host_identity.pc_id.clone()),
+                    pc_name: Some(runtime.host_identity.pc_name.clone()),
                     code: None,
                     message: "Authenticated paired device".to_string(),
                 })
@@ -1558,6 +1602,8 @@ async fn handle_pair_request(
                     device_id: None,
                     device_token: None,
                     device_name: None,
+                    pc_id: None,
+                    pc_name: None,
                     code: Some("invalid_token".to_string()),
                     message: "Device token is invalid or has been revoked".to_string(),
                 })
@@ -1567,6 +1613,8 @@ async fn handle_pair_request(
                 device_id: None,
                 device_token: None,
                 device_name: None,
+                pc_id: None,
+                pc_name: None,
                 code: Some("pairing_store_error".to_string()),
                 message: err,
             }),
@@ -1578,6 +1626,8 @@ async fn handle_pair_request(
         device_id: None,
         device_token: None,
         device_name: None,
+        pc_id: None,
+        pc_name: None,
         code: Some("invalid_payload".to_string()),
         message: "PAIR_REQUEST requires either pin or device_token".to_string(),
     })
@@ -2007,9 +2057,19 @@ mod tests {
         let settings_store = Arc::new(StudioSettingsStore::load_or_init(
             base.join(format!("{name}-settings-{id}.json")),
         ));
-        let runtime =
-            ServerRuntime::new(store, device_store, obs_client, theme_cache, settings_store)
-                .expect("runtime");
+        let host_identity = HostIdentity {
+            pc_id: Uuid::new_v4().to_string(),
+            pc_name: "Test-PC".to_string(),
+        };
+        let runtime = ServerRuntime::new(
+            store,
+            device_store,
+            obs_client,
+            theme_cache,
+            settings_store,
+            host_identity,
+        )
+        .expect("runtime");
         (runtime, config_path, devices_path, obs_path)
     }
 

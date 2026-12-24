@@ -256,11 +256,22 @@ export interface PairRequestPayload {
   device_name?: string;
 }
 
+export interface DiscoveredDesktop {
+  service?: string;
+  pcId: string;
+  pcName: string;
+  ip: string;
+  port: number;
+  version: string;
+}
+
 export interface PairResultPayload {
   paired: boolean;
   device_id?: string | null;
   device_token?: string | null;
   device_name?: string | null;
+  pc_id?: string | null;
+  pc_name?: string | null;
   code?: string | null;
   message: string;
 }

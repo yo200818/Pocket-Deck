@@ -1,6 +1,6 @@
 [package]
 name = "pocketdeck-desktop"
-version = "1.2.5"
+version = "1.2.6"
 description = "PocketDeck desktop host"
 edition = "2021"
 
