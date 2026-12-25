@@ -6,6 +6,8 @@ import {
   type AudioMixerStatePayload,
   type MediaControlCommand,
 } from "@pocketdeck/protocol";
+import { AndroidIcon } from "./AndroidMotion";
+import { AndroidSheet, AndroidSheetHost } from "./AndroidShell";
 
 const SLIDER_THROTTLE_MS = 40;
 const SLIDER_RELEASE_LOCK_MS = 600;
@@ -176,6 +178,265 @@ export function AudioMixerDrawer({
       : pickerFlow === "capture"
         ? inputDevices
         : [];
+
+  if (typeof window !== "undefined" && window.PocketDeckAndroid) {
+    const controlsDisabled = !connected || !mixer;
+    const renderChannel = (target: "output" | "mic") => {
+      const isMic = target === "mic";
+      const key = isMic ? "master-mic" : "master-out";
+      const localVal = localPct[key];
+      const muted = Boolean(isMic ? mixer?.micMuted : mixer?.masterMuted);
+      const sendVol = (vol: number) => onMasterChange(target, vol, undefined, true);
+      const title = isMic ? "Microphone" : "Master output";
+      const activeDev = isMic ? activeInput : activeOutput;
+      const devList = isMic ? inputDevices : outputDevices;
+
+      return (
+        <div className="pd-channel">
+          <button
+            type="button"
+            className="pd-device"
+            aria-haspopup="dialog"
+            aria-label={`${isMic ? "Input device" : "Output device"}${activeDev ? `, ${activeDev.name}` : ""}`}
+            disabled={controlsDisabled || devList.length === 0}
+            onClick={() => {
+              onHaptic(8);
+              setPickerFlow(isMic ? "capture" : "render");
+            }}
+          >
+            <span className="pd-copy">
+              <strong>{title}</strong>
+              <small key={activeDev?.id}>
+                {activeDev?.name ||
+                  (connected
+                    ? isMic
+                      ? "Default recording"
+                      : "Default playback"
+                    : "Offline")}
+              </small>
+            </span>
+            <AndroidIcon name="right" size={19} />
+          </button>
+
+          <MixerStripRow
+            studio
+            sliderKey={key}
+            label={title}
+            icon={isMic ? "mic" : "volume"}
+            volume={
+              localVal === undefined
+                ? (isMic ? mixer?.micVolume : mixer?.masterVolume) ?? 0
+                : localVal / 100
+            }
+            muted={muted}
+            disabled={controlsDisabled}
+            onDragStart={beginDrag}
+            onDragChange={(k, pct) => {
+              setLocalPct((prev) => ({ ...prev, [k]: pct }));
+              scheduleThrottled(k, () => sendVol(pct / 100));
+            }}
+            onDragEnd={(k, pct) => endDrag(k, pct, sendVol)}
+            onMuteToggle={() => {
+              onHaptic(9);
+              onMasterChange(target, undefined, !muted);
+            }}
+          />
+        </div>
+      );
+    };
+
+    return (
+      <main className="pd-mixer" aria-label="Sound mixer">
+        <div className="pd-mixscroll">
+          <div className="pd-mixbody">
+            {mixerError && (
+              <div className="pd-alert" role="alert">
+                <span>{mixerError}</span>
+                <button
+                  aria-label="Dismiss audio error"
+                  type="button"
+                  className="pd-icon"
+                  onClick={onClearError}
+                >
+                  <AndroidIcon name="close" />
+                </button>
+              </div>
+            )}
+
+            <section className="pd-io" aria-label="Audio devices">
+              {renderChannel("output")}
+              {renderChannel("mic")}
+            </section>
+
+            <section className="pd-sessions">
+              <div className="pd-line">
+                <h2>App volumes</h2>
+                <small>
+                  {connected
+                    ? mixer
+                      ? `${mixer.sessions.length} active`
+                      : "Syncing…"
+                    : "Offline"}
+                </small>
+              </div>
+
+              {!mixer || mixer.sessions.length === 0 ? (
+                <div className="pd-noaudio" role="status">
+                  <AndroidIcon name="mixer" size={26} />
+                  <span>
+                    {connected
+                      ? mixer
+                        ? "No active apps"
+                        : "Getting audio levels…"
+                      : "Reconnect to your PC to control audio."}
+                  </span>
+                  {connected && mixer && (
+                    <small>
+                      Apps appear here when they play audio on your PC.
+                    </small>
+                  )}
+                </div>
+              ) : (
+                mixer.sessions.map((sess) => {
+                  const localVal = localPct[sess.id];
+                  const sendVol = (vol: number) =>
+                    onAppVolume(sess.id, sess.pid, vol, true);
+                  return (
+                    <div key={sess.id} className="pd-channel pd-session">
+                      <div className="pd-session-label">
+                        <DeckIcon name={appIconForSession(sess.exeName)} size={19} />
+                        <strong title={sess.exeName}>{sess.name}</strong>
+                      </div>
+                      <MixerStripRow
+                        studio
+                        sliderKey={sess.id}
+                        label={sess.name}
+                        icon="volume"
+                        volume={localVal === undefined ? sess.volume : localVal / 100}
+                        muted={sess.muted}
+                        disabled={controlsDisabled}
+                        onDragStart={beginDrag}
+                        onDragChange={(k, pct) => {
+                          setLocalPct((prev) => ({ ...prev, [k]: pct }));
+                          scheduleThrottled(k, () => sendVol(pct / 100));
+                        }}
+                        onDragEnd={(k, pct) => endDrag(k, pct, sendVol)}
+                        onMuteToggle={() => {
+                          onHaptic(9);
+                          onAppMute(sess.id, sess.pid, !sess.muted);
+                        }}
+                      />
+                    </div>
+                  );
+                })
+              )}
+            </section>
+          </div>
+        </div>
+
+        <section aria-label="Media" className="pd-media">
+          <div className="pd-transport">
+            <div className="pd-media-art">
+              <AndroidIcon name="music" size={21} />
+            </div>
+            <div
+              className="pd-copy"
+              key={JSON.stringify([media?.title, media?.artist])}
+            >
+              <strong>{media?.title || "Nothing playing"}</strong>
+              <small>
+                {media?.artist ||
+                  media?.appName ||
+                  (connected ? "No active media session" : "PC disconnected")}
+              </small>
+            </div>
+            {(["prev", "play_pause", "next"] as const).map((cmd) => (
+              <button
+                key={cmd}
+                type="button"
+                className="pd-icon"
+                data-command={cmd}
+                data-main={cmd === "play_pause"}
+                disabled={!connected}
+                aria-label={
+                  cmd === "prev"
+                    ? "Previous track"
+                    : cmd === "next"
+                      ? "Next track"
+                      : media?.isPlaying
+                        ? "Pause media"
+                        : "Play media"
+                }
+                onClick={() => {
+                  onHaptic(8);
+                  onMediaControl(cmd);
+                }}
+              >
+                {cmd === "play_pause" ? (
+                  <span
+                    className="pd-play-shape"
+                    data-playing={Boolean(media?.isPlaying)}
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <DeckIcon name={cmd} size={21} />
+                )}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <AndroidSheetHost>
+          {pickerFlow && (
+            <AndroidSheet
+              title={pickerFlow === "render" ? "Output device" : "Input device"}
+              close={() => setPickerFlow(null)}
+            >
+              <div
+                className="pd-picker"
+                role="group"
+                aria-label="Available devices"
+              >
+                {pickerDevices.length === 0 ? (
+                  <p>No devices available.</p>
+                ) : (
+                  pickerDevices.map((dev) => (
+                    <button
+                      key={dev.id}
+                      className="pd-menu-row"
+                      aria-pressed={dev.isDefault}
+                      type="button"
+                      disabled={!connected}
+                      onClick={() => {
+                        onHaptic(10);
+                        if (!dev.isDefault) {
+                          onSelectDevice(dev.id, pickerFlow);
+                        }
+                        setPickerFlow(null);
+                      }}
+                    >
+                      <AndroidIcon
+                        name={pickerFlow === "render" ? "speaker" : "mic"}
+                      />
+                      <span>{dev.name}</span>
+                      {dev.isDefault && <AndroidIcon name="check" size={21} />}
+                    </button>
+                  ))
+                )}
+              </div>
+              <button
+                type="button"
+                className="pd-done"
+                onClick={() => setPickerFlow(null)}
+              >
+                Done
+              </button>
+            </AndroidSheet>
+          )}
+        </AndroidSheetHost>
+      </main>
+    );
+  }
 
   return (
     <section className="mixer-page" aria-label="Windows Audio Mixer">
@@ -468,6 +729,7 @@ export function AudioMixerDrawer({
 }
 
 function MixerStripRow({
+  studio = false,
   sliderKey,
   label,
   subtitle,
@@ -481,6 +743,7 @@ function MixerStripRow({
   onDragEnd,
   onMuteToggle,
 }: {
+  studio?: boolean;
   sliderKey: string;
   label: string;
   subtitle?: string;
@@ -506,6 +769,79 @@ function MixerStripRow({
     activeRef.current = false;
     onDragEnd(sliderKey, fallbackVal ?? currentPctRef.current);
   };
+
+  const rangeEl = (
+    <input
+      type="range"
+      className={studio ? "pd-range" : "mixer-slider"}
+      aria-valuetext={`${pct}%`}
+      min={0}
+      max={100}
+      step={1}
+      value={pct}
+      disabled={disabled}
+      aria-label={`${label} volume`}
+      onPointerDown={() => {
+        activeRef.current = true;
+        onDragStart(sliderKey);
+      }}
+      onTouchStart={() => {
+        activeRef.current = true;
+        onDragStart(sliderKey);
+      }}
+      onChange={(e) => {
+        const val = Number(e.target.value);
+        currentPctRef.current = val;
+        if (activeRef.current) {
+          onDragChange(sliderKey, val);
+        } else {
+          // Keyboard/accessibility or post-release synthetic change: send and lock cleanly.
+          onDragEnd(sliderKey, val);
+        }
+      }}
+      onPointerUp={(e) => handleRelease(Number(e.currentTarget.value))}
+      onPointerCancel={() => handleRelease()}
+      onTouchEnd={(e) => handleRelease(Number(e.currentTarget.value))}
+      onTouchCancel={() => handleRelease()}
+      onKeyUp={(e) => handleRelease(Number(e.currentTarget.value))}
+      onBlur={() => handleRelease()}
+    />
+  );
+
+  if (studio) {
+    return (
+      <div
+        className="pd-fader"
+        data-muted={muted}
+        style={{ "--pct": `${pct}%` } as CSSProperties}
+      >
+        <button
+          className="pd-icon"
+          type="button"
+          disabled={disabled}
+          aria-pressed={muted}
+          aria-label={`${muted ? "Unmute " : "Mute "}${label}`}
+          onClick={onMuteToggle}
+        >
+          <AndroidIcon
+            key={muted ? "off" : "on"}
+            name={
+              icon === "mic"
+                ? muted
+                  ? "micOff"
+                  : "mic"
+                : muted
+                  ? "quiet"
+                  : "speaker"
+            }
+            size={21}
+          />
+        </button>
+        {rangeEl}
+        <span className="pd-percent">{pct}%</span>
+      </div>
+    );
+  }
 
   return (
     <div className={`mixer-strip${muted ? " is-muted" : ""}`}>
@@ -536,40 +872,7 @@ function MixerStripRow({
         <div className="mixer-slider-track" aria-hidden="true">
           <div className="mixer-slider-fill" />
         </div>
-        <input
-          type="range"
-          className="mixer-slider"
-          min={0}
-          max={100}
-          step={1}
-          value={pct}
-          disabled={disabled}
-          aria-label={`${label} volume`}
-          onPointerDown={() => {
-            activeRef.current = true;
-            onDragStart(sliderKey);
-          }}
-          onTouchStart={() => {
-            activeRef.current = true;
-            onDragStart(sliderKey);
-          }}
-          onChange={(e) => {
-            const val = Number(e.target.value);
-            currentPctRef.current = val;
-            if (activeRef.current) {
-              onDragChange(sliderKey, val);
-            } else {
-              // Keyboard/accessibility or post-release synthetic change: send and lock cleanly.
-              onDragEnd(sliderKey, val);
-            }
-          }}
-          onPointerUp={(e) => handleRelease(Number(e.currentTarget.value))}
-          onPointerCancel={() => handleRelease()}
-          onTouchEnd={(e) => handleRelease(Number(e.currentTarget.value))}
-          onTouchCancel={() => handleRelease()}
-          onKeyUp={(e) => handleRelease(Number(e.currentTarget.value))}
-          onBlur={() => handleRelease()}
-        />
+        {rangeEl}
       </div>
     </div>
   );

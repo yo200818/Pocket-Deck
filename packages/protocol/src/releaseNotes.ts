@@ -15,6 +15,36 @@ export const LAST_SEEN_VERSION_STORAGE_KEY = "pocketdeck_last_seen_version";
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.3.0",
+    date: "Dec 2026",
+    highlights: [
+      {
+        tag: "New",
+        text: "Complete PocketDeck Studio redesign with Light and Dark themes, keeping the graphite deck surface consistent across both themes, plus a live Phone preview of your last saved deck.",
+      },
+      {
+        tag: "New",
+        text: "Complete Android client redesign with crisp white raised keycaps and recessed slots in Light mode, graphite keys in Dark mode, bottom navigation, landscape rail, and shared native bottom sheets.",
+      },
+      {
+        tag: "New",
+        text: "Tactile motion across both apps: action-specific key press feedback, directional page and folder transitions, smooth mixer entry, play/pause shape morph, circular theme reveal, and full reduced-motion support.",
+      },
+      {
+        tag: "Improved",
+        text: "Fullscreen deck navigation keeps Mixer one tap away in portrait and landscape, with Back returning from sheets first and then back to the same fullscreen deck page.",
+      },
+      {
+        tag: "Improved",
+        text: "Scrollable release history in What's New with versioned New, Fixed, and Improved badges alongside the update progress banner.",
+      },
+      {
+        tag: "Fixed",
+        text: "Installed Apps dropdown alignment, chevron rotation, and smooth open/close transitions plus refined icon tone detection across light and dark keycaps.",
+      },
+    ],
+  },
+  {
     version: "1.2.6",
     date: "Dec 2026",
     highlights: [
@@ -32,7 +62,71 @@ export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
       },
       {
         tag: "Improved",
-        text: "What's New now focuses solely on the current installed version so release notes stay quick and easy to scan.",
+        text: "What's New highlights the latest installed version with quick scanning.",
+      },
+    ],
+  },
+  {
+    version: "1.2.5",
+    date: "Dec 2026",
+    highlights: [
+      {
+        tag: "Fixed",
+        text: "The Installed Apps menu fits cleanly inside the editor panel with smooth scrolling, neat padding, and shortened app IDs.",
+      },
+      {
+        tag: "Improved",
+        text: "Bundled Inter font across Desktop Studio and mobile/web so typography stays sharp offline.",
+      },
+      {
+        tag: "New",
+        text: "Subtle skeleton shimmer loaders and inline spinners while scanning apps, checking for updates, or syncing live stats and audio.",
+      },
+    ],
+  },
+  {
+    version: "1.2.4",
+    date: "Dec 2026",
+    highlights: [
+      {
+        tag: "New",
+        text: "Generated app pages include 15-button layouts covering focus, shortcuts, navigation, media, and window controls.",
+      },
+      {
+        tag: "New",
+        text: "Launch buttons include a searchable Installed Apps picker supporting Microsoft Store apps.",
+      },
+      {
+        tag: "Fixed",
+        text: "Drag-to-rearrange swaps buttons smoothly and syncs immediately to connected phones.",
+      },
+    ],
+  },
+  {
+    version: "1.2.3",
+    date: "Dec 2026",
+    highlights: [
+      {
+        tag: "New",
+        text: "Pause / Resume Auto-Switch lets you stay on Home while working in an app.",
+      },
+      {
+        tag: "Improved",
+        text: "Refined default app templates with reliable shortcuts and safer window focusing.",
+      },
+    ],
+  },
+  {
+    version: "1.2.2",
+    date: "Dec 2026",
+    highlights: [
+      {
+        tag: "New",
+        text: "Switch default Windows speaker and microphone devices directly from the mobile Sound Mixer.",
+      },
+      {
+        tag: "Improved",
+        text: "Volume sliders respond faster with smoother, coalesced updates.",
       },
     ],
   },

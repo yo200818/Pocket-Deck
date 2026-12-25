@@ -28,6 +28,11 @@ import {
   type SystemTelemetryPayload,
 } from "@pocketdeck/protocol";
 import { AudioMixerDrawer } from "./components/AudioMixerDrawer";
+import {
+  AndroidSheet,
+  AndroidSheetHost,
+  AndroidShell,
+} from "./components/AndroidShell";
 import { SystemMonitorTile } from "./components/SystemMonitorTile";
 import { WhatsNewModal } from "./components/WhatsNewModal";
 
@@ -750,9 +755,15 @@ const DeckTile = memo(function DeckTile({
   }, [effectiveIcon]);
 
   const rawManualColor = activeToggleItem?.color || button.color;
-  const effectiveColor = !isAutoOrNeutralColor(rawManualColor)
+  const hasManualColor = !isAutoOrNeutralColor(rawManualColor);
+  const effectiveColor = hasManualColor
     ? rawManualColor!
     : (extractedColor ?? brandHint ?? rawManualColor ?? "#8e8e93");
+
+  const dataCommand =
+    action?.type === "system_control"
+      ? action.parameters.control
+      : action?.type;
 
   const cls = `key${stateClass}`;
   const keyStyle = {
@@ -786,6 +797,9 @@ const DeckTile = memo(function DeckTile({
       type="button"
       className={cls}
       style={keyStyle}
+      data-command={dataCommand}
+      data-result={visualStatus}
+      data-tint={hasManualColor ? "manual" : "auto"}
       aria-pressed={
         obsTileState !== null
           ? obsTileState !== "idle"
@@ -838,6 +852,7 @@ const DeckTile = memo(function DeckTile({
 });
 
 export function App() {
+  const deckSocket = useDeckSocket();
   const {
     isNativeShell,
     discoverySupported,
@@ -876,7 +891,7 @@ export function App() {
     clearAudioMixerError,
     sendMediaControl,
     reconnectNow,
-  } = useDeckSocket();
+  } = deckSocket;
 
   const wakeLock = useWakeLock(
     connectionState === "connected" && pairingState === "paired",
@@ -920,7 +935,7 @@ export function App() {
     const fallback =
       typeof __APP_VERSION__ === "string"
         ? normalizeVersion(__APP_VERSION__)
-        : "1.2.6";
+        : "1.3.0";
     if (isAndroidNative && window.PocketDeckAndroid?.getAppVersion) {
       try {
         return normalizeVersion(
@@ -2053,6 +2068,372 @@ export function App() {
           "--surface-tint": activeAppTheme.bgTintHex,
         } as CSSProperties)
       : {};
+
+  if (isAndroidNative) {
+    const peekAction = peekTarget?.action;
+    const renderDeckContent = () => (
+      <>
+        {showResumeAutoSwitch && matchedFgProfile && (
+          <div className="autoswitch-bar" role="status" aria-live="polite">
+            <span className="autoswitch-bar-label">
+              Auto-switch paused
+              {matchedFgProfile.name
+                ? ` (${matchedFgProfile.name})`
+                : cleanActiveAppName
+                  ? ` (${cleanActiveAppName})`
+                  : ""}
+            </span>
+            <button
+              type="button"
+              className="autoswitch-resume-btn"
+              onClick={handleResumeAutoSwitch}
+            >
+              Resume Auto-Switch
+            </button>
+          </div>
+        )}
+
+        <main
+          className="stage"
+          onTouchStart={(e: ReactTouchEvent<HTMLElement>) => {
+            const t = e.touches[0];
+            if (t) beginSwipe(t.clientX, t.clientY);
+          }}
+          onTouchEnd={(e: ReactTouchEvent<HTMLElement>) => {
+            const t = e.changedTouches[0];
+            if (t) finishSwipe(t.clientX, t.clientY);
+          }}
+          onTouchCancel={() => {
+            swipeStartRef.current = null;
+          }}
+          onPointerDown={(e: ReactPointerEvent<HTMLElement>) => {
+            if (e.pointerType === "mouse") beginSwipe(e.clientX, e.clientY);
+          }}
+          onPointerUp={(e: ReactPointerEvent<HTMLElement>) => {
+            if (e.pointerType === "mouse") finishSwipe(e.clientX, e.clientY);
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {activePage && activeSurface ? (
+            <div className="tray">
+              <div
+                key={`${activePage.id}-${activeFolder?.action.id ?? "root"}-${enterKey}`}
+                className="grid enter"
+                role="group"
+                aria-label={`${activeSurface.name} keys`}
+                style={
+                  {
+                    "--dir": dir,
+                    "--cols-landscape": gridDimensions.landscapeCols,
+                    "--rows-landscape": gridDimensions.landscapeRows,
+                    "--cols-portrait": gridDimensions.portraitCols,
+                    "--rows-portrait": gridDimensions.portraitRows,
+                  } as CSSProperties
+                }
+              >
+                {gridSlots.map(({ row, col, button, isFolderBack }, index) => {
+                  if (!button) {
+                    return (
+                      <div
+                        key={`empty-${row}-${col}`}
+                        className="key-empty"
+                        style={{ "--i": index } as CSSProperties}
+                        aria-hidden="true"
+                      />
+                    );
+                  }
+
+                  if (isFolderBack) {
+                    return (
+                      <button
+                        key={button.id}
+                        type="button"
+                        className="key"
+                        data-tint={
+                          isAutoOrNeutralColor(button.color) ? "auto" : "manual"
+                        }
+                        style={
+                          {
+                            "--i": index,
+                            "--c": button.color || "#8e8e93",
+                          } as CSSProperties
+                        }
+                        title="Back"
+                        aria-label="Back to parent grid"
+                        onContextMenu={(e) => e.preventDefault()}
+                        onPointerDown={(e) => {
+                          if (e.button !== 0 && e.pointerType === "mouse") {
+                            return;
+                          }
+                          pointerMovedRef.current = false;
+                          pointerHandledClickRef.current = false;
+                          longPressOriginRef.current = {
+                            x: e.clientX,
+                            y: e.clientY,
+                          };
+                        }}
+                        onPointerMove={(e) =>
+                          handleTilePointerMove(e.clientX, e.clientY)
+                        }
+                        onPointerUp={() => {
+                          pointerHandledClickRef.current = true;
+                          if (
+                            pointerMovedRef.current ||
+                            swipeConsumedRef.current
+                          ) {
+                            pointerMovedRef.current = false;
+                            swipeConsumedRef.current = false;
+                            return;
+                          }
+                          popFolder();
+                        }}
+                        onPointerCancel={() => {
+                          pointerMovedRef.current = false;
+                        }}
+                        onClick={() => {
+                          if (pointerHandledClickRef.current) {
+                            pointerHandledClickRef.current = false;
+                            return;
+                          }
+                          if (swipeConsumedRef.current) {
+                            swipeConsumedRef.current = false;
+                            return;
+                          }
+                          popFolder();
+                        }}
+                      >
+                        <DeckIcon name={button.icon} size={32} />
+                        <span className="label">{button.label}</span>
+                      </button>
+                    );
+                  }
+
+                  const action = button.action_id
+                    ? actionsById.get(button.action_id)
+                    : undefined;
+                  const recentFeedback = buttonFeedback[button.id];
+                  const showFeedback =
+                    recentFeedback &&
+                    (recentFeedback.status === "pending" ||
+                      feedbackTick - recentFeedback.updatedAt < 900);
+                  const visualStatus = showFeedback
+                    ? recentFeedback.status
+                    : undefined;
+                  const ctrlKind = getStatefulControlKind(action);
+                  const toggleState: ToggleVisualState =
+                    toggleStates[button.id] ??
+                    (ctrlKind === "mic_mute"
+                      ? hostMicMuted === true
+                        ? "muted"
+                        : "on"
+                      : "off");
+                  const isFlashing =
+                    momentaryFlashId === button.id ||
+                    visualStatus === "pending";
+
+                  return (
+                    <DeckTile
+                      key={button.id}
+                      button={button}
+                      action={action}
+                      index={index}
+                      serverEntry={buttonStates[button.id]}
+                      obsState={obsState}
+                      telemetry={systemTelemetry}
+                      toggleState={toggleState}
+                      visualStatus={visualStatus}
+                      isFlashing={isFlashing}
+                      connectionConnected={connectionState === "connected"}
+                      onTilePointerDown={handleTilePointerDown}
+                      onTilePointerMove={handleTilePointerMove}
+                      onTilePointerUp={handleTilePointerUp}
+                      onTilePointerCancel={handleTilePointerCancel}
+                      onTileKeyboardClick={handleTileKeyboardClick}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <section className="deck-empty-state">
+              <p>
+                {connectionState === "connected"
+                  ? "Waiting for host deck configuration…"
+                  : "Connecting to PocketDeck host…"}
+              </p>
+            </section>
+          )}
+          <p className="sr-only">Swipe left or right to change pages.</p>
+        </main>
+
+        {latestErrorFeedback && (
+          <div className="pd-toast" role="status">
+            {latestErrorFeedback.message}
+          </div>
+        )}
+
+        <AndroidSheetHost>
+          {peekTarget && (
+            <AndroidSheet
+              title={peekTarget.button.label}
+              close={() => setPeekTarget(null)}
+            >
+              <div className="peek-header">
+                <span
+                  className="peek-icon"
+                  style={
+                    peekTarget.button.color
+                      ? {
+                          color: peekTarget.button.color,
+                          borderColor: peekTarget.button.color,
+                        }
+                      : undefined
+                  }
+                >
+                  <DeckIcon name={peekTarget.button.icon} size={28} />
+                </span>
+                <div className="peek-titles">
+                  <strong>{peekTarget.button.label}</strong>
+                  <span>{formatActionTypeLabel(peekAction)}</span>
+                </div>
+                <span
+                  className="peek-status-tag"
+                  data-enabled={peekAction?.enabled ? "true" : "false"}
+                >
+                  {!peekAction
+                    ? "Unassigned"
+                    : peekAction.enabled
+                      ? "Enabled"
+                      : "Disabled"}
+                </span>
+              </div>
+
+              <div className="peek-target-box">
+                <span className="peek-target-label">
+                  {peekAction?.name || "Configured Target"}
+                </span>
+                <code className="peek-target-value">
+                  {formatActionTargetSummary(peekAction)}
+                </code>
+              </div>
+
+              <div className="peek-actions">
+                {peekAction?.enabled && (
+                  <button
+                    type="button"
+                    className="pd-primary"
+                    onClick={() => {
+                      const targetBtn = peekTarget.button;
+                      setPeekTarget(null);
+                      handleTileExecute(targetBtn);
+                    }}
+                  >
+                    {peekAction.type === "folder"
+                      ? "Open Folder"
+                      : "Trigger Now"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="pd-done"
+                  onClick={() => setPeekTarget(null)}
+                >
+                  Close
+                </button>
+              </div>
+            </AndroidSheet>
+          )}
+        </AndroidSheetHost>
+      </>
+    );
+
+    return (
+      <AndroidShell
+        socket={deckSocket}
+        wake={wakeLock}
+        version={appVersion}
+        settings={settingsOpen}
+        mixer={mixerDrawerOpen}
+        fullscreen={isFullscreen}
+        grid={gridPreset}
+        dynamic={dynamicColorsEnabled}
+        haptic={hapticsEnabled}
+        pin={pinInput}
+        address={hostInput}
+        name={deviceNameInput}
+        manual={showManualIp}
+        profile={activeProfile?.name ?? "PocketDeck"}
+        page={activePage?.name ?? "Main"}
+        pages={activeProfile?.pages ?? []}
+        pageIndex={activePageIndex}
+        folder={activeFolder?.label}
+        goUp={popFolder}
+        goHome={showHomeBackButton ? handleReturnHome : undefined}
+        selectPage={(idx, explicitDir) =>
+          setPage(idx, explicitDir ?? (idx > activePageIndex ? 1 : -1))
+        }
+        navigate={(nextRoute) => {
+          setSettingsOpen(nextRoute === "settings");
+          setMixerDrawerOpen(nextRoute === "mixer");
+        }}
+        toggleFullscreen={() => void handleToggleFullscreen()}
+        setGrid={(nextPreset) => {
+          fireHaptic(8);
+          setGridPreset(nextPreset);
+          persistGridPreset(nextPreset);
+        }}
+        setDynamic={() => {
+          fireHaptic(8);
+          setDynamicColorsEnabled((prev) => {
+            const next = !prev;
+            persistDynamicColorsEnabled(next);
+            return next;
+          });
+        }}
+        setHaptic={() => {
+          setHapticsEnabled((prev) => {
+            const next = !prev;
+            persistHapticsEnabled(next);
+            if (next) triggerHaptic(10);
+            return next;
+          });
+        }}
+        changePin={setPinInput}
+        changeAddress={handleHostInputChange}
+        changeName={setDeviceNameInput}
+        setManual={setShowManualIp}
+        feedback={fireHaptic}
+        whatsNew={whatsNewOpen}
+        showNews={() => setWhatsNewOpen(true)}
+        dismissNews={handleDismissWhatsNew}
+        peekOpen={Boolean(peekTarget)}
+        update={updateState}
+        checkUpdate={() => void checkForAndroidUpdate(true)}
+        startUpdate={handleTriggerUpdateAction}
+        dismissUpdate={() =>
+          setUpdateState((prev) => ({ ...prev, dismissed: true }))
+        }
+        themeStyle={dynamicThemeStyle}
+      >
+        {mixerDrawerOpen ? (
+          <AudioMixerDrawer
+            mixer={audioMixerState}
+            mixerError={audioMixerError}
+            connected={connectionState === "connected"}
+            onMasterChange={setMasterVolume}
+            onAppVolume={setAppVolume}
+            onAppMute={setAppMute}
+            onSelectDevice={setDefaultAudioDevice}
+            onClearError={clearAudioMixerError}
+            onMediaControl={sendMediaControl}
+            onHaptic={fireHaptic}
+          />
+        ) : (
+          renderDeckContent()
+        )}
+      </AndroidShell>
+    );
+  }
 
   return (
     <div

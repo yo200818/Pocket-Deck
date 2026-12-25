@@ -30,6 +30,10 @@ export function WhatsNewModal({
       (entry) => normalizeVersion(entry.version) === cleanVersion,
     ) ?? RELEASE_NOTES[0];
 
+  const previousEntries = RELEASE_NOTES.filter(
+    (entry) => entry.version !== currentEntry?.version,
+  );
+
   return (
     <div
       className="whatsnew-backdrop"
@@ -73,6 +77,35 @@ export function WhatsNewModal({
                 </li>
               ))}
             </ul>
+          )}
+
+          {previousEntries.length > 0 && (
+            <div className="whatsnew-history">
+              <div className="whatsnew-history-label">Release history</div>
+              {previousEntries.map((entry) => (
+                <div key={entry.version} className="whatsnew-prev-block">
+                  <div className="whatsnew-prev-head">
+                    <strong>v{entry.version}</strong>
+                    <span>{entry.date}</span>
+                  </div>
+                  <ul className="whatsnew-list">
+                    {entry.highlights.map((item, idx) => (
+                      <li
+                        key={`${entry.version}-${idx}`}
+                        className="whatsnew-item"
+                      >
+                        <span
+                          className={`whatsnew-badge is-${item.tag.toLowerCase()}`}
+                        >
+                          {item.tag}
+                        </span>
+                        <span className="whatsnew-text">{item.text}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
           )}
         </div>
 

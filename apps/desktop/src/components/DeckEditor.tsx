@@ -54,6 +54,22 @@ import {
   persistSavedSwatches,
 } from "./ColorWheelPicker";
 import { SystemMonitorTile } from "./SystemMonitorTile";
+import {
+  MotionLayer,
+  cancelElementAnimation,
+  flipCaps,
+  measureCaps,
+  useDeckTransition,
+  useTrayPlace,
+} from "./StudioMotion";
+import {
+  ChoiceSheet,
+  MiniGrid,
+  Sheet,
+  StudioIcon,
+  profileIconFor,
+  type ChoiceOption,
+} from "./StudioUI";
 
 export interface ImportProfileResult {
   config: DeckConfig;
@@ -64,6 +80,7 @@ export interface ImportProfileResult {
 interface DeckEditorProps {
   config: DeckConfig;
   deviceCount: number;
+  onPendingChange?: (dirty: boolean) => void;
   onConfigUpdated: (next: DeckConfig, notice?: string) => void;
   onExportProfile: (profileId: string, profileName: string) => Promise<void>;
   onImportProfile: () => Promise<ImportProfileResult | null>;
@@ -1479,8 +1496,8 @@ function Keycap({
   onPointerDown: (e: ReactPointerEvent<HTMLButtonElement>) => void;
   capRef: (el: HTMLButtonElement | null) => void;
 }) {
-  const glyph = Math.round(size * 0.34);
-  const fs = clamp(size * 0.12, 10, 13);
+  const glyph = Math.round(size * 0.305);
+  const fs = clamp(size * 0.095, 11, 16);
   const isMonitor = k.action.type === "system_monitor";
   const toggleStates =
     k.action.type === "toggle" ? (k.action.parameters.states ?? []) : [];
@@ -1494,11 +1511,12 @@ function Keycap({
   const autoResolvedColor = useAutoTileColor(displayIcon, k.action, k.color);
   const displayColor = activeToggle?.color || autoResolvedColor;
   const isPlaying = Boolean(liveState?.playing);
+  const hasManualTint = Boolean(activeToggle?.color || k.color);
   const style = (
     dragging && dragOffset
       ? {
           "--c": displayColor,
-          transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0) scale(1.06)`,
+          transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0) scale(var(--key-lift, 1.04))`,
         }
       : { "--c": displayColor }
   ) as unknown as CSSProperties;
@@ -1506,6 +1524,7 @@ function Keycap({
   return (
     <button
       ref={capRef}
+      data-tint={hasManualTint ? "manual" : "auto"}
       type="button"
       className={`cap${selected ? " sel-ring" : ""}${dragging ? " dragging" : ""}${isPlaying ? " is-playing" : ""}`}
       style={style}
@@ -1515,6 +1534,7 @@ function Keycap({
       onPointerDown={onPointerDown}
       aria-pressed={selected}
       aria-label={displayLabel || "Unnamed key"}
+      title={`${displayLabel || "Unnamed key"} · Drag or use Alt + arrow keys to move`}
     >
       {toggleStates.length >= 2 && (
         <span className="cap-badge" aria-hidden="true">
@@ -1545,9 +1565,90 @@ function Keycap({
   );
 }
 
+function KeyColorSheet({
+  draft,
+  automatic,
+  swatches,
+  onSaveSwatch,
+  close,
+  apply,
+}: {
+  draft: ButtonDraft;
+  automatic: string;
+  swatches: string[];
+  onSaveSwatch: (hex: string) => void;
+  close: () => void;
+  apply: (color: string | null) => void;
+}) {
+  const [picked, setPicked] = useState<string | null>(draft.color);
+  const [lastCustom, setLastCustom] = useState<string>(draft.color ?? automatic);
+  const activeHex = picked ?? automatic;
+
+  return (
+    <Sheet title="Key color" close={close} small>
+      <div className="color-preview">
+        <div className="slot" aria-hidden="true">
+          <div
+            className="cap"
+            data-tint={picked === null ? "auto" : "manual"}
+            style={{ "--c": activeHex } as CSSProperties}
+          >
+            <span className="glyph">
+              <DeckIcon name={draft.icon} size={31} />
+            </span>
+            <span className="lbl">{draft.label}</span>
+          </div>
+        </div>
+        <div className="color-options">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={picked === null}
+            className="auto-color"
+            onClick={() => {
+              if (picked !== null) setLastCustom(picked);
+              setPicked(picked === null ? lastCustom : null);
+            }}
+          >
+            Match icon <span />
+          </button>
+          <div className="hint">
+            {picked === null
+              ? "The key follows its icon. Pick a color to override it."
+              : "The key keeps this color when you change the icon."}
+          </div>
+        </div>
+      </div>
+
+      <ColorWheelPicker
+        value={activeHex}
+        swatches={swatches}
+        onChange={(hex) => setPicked(hex)}
+        onSaveSwatch={onSaveSwatch}
+      />
+
+      <div className="dialog-buttons">
+        <button type="button" className="btn ghost" onClick={close}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="btn primary done"
+          onClick={() => apply(picked)}
+        >
+          Done
+        </button>
+      </div>
+    </Sheet>
+  );
+}
+
 const DRAG_THRESHOLD_PX = 6;
 
 function DeckStage({
+  wide,
+  zoom,
+  place,
   surface,
   isFolder,
   effective,
@@ -1558,6 +1659,9 @@ function DeckStage({
   onSwap,
   onFolderBack,
 }: {
+  wide: boolean;
+  zoom: number;
+  place: () => void;
   surface: { name: string; grid: GridConfig; buttons: ButtonItem[] };
   isFolder: boolean;
   effective: (b: ButtonItem) => ButtonDraft & { id: string };
@@ -1599,26 +1703,21 @@ function DeckStage({
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [wide]);
+
+  useLayoutEffect(() => {
+    const el = stageRef.current;
+    if (el && el.clientWidth === box.w && el.clientHeight === box.h) {
+      place();
+    }
+  }, [place, wide, box, zoom]);
 
   useLayoutEffect(() => {
     const prev = prevRects.current;
     if (!prev) return;
     prevRects.current = null;
-    els.current.forEach((el, id) => {
-      const a = prev.get(id);
-      if (!a || !el) return;
-      const b = el.getBoundingClientRect();
-      const dx = a.left - b.left;
-      const dy = a.top - b.top;
-      if (dx || dy) {
-        el.animate(
-          [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }],
-          { duration: 280, easing: "cubic-bezier(.2,.8,.2,1)" },
-        );
-      }
-    });
-  }, [surface.buttons]);
+    flipCaps(els.current, prev);
+  }, [surface.buttons, dragFrom]);
 
   useEffect(() => {
     const findTargetSlot = (clientX: number, clientY: number): SlotPos | null => {
@@ -1680,6 +1779,9 @@ function DeckStage({
         e.type === "pointerup"
           ? findTargetSlot(e.clientX, e.clientY) ?? state.over
           : null;
+      if (wasActive) {
+        prevRects.current = measureCaps(els.current);
+      }
       clearDrag();
       if (wasActive) {
         didDragRef.current = true;
@@ -1691,21 +1793,37 @@ function DeckStage({
           !(isFolderRef.current && target.r === 0 && target.c === 0) &&
           (target.r !== from.r || target.c !== from.c)
         ) {
-          const snap = new Map<string, DOMRect>();
-          els.current.forEach((el, id) => {
-            snap.set(id, el.getBoundingClientRect());
-          });
-          prevRects.current = snap;
           onSwapRef.current(from, target);
         }
       }
     };
 
+    const handleAbortDrag = () => {
+      if (!dragStateRef.current) return;
+      if (dragStateRef.current.active) {
+        prevRects.current = measureCaps(els.current);
+        didDragRef.current = true;
+      }
+      clearDrag();
+    };
+
+    const handleKeyCancel = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && dragStateRef.current?.active) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        handleAbortDrag();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyCancel, true);
+    window.addEventListener("blur", handleAbortDrag);
     window.addEventListener("pointermove", handlePointerMove);
     window.addEventListener("pointerup", handlePointerEnd);
     window.addEventListener("pointercancel", handlePointerEnd);
     return () => {
       document.body.classList.remove("deck-dragging");
+      window.removeEventListener("keydown", handleKeyCancel, true);
+      window.removeEventListener("blur", handleAbortDrag);
       window.removeEventListener("pointermove", handlePointerMove);
       window.removeEventListener("pointerup", handlePointerEnd);
       window.removeEventListener("pointercancel", handlePointerEnd);
@@ -1713,18 +1831,15 @@ function DeckStage({
   }, []);
 
   const { columns: cols, rows } = surface.grid;
-  const gap = 12;
-  const pad = 18;
-  const size = Math.floor(
-    Math.max(
-      44,
-      Math.min(
-        128,
-        (box.w - 48 - pad * 2 - gap * (cols - 1)) / cols,
-        (box.h - 60 - pad * 2 - gap * (rows - 1)) / rows,
-      ),
-    ),
+  const cellSpan = Math.min(box.w / cols, box.h / rows);
+  const gap = clamp(Math.round(cellSpan * 0.065), 9, 16);
+  const pad = clamp(Math.round(cellSpan * 0.105), 13, 25);
+  const fitSize = Math.min(
+    196,
+    (box.w - Math.min(110, box.w * 0.15) - pad * 2 - gap * (cols - 1)) / cols,
+    (box.h - Math.min(100, box.h * 0.155) - pad * 2 - gap * (rows - 1)) / rows,
   );
+  const size = Math.max(44, Math.floor((fitSize * zoom) / 100));
   const at = (r: number, c: number) =>
     surface.buttons.find((k) => k.row === r && k.col === c);
   const hidden = surface.buttons.filter(
@@ -1736,7 +1851,9 @@ function DeckStage({
     r: number,
     c: number,
   ) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0)) return;
+    didDragRef.current = false;
+    cancelElementAnimation(e.currentTarget);
     dragStateRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -1762,8 +1879,8 @@ function DeckStage({
         over.r === r &&
         over.c === c &&
         !(dragFrom.r === r && dragFrom.c === c);
-      const glyphSize = Math.round(size * 0.34);
-      const fs = clamp(size * 0.12, 10, 13);
+      const glyphSize = Math.round(size * 0.31);
+      const fs = clamp(size * 0.105, 11, 17);
       slots.push(
         <div
           key={`${r}-${c}`}
@@ -1802,7 +1919,10 @@ function DeckStage({
                 else els.current.delete(k.id);
               }}
               onClick={() => {
-                if (didDragRef.current) return;
+                if (didDragRef.current) {
+                  didDragRef.current = false;
+                  return;
+                }
                 setSelected({ r, c });
               }}
               onPointerDown={(e) => startPendingDrag(e, r, c)}
@@ -1811,13 +1931,19 @@ function DeckStage({
             <button
               type="button"
               className={`slot-empty${isSel ? " sel sel-ring" : ""}`}
+              onPointerDown={() => {
+                didDragRef.current = false;
+              }}
               onClick={() => {
-                if (didDragRef.current) return;
+                if (didDragRef.current) {
+                  didDragRef.current = false;
+                  return;
+                }
                 setSelected({ r, c });
               }}
               aria-label={`Empty slot row ${r + 1} column ${c + 1}`}
             >
-              <DeckIcon name="plus" size={Math.round(size * 0.22)} />
+              <DeckIcon name="plus" size={Math.round(size * 0.18)} />
             </button>
           )}
         </div>,
@@ -1826,34 +1952,72 @@ function DeckStage({
   }
 
   return (
-    <div className="stage" ref={stageRef}>
+    <div
+      role="group"
+      aria-label="Deck canvas"
+      className="stage"
+      ref={stageRef}
+      aria-description="Select a key to edit it. Drag it or use Alt and an arrow key to rearrange."
+    >
       <div
         className="tray"
-        style={{ gridTemplateColumns: `repeat(${cols}, ${size}px)` }}
-        role="grid"
+        style={
+          {
+            gridTemplateColumns: `repeat(${cols}, ${size}px)`,
+            gap,
+            padding: pad,
+            borderRadius: Math.min(50, Math.round(size * 0.15) + pad),
+            "--key": `${size}px`,
+          } as CSSProperties
+        }
+        onKeyDown={(e) => {
+          const slotEl = (e.target as HTMLElement).closest("[data-slot-r]");
+          if (
+            !slotEl ||
+            !["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)
+          ) {
+            return;
+          }
+          e.preventDefault();
+          const r = Number((slotEl as HTMLElement).dataset.slotR);
+          const c = Number((slotEl as HTMLElement).dataset.slotC);
+          const nr = r + Number(e.key === "ArrowDown") - Number(e.key === "ArrowUp");
+          const nc = c + Number(e.key === "ArrowRight") - Number(e.key === "ArrowLeft");
+          const nextBtn = e.currentTarget.querySelector<HTMLButtonElement>(
+            `[data-slot-r="${nr}"][data-slot-c="${nc}"] button`,
+          );
+          if (nextBtn) {
+            if (
+              e.altKey &&
+              at(r, c) &&
+              !(isFolder && ((nr === 0 && nc === 0) || (r === 0 && c === 0)))
+            ) {
+              prevRects.current = measureCaps(els.current);
+              onSwap({ r, c }, { r: nr, c: nc });
+              const tray = e.currentTarget;
+              queueMicrotask(() =>
+                tray
+                  .querySelector<HTMLButtonElement>(
+                    `[data-slot-r="${nr}"][data-slot-c="${nc}"] button`,
+                  )
+                  ?.focus({ preventScroll: true }),
+              );
+            }
+            nextBtn.focus({ preventScroll: true });
+          }
+        }}
+        role="group"
         aria-label={`${surface.name} deck, ${cols} by ${rows}`}
       >
         {slots}
       </div>
-      <div className="stage-foot">
-        <span>Click a key to edit</span>
-        <span aria-hidden="true">·</span>
-        <span>Drag to rearrange</span>
-        {isFolder && (
-          <>
-            <span aria-hidden="true">·</span>
-            <span>Slot (1,1) reserved for Back</span>
-          </>
-        )}
-        {hidden > 0 && (
-          <>
-            <span aria-hidden="true">·</span>
-            <span className="hidden-note">
-              {hidden} key{hidden > 1 ? "s" : ""} outside grid
-            </span>
-          </>
-        )}
-      </div>
+      {hidden > 0 && (
+        <div className="stage-foot" role="status">
+          <span className="hidden-note">
+            {hidden} key{hidden > 1 ? "s" : ""} outside grid
+          </span>
+        </div>
+      )}
     </div>
   );
 }
@@ -2015,11 +2179,37 @@ function ShortcutField({
 export function DeckEditor({
   config,
   deviceCount,
+  onPendingChange,
   onConfigUpdated,
   onExportProfile,
   onImportProfile,
   onToast,
 }: DeckEditorProps) {
+  const [modal, setModal] = useState<
+    null | "grid" | "action" | "hold" | "icon" | "color" | "remove" | "discard"
+  >(null);
+  const closeModal = () => setModal(null);
+  const [focusMode, setFocusMode] = useState(false);
+  const [zoom, setZoom] = useState(100);
+  const [editOpen, setEditOpen] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
+  const [autoExpanded, setAutoExpanded] = useState(false);
+
+  useEffect(() => {
+    const resetPanels = () => {
+      setNavOpen(false);
+      setEditOpen(false);
+    };
+    const mqEdit = window.matchMedia("(max-width: 780px)");
+    const mqNav = window.matchMedia("(max-width: 1040px)");
+    mqEdit.addEventListener("change", resetPanels);
+    mqNav.addEventListener("change", resetPanels);
+    return () => {
+      mqEdit.removeEventListener("change", resetPanels);
+      mqNav.removeEventListener("change", resetPanels);
+    };
+  }, []);
+
   const [workingConfig, setWorkingConfig] = useState<DeckConfig>(() =>
     structuredClone(config),
   );
@@ -2201,6 +2391,15 @@ export function DeckEditor({
     };
   }, [activeFolder, pg]);
 
+  const workspaceRef = useDeckTransition({
+    profile: profile?.id ?? "",
+    page: pg?.id ?? "",
+    index: profile?.pages.findIndex((p) => p.id === pg?.id) ?? 0,
+    depth: folderChain.length,
+    surface: activeSurface?.id ?? "",
+  });
+  const { capture: captureTray, place: placeTray } = useTrayPlace(workspaceRef);
+
   const savedButtonsById = useMemo(() => {
     const map = new Map<string, ButtonItem>();
     for (const b of collectReachableButtons(config.profiles, savedActionsById)) {
@@ -2361,6 +2560,10 @@ export function DeckEditor({
 
   const dirtyCount = keyDirtyCount + layoutDirtyCount;
 
+  useEffect(() => {
+    onPendingChange?.(dirtyCount > 0);
+  }, [dirtyCount, onPendingChange]);
+
   const selKey: StudioKey | null = useMemo(() => {
     if (!activeSurface || !selected) return null;
     if (activeSurface.kind === "folder" && selected.r === 0 && selected.c === 0) {
@@ -2382,6 +2585,7 @@ export function DeckEditor({
 
   useEffect(() => {
     setTestStatus(null);
+    setModal((prev) => (prev === "grid" ? prev : null));
   }, [selKey?.id]);
 
   const updateActiveSurface = (
@@ -3078,6 +3282,27 @@ export function DeckEditor({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (
+        document.querySelector(
+          "dialog[open], .motion-layer:not([inert]) :is(.popover,.whatsnew-modal)",
+        )
+      ) {
+        return;
+      }
+      if (
+        e.key === "Escape" &&
+        document.querySelector(
+          ".workspace.nav-open, .workspace.edit-open, .workspace.focus-mode",
+        )
+      ) {
+        if (document.querySelector(".workspace.focus-mode")) {
+          captureTray();
+        }
+        setEditOpen(false);
+        setNavOpen(false);
+        setFocusMode(false);
+        return;
+      }
+      if (
         (e.ctrlKey || e.metaKey) &&
         !e.altKey &&
         e.key.toLowerCase() === "s"
@@ -3097,7 +3322,7 @@ export function DeckEditor({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [captureTray]);
 
   const fetchSiteLogo = async (urlRaw: string, silentIfMissing = false) => {
     const trimmed = urlRaw.trim();
@@ -3619,7 +3844,7 @@ export function DeckEditor({
     <div className="footer">
       <button
         type="button"
-        className="btn ghost"
+        className="btn ghost test-btn"
         onClick={() => void handleTestAction()}
         disabled={!eff || eff.action.type === "folder"}
         title={
@@ -3628,26 +3853,30 @@ export function DeckEditor({
             : "Test this action on host"
         }
       >
-        <DeckIcon name="play" size={12} /> Test Action
+        <DeckIcon name="play" size={16} /> Test action
       </button>
       <span className="spacer">
-        {testStatus && (
-          <span
-            className={`status ${testStatus.ok ? "ok" : "fail"}`}
-            role="status"
-          >
-            <DeckIcon name={testStatus.ok ? "check" : "alert"} size={13} />
-            {testStatus.msg}
-          </span>
-        )}
+        <MotionLayer>
+          {testStatus && (
+            <span
+              className={`status ${testStatus.ok ? "ok" : "fail"}`}
+              role="status"
+            >
+              <DeckIcon name={testStatus.ok ? "check" : "alert"} size={13} />
+              {testStatus.msg}
+            </span>
+          )}
+        </MotionLayer>
       </span>
       <button
         type="button"
-        className="btn ghost"
-        onClick={onDiscard}
+        className="discard-btn"
+        aria-label="Discard all changes"
+        title="Discard all changes"
+        onClick={() => setModal("discard")}
         disabled={dirtyCount === 0}
       >
-        Discard
+        <DeckIcon name="refresh" size={16} />
       </button>
       <button
         type="button"
@@ -3657,7 +3886,7 @@ export function DeckEditor({
         title={`Save & Sync (${saveHint})`}
         aria-keyshortcuts={saveHint === "⌘S" ? "Meta+S" : "Control+S"}
       >
-        {busyAction === "save" ? "Saving…" : "Save & Sync"}
+        {busyAction === "save" ? "Saving…" : "Save & sync"}
       </button>
     </div>
   );
@@ -3679,8 +3908,104 @@ export function DeckEditor({
     </div>
   );
 
+  const actionChoices: ChoiceOption[] = STARTER_PRESETS.map((p) => {
+    const tab = ACTION_TABS.find(
+      (t) => t.id === (p.id === "obs" ? "obs" : p.targetType),
+    );
+    return {
+      id: p.id,
+      icon: p.icon,
+      keywords: [p.label, p.targetType, tab?.short].filter(Boolean).join(" "),
+      name: tab?.name ?? p.label,
+    };
+  });
+
+  const holdChoices: ChoiceOption[] = [
+    { id: "", name: "Show key info", icon: "info" },
+    ...holdableExistingActions.map((act) => ({
+      id: `existing:${act.id}`,
+      name: act.name,
+      group: "On this deck",
+      icon: act.type === "folder" ? "folder" : "grid",
+      detail: act.type.replace(/_/g, " "),
+    })),
+    ...SEQUENCE_STEP_TYPES.map((opt) => ({
+      id: `custom:${opt.type}`,
+      name: opt.label,
+      group: "Custom action",
+      icon:
+        ACTION_TABS.find((t) => t.id === opt.type)?.icon ??
+        (opt.type === "host_ping" ? "activity" : "live"),
+    })),
+  ];
+
+  const holdValue = eff?.secondaryActionId
+    ? `existing:${eff.secondaryActionId}`
+    : eff?.secondaryAction
+      ? `custom:${eff.secondaryAction.type}`
+      : "";
+  const holdDisplayName =
+    holdChoices.find((c) => c.id === holdValue)?.name ?? "Show key info";
+
+  const currentAppPath = eff?.action.parameters.app_path?.trim() ?? "";
+  const currentAppLabel = currentAppPath.startsWith("shell:AppsFolder")
+    ? eff?.action.name.replace(/^Launch /, "") || "Installed app"
+    : currentAppPath.includes("://")
+      ? currentAppPath.split("://")[0]
+      : extractFileName(currentAppPath)
+          .split(/\.exe\b/i)[0]
+          .replace(/^"/, "");
+
+  const selectSlot = (pos: SlotPos | null) => {
+    setSelected(pos);
+    if (pos && window.matchMedia("(max-width: 780px)").matches) {
+      setEditOpen(true);
+    }
+  };
+
   return (
-    <div className="workspace">
+    <div
+      ref={workspaceRef}
+      className={`workspace${focusMode ? " focus-mode" : ""}${navOpen ? " nav-open" : ""}${editOpen && selected ? " edit-open" : ""}`}
+    >
+      {(navOpen || (editOpen && selected)) && (
+        <button
+          type="button"
+          className="phone-scrim"
+          aria-label="Close panel"
+          onClick={() => {
+            setNavOpen(false);
+            setEditOpen(false);
+          }}
+        />
+      )}
+
+      <MotionLayer>
+        {modal === "discard" && (
+          <Sheet title="Discard all changes?" close={closeModal} small>
+            <p className="explain">
+              This restores the last saved layout and removes unsaved edits on
+              every page.
+            </p>
+            <div className="dialog-buttons">
+              <button type="button" className="btn ghost" onClick={closeModal}>
+                Keep editing
+              </button>
+              <button
+                type="button"
+                className="btn danger"
+                onClick={() => {
+                  closeModal();
+                  onDiscard();
+                }}
+              >
+                Discard
+              </button>
+            </div>
+          </Sheet>
+        )}
+      </MotionLayer>
+
       {/* LEFT SIDEBAR */}
       <aside className="sidebar" aria-label="Profiles and pages">
         <section>
@@ -3696,95 +4021,23 @@ export function DeckEditor({
             </button>
           </div>
           <div className="list">
-            {workingConfig.profiles.map((p, idx) => {
-              const dotColor =
-                p.pages[0]?.buttons[0]?.color ??
-                DECK_COLORS[idx % DECK_COLORS.length];
-              return (
-                <EditableRow
-                  key={p.id}
-                  item={p}
-                  kind="Profile"
-                  active={p.id === profile.id}
-                  lead={
-                    <span
-                      className="swatch-dot"
-                      style={{ background: dotColor }}
-                    />
-                  }
-                  tag={p.pages.length}
-                  canDelete={workingConfig.profiles.length > 1}
-                  onSelect={(id) => void handleSelectProfile(id)}
-                  onRename={(id, name) => void handleRenameProfile(id, name)}
-                  onDelete={(id) => void handleDeleteProfile(id)}
-                />
-              );
-            })}
-          </div>
-          <div className="auto-switch-box">
-            <label htmlFor="auto-switch-exe">Auto-switch app (.exe)</label>
-            <div className="auto-switch-row">
-              <input
-                id="auto-switch-exe"
-                className="input mono"
-                placeholder="e.g. obs64.exe"
-                spellCheck={false}
-                value={autoSwitchInput}
-                onChange={(e) => setAutoSwitchInput(e.target.value)}
-                onBlur={() => void handleSaveAutoSwitchExe(autoSwitchInput)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.currentTarget.blur();
-                  }
+            {workingConfig.profiles.map((p) => (
+              <EditableRow
+                key={p.id}
+                item={p}
+                kind="Profile"
+                active={p.id === profile.id}
+                lead={profileIconFor(p.name, true)}
+                tag={p.pages.length}
+                canDelete={workingConfig.profiles.length > 1}
+                onSelect={(id) => {
+                  void handleSelectProfile(id);
+                  setNavOpen(false);
                 }}
+                onRename={(id, name) => void handleRenameProfile(id, name)}
+                onDelete={(id) => void handleDeleteProfile(id)}
               />
-              <button
-                type="button"
-                className="icon-btn sm"
-                title="Pick .exe filename"
-                aria-label="Pick executable for auto-switch"
-                onClick={() => void handleBrowseAutoSwitchExe()}
-              >
-                <DeckIcon name="folder" size={13} />
-              </button>
-              {profile.auto_switch_exe && (
-                <button
-                  type="button"
-                  className="icon-btn sm"
-                  title="Clear auto-switch"
-                  aria-label="Clear auto-switch app"
-                  onClick={() => {
-                    setAutoSwitchInput("");
-                    void handleSaveAutoSwitchExe("");
-                  }}
-                >
-                  <DeckIcon name="x" size={13} />
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="profile-io">
-            <button
-              type="button"
-              className="chip-btn"
-              onClick={() => void handleExportClick()}
-              disabled={busyAction === "io"}
-              title="Export active profile to JSON"
-            >
-              <DeckIcon name="download" size={12} />
-              Export Profile
-            </button>
-            <button
-              type="button"
-              className="chip-btn"
-              onClick={() => void handleImportClick()}
-              disabled={busyAction === "io"}
-              title="Import profile from JSON"
-            >
-              <DeckIcon name="upload" size={12} />
-              Import Profile
-            </button>
+            ))}
           </div>
         </section>
 
@@ -3801,16 +4054,23 @@ export function DeckEditor({
             </button>
           </div>
           <div className="list">
-            {profile.pages.map((p, i) => (
+            {profile.pages.map((p) => (
               <EditableRow
                 key={p.id}
                 item={p}
                 kind="Page"
                 active={p.id === pg.id}
-                lead={<DeckIcon name="file" size={14} />}
-                tag={i + 1}
+                lead={
+                  <MiniGrid
+                    columns={p.grid.columns}
+                    rows={p.grid.rows}
+                    cells={p.buttons}
+                  />
+                }
+                tag={p.buttons.length}
                 canDelete={profile.pages.length > 1}
                 onSelect={(id) => {
+                  setNavOpen(false);
                   setPgByProfile((m) => ({ ...m, [profile.id]: id }));
                   setFolderPath([]);
                   setSelected(null);
@@ -3822,69 +4082,89 @@ export function DeckEditor({
           </div>
         </section>
 
-        <section>
-          <div className="sec-head">
-            <h3>{activeFolder ? "Folder Grid" : "Grid Size"}</h3>
-          </div>
-          <div className="seg" role="group" aria-label="Grid size presets">
-            {GRID_PRESETS.map(([c, r]) => (
-              <button
-                key={`${c}x${r}`}
-                type="button"
-                aria-pressed={
-                  c === activeSurface.grid.columns &&
-                  r === activeSurface.grid.rows
-                }
-                onClick={() => setGrid(c, r)}
-              >
-                {c}×{r}
-              </button>
-            ))}
-          </div>
-          <div className="steppers">
-            {(
-              [
-                [
-                  "Cols",
-                  activeSurface.grid.columns,
-                  (v: number) => setGrid(v, activeSurface.grid.rows),
-                  1,
-                  MAX_GRID_COLUMNS,
-                ],
-                [
-                  "Rows",
-                  activeSurface.grid.rows,
-                  (v: number) => setGrid(activeSurface.grid.columns, v),
-                  1,
-                  6,
-                ],
-              ] as const
-            ).map(([k, v, setter, mn, mx]) => (
-              <div className="stepper" key={k}>
-                <span className="k">{k}</span>
-                <span className="ctl">
+        <section className="profile-extras">
+          <button
+            className="auto-button"
+            type="button"
+            aria-expanded={autoExpanded}
+            onClick={() => setAutoExpanded((prev) => !prev)}
+          >
+            <DeckIcon name="repeat" /> Auto-switch{" "}
+            <small>{profile.auto_switch_exe ? "On" : "Off"}</small>
+            <DeckIcon name="chevron-down" />
+          </button>
+          <div
+            className="auto-disclosure"
+            inert={!autoExpanded}
+            data-expanded={autoExpanded}
+          >
+            <div>
+              <div className="auto-switch-box">
+                <label htmlFor="auto-switch-exe">Auto-switch app (.exe)</label>
+                <div className="auto-switch-row">
+                  <input
+                    id="auto-switch-exe"
+                    className="input mono"
+                    placeholder="e.g. obs64.exe"
+                    spellCheck={false}
+                    value={autoSwitchInput}
+                    onChange={(e) => setAutoSwitchInput(e.target.value)}
+                    onBlur={() => void handleSaveAutoSwitchExe(autoSwitchInput)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                  />
                   <button
                     type="button"
                     className="icon-btn sm"
-                    aria-label={`Decrease ${k}`}
-                    onClick={() => setter(clamp(v - 1, mn, mx))}
+                    title="Pick .exe filename"
+                    aria-label="Pick executable for auto-switch"
+                    onClick={() => void handleBrowseAutoSwitchExe()}
                   >
-                    <DeckIcon name="minus" size={13} />
+                    <DeckIcon name="folder" size={13} />
                   </button>
-                  <span className="v" aria-live="polite">
-                    {v}
-                  </span>
-                  <button
-                    type="button"
-                    className="icon-btn sm"
-                    aria-label={`Increase ${k}`}
-                    onClick={() => setter(clamp(v + 1, mn, mx))}
-                  >
-                    <DeckIcon name="plus" size={13} />
-                  </button>
-                </span>
+                  {profile.auto_switch_exe && (
+                    <button
+                      type="button"
+                      className="icon-btn sm"
+                      title="Clear auto-switch"
+                      aria-label="Clear auto-switch app"
+                      onClick={() => {
+                        setAutoSwitchInput("");
+                        void handleSaveAutoSwitchExe("");
+                      }}
+                    >
+                      <DeckIcon name="x" size={13} />
+                    </button>
+                  )}
+                </div>
               </div>
-            ))}
+            </div>
+          </div>
+
+          <div className="profile-io">
+            <button
+              type="button"
+              className="chip-btn"
+              onClick={() => void handleExportClick()}
+              disabled={busyAction === "io"}
+              title="Export active profile to JSON"
+            >
+              <DeckIcon name="download" size={12} />
+              Export profile
+            </button>
+            <button
+              type="button"
+              className="chip-btn"
+              onClick={() => void handleImportClick()}
+              disabled={busyAction === "io"}
+              title="Import profile from JSON"
+            >
+              <DeckIcon name="upload" size={12} />
+              Import profile
+            </button>
           </div>
         </section>
       </aside>
@@ -3893,6 +4173,14 @@ export function DeckEditor({
       <main className="center">
         <div className="center-head">
           <div className="crumbs">
+            <button
+              type="button"
+              className="icon-btn side-toggle"
+              aria-label="Show profiles and pages"
+              onClick={() => setNavOpen(true)}
+            >
+              <StudioIcon name="nav" />
+            </button>
             {folderChain.length > 0 && (
               <button
                 type="button"
@@ -3907,7 +4195,7 @@ export function DeckEditor({
               </button>
             )}
             <span>{profile.name}</span>
-            <span aria-hidden="true">/</span>
+            <DeckIcon name="chevron-right" size={14} />
             {folderChain.length === 0 ? (
               <b>{pg.name}</b>
             ) : (
@@ -3926,7 +4214,7 @@ export function DeckEditor({
               const isLast = idx === folderChain.length - 1;
               return (
                 <span key={crumb.action.id} className="crumb-seg">
-                  <span aria-hidden="true">/</span>
+                  <DeckIcon name="chevron-right" size={14} />
                   {isLast ? (
                     <b>{crumb.label}</b>
                   ) : (
@@ -3944,10 +4232,177 @@ export function DeckEditor({
                 </span>
               );
             })}
-            <code>
-              {activeSurface.grid.columns}×{activeSurface.grid.rows}
-            </code>
           </div>
+        </div>
+
+        <div className="canvas-actions" role="group" aria-label="Deck view">
+          <button
+            type="button"
+            className="grid-trigger"
+            title={`Grid size · ${activeSurface.buttons.length + (activeFolder ? 1 : 0)} of ${activeSurface.grid.columns * activeSurface.grid.rows} keys`}
+            aria-label={`${activeSurface.grid.columns} × ${activeSurface.grid.rows} grid size`}
+            onClick={() => setModal("grid")}
+          >
+            <StudioIcon name="keys" size={16} />
+            {activeSurface.grid.columns} × {activeSurface.grid.rows}
+            <DeckIcon name="chevron-down" />
+          </button>
+          <span className="tool-divider" aria-hidden="true" />
+          <div className="zoom-controls" role="group" aria-label="Deck zoom">
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => {
+                captureTray();
+                setZoom((z) => Math.max(50, z - 10));
+              }}
+              disabled={zoom <= 50}
+              title="Zoom out"
+              aria-label="Zoom out"
+            >
+              <StudioIcon name="smaller" size={18} />
+            </button>
+            <button
+              type="button"
+              className="zoom-reset"
+              aria-label={`${zoom}%, reset zoom to fit`}
+              title="Reset zoom to fit"
+              onClick={() => {
+                if (zoom !== 100) {
+                  captureTray();
+                  setZoom(100);
+                }
+              }}
+            >
+              {zoom}%
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => {
+                captureTray();
+                setZoom((z) => Math.min(160, z + 10));
+              }}
+              disabled={zoom >= 160}
+              title="Zoom in"
+              aria-label="Zoom in"
+            >
+              <StudioIcon name="larger" size={18} />
+            </button>
+          </div>
+          <span className="tool-divider" aria-hidden="true" />
+          <button
+            type="button"
+            className="icon-btn focus-toggle"
+            aria-label={focusMode ? "Exit focus mode" : "Focus on deck"}
+            title={focusMode ? "Exit focus mode" : "Focus on deck"}
+            onClick={() => {
+              captureTray();
+              setFocusMode((prev) => !prev);
+            }}
+          >
+            <StudioIcon name={focusMode ? "collapse" : "expand"} />
+          </button>
+        </div>
+
+        <MotionLayer>
+          {modal === "grid" && (
+            <Sheet
+              title={activeFolder ? "Folder grid" : "Grid size"}
+              close={closeModal}
+              small
+            >
+              <section className="grid-settings">
+                <div className="sec-head">
+                  <h3>Presets</h3>
+                </div>
+                <div
+                  className="seg"
+                  role="group"
+                  aria-label="Grid size presets"
+                >
+                  {GRID_PRESETS.map(([c, r]) => (
+                    <button
+                      key={`${c}x${r}`}
+                      type="button"
+                      aria-pressed={
+                        c === activeSurface.grid.columns &&
+                        r === activeSurface.grid.rows
+                      }
+                      onClick={() => setGrid(c, r)}
+                    >
+                      {c}×{r}
+                    </button>
+                  ))}
+                </div>
+                <div className="steppers">
+                  {(
+                    [
+                      [
+                        "Columns",
+                        activeSurface.grid.columns,
+                        (v: number) => setGrid(v, activeSurface.grid.rows),
+                        1,
+                        MAX_GRID_COLUMNS,
+                      ],
+                      [
+                        "Rows",
+                        activeSurface.grid.rows,
+                        (v: number) => setGrid(activeSurface.grid.columns, v),
+                        1,
+                        MAX_GRID_ROWS,
+                      ],
+                    ] as const
+                  ).map(([k, v, setter, mn, mx]) => (
+                    <div className="stepper" key={k}>
+                      <span className="k">{k}</span>
+                      <span className="ctl">
+                        <button
+                          type="button"
+                          className="icon-btn sm"
+                          aria-label={`Decrease ${k}`}
+                          onClick={() => setter(clamp(v - 1, mn, mx))}
+                        >
+                          <DeckIcon name="minus" size={13} />
+                        </button>
+                        <span className="v" aria-live="polite">
+                          {v}
+                        </span>
+                        <button
+                          type="button"
+                          className="icon-btn sm"
+                          aria-label={`Increase ${k}`}
+                          onClick={() => setter(clamp(v + 1, mn, mx))}
+                        >
+                          <DeckIcon name="plus" size={13} />
+                        </button>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+              <button
+                type="button"
+                className="btn primary done"
+                onClick={closeModal}
+              >
+                Done
+              </button>
+            </Sheet>
+          )}
+        </MotionLayer>
+
+        <div className="canvas-status">
+          {dirtyCount > 0 && (
+            <button
+              type="button"
+              className="compact-save"
+              onClick={() => void onSave()}
+              disabled={busyAction === "save"}
+            >
+              Save &amp; sync
+            </button>
+          )}
           {dirtyCount > 0 ? (
             <span
               className="unsaved"
@@ -3958,21 +4413,32 @@ export function DeckEditor({
             </span>
           ) : (
             <span className="synced" role="status">
-              <DeckIcon name="check" size={12} /> Synced to {deviceCount} device
-              {deviceCount === 1 ? "" : "s"}
+              <StudioIcon name="cloudcheck" size={18} />{" "}
+              {deviceCount
+                ? `Synced to ${deviceCount} ${deviceCount === 1 ? "device" : "devices"}`
+                : "Saved locally"}
             </span>
           )}
         </div>
 
         <DeckStage
           key={activeSurface.id}
+          wide={focusMode}
+          zoom={zoom}
+          place={placeTray}
           surface={activeSurface}
           isFolder={Boolean(activeFolder)}
           effective={effective}
           buttonStates={buttonStates}
           telemetry={telemetry}
           selected={selected}
-          setSelected={setSelected}
+          setSelected={(pos) => {
+            if (focusMode) {
+              captureTray();
+              setFocusMode(false);
+            }
+            selectSlot(pos);
+          }}
           onSwap={onSwap}
           onFolderBack={() => {
             setFolderPath((prev) => prev.slice(0, -1));
@@ -3997,16 +4463,33 @@ export function DeckEditor({
         <aside className="inspector" aria-label="Inspector">
           <div className="insp-body">
             <div className="group">
-              <p className="group-title">Quick Starter Presets</p>
-              {presetsRow}
-            </div>
-            <div className="insp-empty">
-              <div className="glyph-box">
-                <DeckIcon name="plus" size={20} />
+              <div className="inspector-title">
+                <MiniGrid
+                  rows={activeSurface.grid.rows}
+                  columns={activeSurface.grid.columns}
+                  active={selected}
+                />
+                <div className="selected-key-title">
+                  <h2>Add a key</h2>
+                  <span className="position">
+                    Row {selected.r + 1}, column {selected.c + 1}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Close editor"
+                  aria-label="Close editor"
+                  onClick={() => {
+                    setSelected(null);
+                    setEditOpen(false);
+                  }}
+                >
+                  <DeckIcon name="x" />
+                </button>
               </div>
-              <b>Empty slot</b>
-              Row {selected.r + 1} · Col {selected.c + 1}. Pick a preset above
-              to create a key here.
+              <p className="group-title">Choose an action</p>
+              {presetsRow}
             </div>
           </div>
           {footer}
@@ -4014,182 +4497,107 @@ export function DeckEditor({
       ) : (
         <aside className="inspector" aria-label="Inspector">
           <div className="insp-body">
-            <div className="key-head">
-              <div className="mini">
-                <div
-                  className="cap"
-                  style={{ "--c": inspectorAutoColor } as CSSProperties}
-                >
-                  <span className="glyph">
-                    <DeckIcon name={eff.icon} size={17} />
-                  </span>
-                </div>
-              </div>
-              <div className="t">
-                <div>
-                  {eff.label || "Untitled key"}
-                  {selKey.isNew ? " · New" : ""}
-                </div>
-                <div>
-                  R{selected.r + 1} · C{selected.c + 1} · {activeTabMeta.name}
-                </div>
+            <div className="inspector-title">
+              <MiniGrid
+                rows={activeSurface.grid.rows}
+                columns={activeSurface.grid.columns}
+                active={selected}
+              />
+              <div className="selected-key-title">
+                <h2>Key settings</h2>
+                <span className="position">
+                  Row {selected.r + 1}, column {selected.c + 1}
+                </span>
               </div>
               <button
                 type="button"
-                className="icon-btn"
-                onClick={onRemoveKey}
-                aria-label="Remove key"
+                className="icon-btn trash"
                 title="Remove key"
+                aria-label="Remove key"
+                onClick={() => setModal("remove")}
               >
-                <DeckIcon name="trash" size={15} />
+                <DeckIcon name="trash" />
+              </button>
+              <button
+                type="button"
+                className="icon-btn edit-back"
+                aria-label="Back to deck"
+                onClick={() => setEditOpen(false)}
+              >
+                <DeckIcon name="x" />
               </button>
             </div>
 
-            <div className="group">
-              <p className="group-title">Quick Starter Presets</p>
-              {presetsRow}
-            </div>
-
-            <div className="group">
-              <p className="group-title">Appearance</p>
-              <div className="field">
-                <label htmlFor="lbl">Label</label>
-                <input
-                  id="lbl"
-                  className="input"
-                  maxLength={24}
-                  value={eff.label}
-                  placeholder="Key label"
-                  onChange={(e) => patchSelected({ label: e.target.value })}
-                />
-              </div>
-
-              <div className="field">
-                <span className="flabel">Icon</span>
-                <div
-                  className="icon-grid"
-                  role="group"
-                  aria-label="Built-in icons"
-                >
-                  {DECK_ICONS.map((item) => (
+            <MotionLayer>
+              {modal === "remove" && (
+                <Sheet title="Remove this key?" close={closeModal} small>
+                  <p className="explain">
+                    &ldquo;{eff.label || "Untitled"}&rdquo; will be removed from
+                    this deck. Discard changes to restore the saved layout.
+                  </p>
+                  <div className="dialog-buttons">
                     <button
-                      key={item.id}
                       type="button"
-                      title={item.label}
-                      aria-label={item.label}
-                      aria-pressed={eff.icon === item.id}
-                      onClick={() => patchSelected({ icon: item.id })}
+                      className="btn ghost"
+                      onClick={closeModal}
                     >
-                      <DeckIcon name={item.id} size={15} />
+                      Cancel
                     </button>
-                  ))}
-                </div>
+                    <button
+                      type="button"
+                      className="btn danger"
+                      onClick={() => {
+                        closeModal();
+                        onRemoveKey();
+                      }}
+                    >
+                      Remove key
+                    </button>
+                  </div>
+                </Sheet>
+              )}
+            </MotionLayer>
 
-                <div className="chips">
-                  {isCustomIcon && (
-                    <span className="icon-preview">
-                      <span className="ph">
-                        <DeckIcon name={eff.icon} size={14} />
-                      </span>
-                      Custom Logo
-                      <button
-                        type="button"
-                        className="icon-btn sm"
-                        aria-label="Remove custom icon"
-                        onClick={() =>
-                          patchSelected({
-                            icon:
-                              STARTER_PRESETS.find(
-                                (p) => p.targetType === eff.action.type,
-                              )?.icon ?? "zap",
-                          })
-                        }
-                      >
-                        <DeckIcon name="x" size={13} />
-                      </button>
-                    </span>
-                  )}
-
-                  <button
-                    type="button"
-                    className="chip-btn"
-                    onClick={() =>
-                      void extractExeIcon(eff.action.parameters.app_path ?? "")
-                    }
-                    disabled={
-                      eff.action.type !== "launch_app" || busyAction === "app"
-                    }
-                    title={
-                      eff.action.type !== "launch_app"
-                        ? "Available for Launch App actions"
-                        : "Extract icon from .exe"
-                    }
-                  >
-                    <DeckIcon name="app" size={13} />
-                    {busyAction === "app" ? "Extracting…" : "Extract App Icon"}
-                  </button>
-
-                  <button
-                    type="button"
-                    className="chip-btn"
-                    onClick={() => fileRef.current?.click()}
-                  >
-                    <DeckIcon name="upload" size={13} /> Upload Custom Icon
-                  </button>
-                  <input
-                    ref={fileRef}
-                    type="file"
-                    accept="image/png,image/svg+xml,image/webp,image/jpeg"
-                    hidden
-                    onChange={(e) => void handleUploadCustomIcon(e)}
-                  />
-                </div>
-              </div>
-
+            <div className="group tap">
               <div className="field">
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span className="flabel">Color</span>
-                  <button
-                    type="button"
-                    className="chip-btn"
-                    aria-pressed={eff.color === null}
-                    onClick={() =>
-                      patchSelected({
-                        color: eff.color === null ? "#0A84FF" : null,
-                      })
-                    }
-                    title="Automatically extract accent color from app icon or brand"
-                  >
-                    <DeckIcon name="wand" size={12} />
-                    {eff.color === null ? "Auto color from icon: On" : "Auto color from icon"}
-                  </button>
-                </div>
-                <ColorWheelPicker
-                  value={eff.color ?? inspectorAutoColor}
-                  swatches={swatches}
-                  onChange={(c) => patchSelected({ color: c })}
-                  onSaveSwatch={handleSaveSwatch}
-                />
+                <span className="flabel">Tap action</span>
+                <button
+                  type="button"
+                  className="selector"
+                  aria-label={`Tap action, ${activeTabMeta.name}`}
+                  aria-haspopup="dialog"
+                  onClick={() => setModal("action")}
+                >
+                  <DeckIcon name={activeTabMeta.icon} />
+                  <span key={activeTabMeta.name}>{activeTabMeta.name}</span>
+                  <DeckIcon name="chevron-down" />
+                </button>
               </div>
-            </div>
 
-            <div className="group">
-              <p className="group-title">Action</p>
-              <div className="types" role="group" aria-label="Action type">
-                {ACTION_TABS.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    aria-pressed={activeTabId === t.id}
-                    title={t.name}
-                    onClick={() => switchActionType(t.id)}
-                  >
-                    <DeckIcon name={t.icon} size={15} />
-                    {t.short}
-                  </button>
-                ))}
-              </div>
-              <div className="type-name">{activeTabMeta.name}</div>
+              <MotionLayer>
+                {modal === "action" && (
+                  <ChoiceSheet
+                    title="Tap action"
+                    choices={actionChoices}
+                    current={activePreset}
+                    placeholder="Search actions"
+                    close={closeModal}
+                    choose={(id) => {
+                      const preset = STARTER_PRESETS.find((p) => p.id === id);
+                      if (preset && preset.id !== activePreset) {
+                        const targetTab: InspectorActionTab =
+                          preset.id === "obs"
+                            ? "obs"
+                            : preset.id === "snippet"
+                              ? "text_snippet"
+                              : (preset.targetType as InspectorActionTab);
+                        switchActionType(targetTab);
+                      }
+                      closeModal();
+                    }}
+                  />
+                )}
+              </MotionLayer>
 
               {eff.action.type === "open_url" && (
                 <div className="field">
@@ -4233,29 +4641,50 @@ export function DeckEditor({
 
               {eff.action.type === "launch_app" && (
                 <div className="field">
-                  <label htmlFor="exe">Application path or URI</label>
-                  <div className="input-row">
-                    <input
-                      id="exe"
-                      className="input mono"
-                      maxLength={1024}
-                      value={eff.action.parameters.app_path ?? ""}
-                      placeholder="C:\App\app.exe, discord://, or shell:AppsFolder\..."
-                      spellCheck={false}
-                      onChange={(e) =>
-                        patchSelectedAction({
-                          parameters: { app_path: e.target.value },
-                        })
+                  <div className="field-label">Application</div>
+                  <details
+                    key={selKey.id}
+                    className="path-card"
+                    onToggle={(e) => {
+                      if (e.currentTarget.open) {
+                        e.currentTarget.querySelector("input")?.focus();
                       }
-                    />
-                  </div>
+                    }}
+                  >
+                    <summary title={currentAppPath || "Set an application path"}>
+                      <DeckIcon name={eff.icon} size={21} />
+                      <span>{currentAppLabel || "Enter a path or URI"}</span>
+                      <DeckIcon name="pencil" />
+                    </summary>
+                    <div className="field manual">
+                      <label htmlFor="exe">Application path or URI</label>
+                      <div className="input-row">
+                        <input
+                          id="exe"
+                          className="input mono"
+                          maxLength={1024}
+                          value={eff.action.parameters.app_path ?? ""}
+                          placeholder="C:\App\app.exe, discord://, or shell:AppsFolder\..."
+                          spellCheck={false}
+                          onChange={(e) =>
+                            patchSelectedAction({
+                              parameters: { app_path: e.target.value },
+                            })
+                          }
+                        />
+                      </div>
+                      <p className="hint">
+                        Use an .exe path with optional arguments, a deep link or a Store URI.
+                      </p>
+                    </div>
+                  </details>
                   <div className="launch-picker-row">
                     <button
                       type="button"
                       className="btn2"
                       onClick={() => void handleBrowseExe()}
                     >
-                      <DeckIcon name="folder" size={13} /> Browse .exe…
+                      <DeckIcon name="folder" size={13} /> Browse
                     </button>
                     <StoreAppPicker
                       onSelect={(app) => {
@@ -4276,9 +4705,6 @@ export function DeckEditor({
                       onError={(msg) => onToast(msg, false)}
                     />
                   </div>
-                  <p className="hint">
-                    Supports .exe paths with arguments (up to 1024 chars), deep links (discord://, steam://), and Microsoft Store shell:AppsFolder IDs.
-                  </p>
                 </div>
               )}
 
@@ -5281,79 +5707,72 @@ export function DeckEditor({
               )}
             </div>
 
-            <div className="group">
-              <p className="group-title">Hold Tile Action (0.5s)</p>
-              <select
-                className="input"
-                aria-label="Hold Tile Action (0.5s)"
-                value={
-                  eff.secondaryActionId
-                    ? `existing:${eff.secondaryActionId}`
-                    : eff.secondaryAction
-                      ? `custom:${eff.secondaryAction.type}`
-                      : ""
-                }
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  if (!raw) {
-                    patchSelected({
-                      secondaryAction: null,
-                      secondaryActionId: null,
-                    });
-                    return;
-                  }
-                  if (raw.startsWith("existing:")) {
-                    patchSelected({
-                      secondaryActionId: raw.slice("existing:".length),
-                      secondaryAction: null,
-                    });
-                    return;
-                  }
-                  const leafType = raw.slice("custom:".length) as LeafActionType;
-                  const secId =
-                    eff.secondaryAction?.id ?? makeUniqueId("act");
-                  patchSelected({
-                    secondaryActionId: null,
-                    secondaryAction: {
-                      id: secId,
-                      name: `${eff.label || "Key"} (Hold)`,
-                      target: "windows_host",
-                      enabled: true,
-                      type: leafType,
-                      parameters: defaultParametersForLeafType(leafType),
-                    },
-                  });
-                }}
-              >
-                <option value="">None (Show Tile Info)</option>
-                {holdableExistingActions.length > 0 && (
-                  <optgroup label="Existing Actions & Folders">
-                    {holdableExistingActions.map((act) => (
-                      <option key={act.id} value={`existing:${act.id}`}>
-                        {act.name} (
-                        {act.type === "folder"
-                          ? "Folder"
-                          : SEQUENCE_STEP_TYPES.find((t) => t.type === act.type)
-                              ?.label ?? act.type.replace(/_/g, " ")}
-                        )
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                <optgroup label="Quick Custom Hold Action">
-                  {SEQUENCE_STEP_TYPES.map((opt) => (
-                    <option key={opt.type} value={`custom:${opt.type}`}>
-                      Custom: {opt.label}
-                    </option>
-                  ))}
-                </optgroup>
-              </select>
+            <div className="group hold">
+              <div className="field">
+                <div className="field-label">
+                  <span>Hold action</span>
+                  <small>After 0.5 s</small>
+                </div>
+                <button
+                  type="button"
+                  className="selector"
+                  aria-label={`Hold action, ${holdDisplayName}`}
+                  aria-haspopup="dialog"
+                  onClick={() => setModal("hold")}
+                >
+                  <StudioIcon
+                    name={
+                      holdChoices.find((c) => c.id === holdValue)?.icon ??
+                      "info"
+                    }
+                  />
+                  <span key={holdDisplayName}>{holdDisplayName}</span>
+                  <DeckIcon name="chevron-down" />
+                </button>
+              </div>
 
-              {!eff.secondaryActionId && !eff.secondaryAction && (
-                <p className="hint">
-                  Holding this tile for 0.5s shows its details popup, or pick an action/folder above to trigger it.
-                </p>
-              )}
+              <MotionLayer>
+                {modal === "hold" && (
+                  <ChoiceSheet
+                    title="Hold action"
+                    choices={holdChoices}
+                    current={holdValue}
+                    placeholder="Search hold actions"
+                    close={closeModal}
+                    choose={(raw) => {
+                      if (!raw) {
+                        patchSelected({
+                          secondaryAction: null,
+                          secondaryActionId: null,
+                        });
+                      } else if (raw.startsWith("existing:")) {
+                        patchSelected({
+                          secondaryActionId: raw.slice("existing:".length),
+                          secondaryAction: null,
+                        });
+                      } else {
+                        const leafType = raw.slice(
+                          "custom:".length,
+                        ) as LeafActionType;
+                        const secId =
+                          eff.secondaryAction?.id ?? makeUniqueId("act");
+                        patchSelected({
+                          secondaryActionId: null,
+                          secondaryAction: {
+                            id: secId,
+                            name: `${eff.label || "Key"} (Hold)`,
+                            target: "windows_host",
+                            enabled: true,
+                            type: leafType,
+                            parameters: defaultParametersForLeafType(leafType),
+                          },
+                        });
+                      }
+                      closeModal();
+                    }}
+                  />
+                )}
+              </MotionLayer>
 
               {eff.secondaryActionId && (
                 <p className="hint">
@@ -5412,6 +5831,172 @@ export function DeckEditor({
                   onError={(msg) => onToast(msg, false)}
                 />
               )}
+            </div>
+
+            <div className="group appearance">
+              <h3>Appearance</h3>
+              <div className="field">
+                <div className="label-line-labels">
+                  <span>Icon</span>
+                  <label htmlFor="lbl">Label</label>
+                </div>
+                <div className="label-line">
+                  <button
+                    type="button"
+                    className="icon-box"
+                    aria-label="Choose icon"
+                    title="Choose icon"
+                    onClick={() => setModal("icon")}
+                  >
+                    <DeckIcon name={eff.icon} size={22} />
+                    <span>
+                      <DeckIcon name="pencil" size={10} />
+                    </span>
+                  </button>
+                  <input
+                    id="lbl"
+                    className="input"
+                    maxLength={24}
+                    value={eff.label}
+                    placeholder="Key label"
+                    onChange={(e) => patchSelected({ label: e.target.value })}
+                  />
+                </div>
+              </div>
+
+              <div className="field">
+                <div className="field-label">
+                  <span>Key color</span>
+                </div>
+                <button
+                  type="button"
+                  className="selector"
+                  aria-label="Key color"
+                  aria-haspopup="dialog"
+                  onClick={() => setModal("color")}
+                >
+                  <span
+                    className="current-tint"
+                    style={{ background: eff.color ?? inspectorAutoColor }}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {eff.color === null
+                      ? "Automatic"
+                      : eff.color.toUpperCase()}
+                  </span>
+                  <DeckIcon name="chevron-down" />
+                </button>
+              </div>
+
+              <MotionLayer>
+                {modal === "icon" && (
+                  <Sheet title="Key icon" close={closeModal}>
+                    <div
+                      className="icon-grid"
+                      role="group"
+                      aria-label="Built-in icons"
+                    >
+                      {DECK_ICONS.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          title={item.label}
+                          aria-label={item.label}
+                          aria-pressed={eff.icon === item.id}
+                          onClick={() => {
+                            patchSelected({ icon: item.id });
+                            closeModal();
+                          }}
+                        >
+                          <DeckIcon name={item.id} size={18} />
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="chips">
+                      {isCustomIcon && (
+                        <span className="icon-preview">
+                          <span className="ph">
+                            <DeckIcon name={eff.icon} size={16} />
+                          </span>
+                          Custom Logo
+                          <button
+                            type="button"
+                            className="icon-btn sm"
+                            aria-label="Remove custom icon"
+                            onClick={() =>
+                              patchSelected({
+                                icon:
+                                  STARTER_PRESETS.find(
+                                    (p) => p.targetType === eff.action.type,
+                                  )?.icon ?? "zap",
+                              })
+                            }
+                          >
+                            <DeckIcon name="x" size={13} />
+                          </button>
+                        </span>
+                      )}
+
+                      <button
+                        type="button"
+                        className="chip-btn"
+                        onClick={() =>
+                          void extractExeIcon(
+                            eff.action.parameters.app_path ?? "",
+                          )
+                        }
+                        disabled={
+                          eff.action.type !== "launch_app" ||
+                          busyAction === "app"
+                        }
+                        title={
+                          eff.action.type !== "launch_app"
+                            ? "Available for Launch App actions"
+                            : "Extract icon from .exe"
+                        }
+                      >
+                        <DeckIcon name="app" size={13} />
+                        {busyAction === "app"
+                          ? "Extracting…"
+                          : "Extract App Icon"}
+                      </button>
+
+                      <button
+                        type="button"
+                        className="chip-btn"
+                        onClick={() => fileRef.current?.click()}
+                      >
+                        <DeckIcon name="upload" size={13} /> Upload Custom Icon
+                      </button>
+                      <input
+                        ref={fileRef}
+                        type="file"
+                        accept="image/png,image/svg+xml,image/webp,image/jpeg"
+                        hidden
+                        onChange={(e) => void handleUploadCustomIcon(e)}
+                      />
+                    </div>
+                  </Sheet>
+                )}
+              </MotionLayer>
+
+              <MotionLayer>
+                {modal === "color" && (
+                  <KeyColorSheet
+                    draft={eff}
+                    automatic={inspectorAutoColor}
+                    swatches={swatches}
+                    onSaveSwatch={handleSaveSwatch}
+                    close={closeModal}
+                    apply={(nextColor) => {
+                      patchSelected({ color: nextColor });
+                      closeModal();
+                    }}
+                  />
+                )}
+              </MotionLayer>
             </div>
           </div>
           {footer}

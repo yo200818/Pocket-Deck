@@ -19,6 +19,9 @@ import {
   type PairingInfo,
 } from "./components/PairingPanel";
 import { WhatsNewModal } from "./components/WhatsNewModal";
+import { MotionLayer } from "./components/StudioMotion";
+import { AppearanceSwitch, StudioMark } from "./components/StudioUI";
+import { PhonePreviewDialog } from "./components/PhonePreviewDialog";
 
 declare const __APP_VERSION__: string;
 
@@ -86,11 +89,13 @@ export function App() {
   const [obsOpen, setObsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [autoPageOpen, setAutoPageOpen] = useState(false);
+  const [phonePreviewOpen, setPhonePreviewOpen] = useState(false);
+  const [hasPendingEdits, setHasPendingEdits] = useState(false);
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
   const [appVersion, setAppVersion] = useState<string>(() =>
     typeof __APP_VERSION__ === "string"
       ? normalizeVersion(__APP_VERSION__)
-      : "1.2.6",
+      : "1.3.0",
   );
   const checkedWhatsNewRef = useRef(false);
   const [activeTheme, setActiveTheme] = useState<ActiveAppThemePayload | null>(null);
@@ -607,7 +612,7 @@ export function App() {
   const hostEndpoint = `${serverStatus.lan_ip}:9420`;
   const serverLabel =
     serverStatus.status === "running"
-      ? "Server Running"
+      ? "Server online"
       : serverStatus.status === "starting"
         ? "Starting Server"
         : serverStatus.status === "error"
@@ -630,20 +635,18 @@ export function App() {
     >
       <header className="topbar">
         <div className="brand">
-          <div className="app-icon" aria-hidden="true">
-            {[0, 1, 2, 3, 4, 5].map((i) => (
-              <span key={i} />
-            ))}
-          </div>
-          <span className="brand-title">PocketDeck Studio</span>
+          <StudioMark />
+          <span className="brand-title">
+            PocketDeck <span>Studio</span>
+          </span>
           <span className="divider" />
-          <span className="server">
+          <span className="server" title={hostEndpoint}>
             <span
               className="live-dot"
               data-status={serverStatus.status}
               aria-hidden="true"
             />
-            {serverLabel} <span aria-hidden="true">·</span>{" "}
+            {serverLabel}
             <code>{hostEndpoint}</code>
           </span>
         </div>
@@ -667,24 +670,60 @@ export function App() {
             type="button"
             className="pill-btn"
             onClick={() => {
+              if (hasPendingEdits) {
+                toast("Save or discard your edits before generating another page.", false);
+                return;
+              }
               setObsOpen(false);
               setPairOpen(false);
               setSettingsOpen(false);
               setAutoPageOpen(true);
             }}
+            aria-label="Generate page"
             title="Auto-generate a ready-to-edit page for any running or installed app"
           >
             <DeckIcon name="wand" size={14} />
-            Generate Basic Page
+            <span className="wide-label">Generate page</span>
+          </button>
+
+          <button
+            type="button"
+            className="pill-btn demo-phone"
+            disabled={!config}
+            title="Preview the last saved deck on a phone"
+            aria-label="Phone preview"
+            onClick={() => {
+              setObsOpen(false);
+              setPairOpen(false);
+              setSettingsOpen(false);
+              setPhonePreviewOpen(true);
+            }}
+          >
+            <svg
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              fill="none"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <rect x="6" y="2" width="12" height="20" rx="3" />
+              <path d="M11 18h2" />
+            </svg>
+            <span className="wide-label">Phone preview</span>
           </button>
 
           <button
             type="button"
             className="pill-btn"
+            aria-label={`Devices ${pairedDevices.length}, pair and manage`}
             aria-expanded={pairOpen}
             aria-haspopup="dialog"
             onClick={() => {
               setObsOpen(false);
+              setSettingsOpen(false);
               setPairOpen((open) => !open);
             }}
           >
@@ -692,12 +731,16 @@ export function App() {
               <DeckIcon name="phone" size={14} />
               {hasConnected && <span className="conn" aria-hidden="true" />}
             </span>
-            Pair &amp; Devices{" "}
-            <span className="count">({pairedDevices.length})</span>
+            <span className="wide-label">Devices</span>{" "}
+            <span className="count">{pairedDevices.length}</span>
             {hasConnected && (
               <span className="sr-only">, a device is connected</span>
             )}
           </button>
+
+          <span aria-hidden="true" className="tool-divider" />
+
+          <AppearanceSwitch />
 
           <button
             type="button"
@@ -732,104 +775,117 @@ export function App() {
         </div>
       </header>
 
-      {settingsOpen && (
-        <>
-          <div className="scrim" onClick={() => setSettingsOpen(false)} />
-          <div
-            className="popover obs-popover"
-            role="dialog"
-            aria-label="PocketDeck Studio Settings"
-          >
-            <div className="pop-head">
-              <h2>Studio Settings</h2>
-              <button
-                type="button"
-                className="icon-btn sm"
-                onClick={() => setSettingsOpen(false)}
-                aria-label="Close Studio settings"
-              >
-                <DeckIcon name="x" size={14} />
-              </button>
+      <MotionLayer>
+        {settingsOpen && (
+          <>
+            <div className="scrim" onClick={() => setSettingsOpen(false)} />
+            <div
+              className="popover obs-popover"
+              role="dialog"
+              aria-label="PocketDeck Studio Settings"
+            >
+              <div className="pop-head">
+                <h2>Studio Settings</h2>
+                <button
+                  type="button"
+                  className="icon-btn sm"
+                  onClick={() => setSettingsOpen(false)}
+                  aria-label="Close Studio settings"
+                >
+                  <DeckIcon name="x" size={14} />
+                </button>
+              </div>
+              <div className="obs-form">
+                <label className="obs-toggle">
+                  <input
+                    type="checkbox"
+                    checked={studioSettings.auto_create_page_for_new_apps}
+                    onChange={(e) => void handleToggleAutoCreate(e.target.checked)}
+                  />
+                  <span>Auto-Create Page for New Apps</span>
+                </label>
+                <p className="hint" style={{ margin: 0 }}>
+                  Automatically creates a basic deck profile with smart shortcuts,
+                  app icon, and brand color when you open a known or new app with
+                  no profile yet.
+                </p>
+                <button
+                  type="button"
+                  className="btn2"
+                  style={{ alignSelf: "flex-start", marginTop: 4 }}
+                  onClick={() => {
+                    setSettingsOpen(false);
+                    setPairOpen(false);
+                    setObsOpen(true);
+                  }}
+                >
+                  <DeckIcon name="live" size={13} />
+                  OBS WebSocket Settings…
+                </button>
+                <button
+                  type="button"
+                  className="btn2"
+                  style={{ alignSelf: "flex-start", marginTop: 4 }}
+                  onClick={() => {
+                    setSettingsOpen(false);
+                    setWhatsNewOpen(true);
+                  }}
+                >
+                  <DeckIcon name="sparkles" size={13} />
+                  What&apos;s New (v{appVersion})
+                </button>
+                <button
+                  type="button"
+                  className="btn2"
+                  style={{ alignSelf: "flex-start", marginTop: 4 }}
+                  disabled={checking || installingUpdate}
+                  onClick={() => {
+                    setSettingsOpen(false);
+                    void handleCheckUpdates();
+                  }}
+                >
+                  {checking ? (
+                    <span className="spinner" aria-hidden="true" />
+                  ) : (
+                    <DeckIcon name="download" size={13} />
+                  )}
+                  {checking ? "Checking…" : "Check for Updates"}
+                </button>
+                <button
+                  type="button"
+                  className="btn2"
+                  style={{ alignSelf: "flex-start", marginTop: 4 }}
+                  onClick={() => void handleCopyDiagnosticLog()}
+                >
+                  <DeckIcon name="file" size={13} />
+                  Copy Diagnostic Log
+                </button>
+              </div>
             </div>
-            <div className="obs-form">
-              <label className="obs-toggle">
-                <input
-                  type="checkbox"
-                  checked={studioSettings.auto_create_page_for_new_apps}
-                  onChange={(e) => void handleToggleAutoCreate(e.target.checked)}
-                />
-                <span>Auto-Create Page for New Apps</span>
-              </label>
-              <p className="hint" style={{ margin: 0 }}>
-                Automatically creates a basic deck profile with smart shortcuts,
-                app icon, and brand color when you open a known or new app with
-                no profile yet.
-              </p>
-              <button
-                type="button"
-                className="btn2"
-                style={{ alignSelf: "flex-start", marginTop: 4 }}
-                onClick={() => {
-                  setSettingsOpen(false);
-                  setPairOpen(false);
-                  setObsOpen(true);
-                }}
-              >
-                <DeckIcon name="live" size={13} />
-                OBS WebSocket Settings…
-              </button>
-              <button
-                type="button"
-                className="btn2"
-                style={{ alignSelf: "flex-start", marginTop: 4 }}
-                onClick={() => {
-                  setSettingsOpen(false);
-                  setWhatsNewOpen(true);
-                }}
-              >
-                <DeckIcon name="sparkles" size={13} />
-                What&apos;s New (v{appVersion})
-              </button>
-              <button
-                type="button"
-                className="btn2"
-                style={{ alignSelf: "flex-start", marginTop: 4 }}
-                disabled={checking || installingUpdate}
-                onClick={() => {
-                  setSettingsOpen(false);
-                  void handleCheckUpdates();
-                }}
-              >
-                {checking ? (
-                  <span className="spinner" aria-hidden="true" />
-                ) : (
-                  <DeckIcon name="download" size={13} />
-                )}
-                {checking ? "Checking…" : "Check for Updates"}
-              </button>
-              <button
-                type="button"
-                className="btn2"
-                style={{ alignSelf: "flex-start", marginTop: 4 }}
-                onClick={() => void handleCopyDiagnosticLog()}
-              >
-                <DeckIcon name="file" size={13} />
-                Copy Diagnostic Log
-              </button>
-            </div>
-          </div>
-        </>
-      )}
+          </>
+        )}
+      </MotionLayer>
 
-      {autoPageOpen && activeProfileObj && (
-        <AutoPageModal
-          activeProfileId={activeProfileObj.id}
-          activeProfileName={activeProfileObj.name}
-          onClose={() => setAutoPageOpen(false)}
-          onGenerated={handleAutoPageGenerated}
-          onError={(msg) => toast(msg, false)}
-        />
-      )}
+      <MotionLayer>
+        {autoPageOpen && activeProfileObj && (
+          <AutoPageModal
+            activeProfileId={activeProfileObj.id}
+            activeProfileName={activeProfileObj.name}
+            onClose={() => setAutoPageOpen(false)}
+            onGenerated={handleAutoPageGenerated}
+            onError={(msg) => toast(msg, false)}
+          />
+        )}
+      </MotionLayer>
+
+      <MotionLayer>
+        {phonePreviewOpen && config && (
+          <PhonePreviewDialog
+            config={config}
+            close={() => setPhonePreviewOpen(false)}
+          />
+        )}
+      </MotionLayer>
 
       {serverStatus.error && (
         <div className="error-banner" role="alert">
@@ -885,115 +941,120 @@ export function App() {
         </div>
       )}
 
-      {obsOpen && (
-        <>
-          <div className="scrim" onClick={() => setObsOpen(false)} />
-          <div
-            className="popover obs-popover"
-            role="dialog"
-            aria-label="OBS Studio WebSocket Settings"
-          >
-            <div className="pop-head">
-              <h2>OBS Studio WebSocket v5</h2>
-              <button
-                type="button"
-                className="icon-btn sm"
-                onClick={() => setObsOpen(false)}
-                aria-label="Close OBS settings"
-              >
-                <DeckIcon name="x" size={14} />
-              </button>
-            </div>
-            <div className="obs-status-row">
-              <span
-                className="obs-dot"
-                data-state={
-                  !obsStatus.enabled
-                    ? "off"
-                    : obsStatus.streaming || obsStatus.recording
-                      ? "live"
-                      : obsStatus.connected
-                        ? "connected"
-                        : "waiting"
-                }
-                aria-hidden="true"
-              />
-              <span className="obs-status-text">
-                {!obsStatus.enabled
-                  ? "OBS integration disabled"
-                  : obsStatus.connected
-                    ? `Connected · ${obsStatus.current_scene ?? "Ready"}`
-                    : obsStatus.last_error || `Waiting for OBS on ${obsStatus.url}`}
-              </span>
-            </div>
-
-            <form className="obs-form" onSubmit={(e) => void handleSaveObsSettings(e)}>
-              <label className="obs-toggle">
-                <input
-                  type="checkbox"
-                  checked={obsEnabledInput}
-                  onChange={(e) => setObsEnabledInput(e.target.checked)}
+      <MotionLayer>
+        {obsOpen && (
+          <>
+            <div className="scrim" onClick={() => setObsOpen(false)} />
+            <div
+              className="popover obs-popover"
+              role="dialog"
+              aria-label="OBS Studio WebSocket Settings"
+            >
+              <div className="pop-head">
+                <h2>OBS Studio WebSocket v5</h2>
+                <button
+                  type="button"
+                  className="icon-btn sm"
+                  onClick={() => setObsOpen(false)}
+                  aria-label="Close OBS settings"
+                >
+                  <DeckIcon name="x" size={14} />
+                </button>
+              </div>
+              <div className="obs-status-row">
+                <span
+                  className="obs-dot"
+                  data-state={
+                    !obsStatus.enabled
+                      ? "off"
+                      : obsStatus.streaming || obsStatus.recording
+                        ? "live"
+                        : obsStatus.connected
+                          ? "connected"
+                          : "waiting"
+                  }
+                  aria-hidden="true"
                 />
-                <span>Connect automatically to OBS Studio</span>
-              </label>
-
-              <div className="field">
-                <label htmlFor="obs-port">WebSocket Port (127.0.0.1)</label>
-                <input
-                  id="obs-port"
-                  type="number"
-                  className="input mono"
-                  min={1}
-                  max={65535}
-                  value={obsPortInput}
-                  onChange={(e) => setObsPortInput(e.target.value)}
-                />
+                <span className="obs-status-text">
+                  {!obsStatus.enabled
+                    ? "OBS integration disabled"
+                    : obsStatus.connected
+                      ? `Connected · ${obsStatus.current_scene ?? "Ready"}`
+                      : obsStatus.last_error || `Waiting for OBS on ${obsStatus.url}`}
+                </span>
               </div>
 
-              <div className="field">
-                <label htmlFor="obs-pass">WebSocket Password (optional)</label>
-                <input
-                  id="obs-pass"
-                  type="password"
-                  className="input mono"
-                  placeholder="Leave blank if auth disabled in OBS"
-                  value={obsPasswordInput}
-                  onChange={(e) => setObsPasswordInput(e.target.value)}
-                />
-              </div>
+              <form className="obs-form" onSubmit={(e) => void handleSaveObsSettings(e)}>
+                <label className="obs-toggle">
+                  <input
+                    type="checkbox"
+                    checked={obsEnabledInput}
+                    onChange={(e) => setObsEnabledInput(e.target.checked)}
+                  />
+                  <span>Connect automatically to OBS Studio</span>
+                </label>
 
-              <button
-                type="submit"
-                className="btn primary"
-                disabled={savingObs}
-                style={{ alignSelf: "flex-end" }}
-              >
-                {savingObs && <span className="spinner dark" aria-hidden="true" />}
-                {savingObs ? "Saving…" : "Save & Reconnect"}
-              </button>
-            </form>
-          </div>
-        </>
-      )}
+                <div className="field">
+                  <label htmlFor="obs-port">WebSocket Port (127.0.0.1)</label>
+                  <input
+                    id="obs-port"
+                    type="number"
+                    className="input mono"
+                    min={1}
+                    max={65535}
+                    value={obsPortInput}
+                    onChange={(e) => setObsPortInput(e.target.value)}
+                  />
+                </div>
 
-      {pairOpen && (
-        <PairingPanel
-          pairingInfo={pairingInfo}
-          lanUrl={serverStatus.lan_url}
-          activeClients={serverStatus.active_clients}
-          pairedDevices={pairedDevices}
-          busyPin={busyPin}
-          revokingId={revokingId}
-          onRegeneratePin={handleRegeneratePin}
-          onRevokeDevice={handleRevokeDevice}
-          onClose={() => setPairOpen(false)}
-        />
-      )}
+                <div className="field">
+                  <label htmlFor="obs-pass">WebSocket Password (optional)</label>
+                  <input
+                    id="obs-pass"
+                    type="password"
+                    className="input mono"
+                    placeholder="Leave blank if auth disabled in OBS"
+                    value={obsPasswordInput}
+                    onChange={(e) => setObsPasswordInput(e.target.value)}
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  className="btn primary"
+                  disabled={savingObs}
+                  style={{ alignSelf: "flex-end" }}
+                >
+                  {savingObs && <span className="spinner dark" aria-hidden="true" />}
+                  {savingObs ? "Saving…" : "Save & Reconnect"}
+                </button>
+              </form>
+            </div>
+          </>
+        )}
+      </MotionLayer>
+
+      <MotionLayer>
+        {pairOpen && (
+          <PairingPanel
+            pairingInfo={pairingInfo}
+            lanUrl={serverStatus.lan_url}
+            activeClients={serverStatus.active_clients}
+            pairedDevices={pairedDevices}
+            busyPin={busyPin}
+            revokingId={revokingId}
+            onRegeneratePin={handleRegeneratePin}
+            onRevokeDevice={handleRevokeDevice}
+            onClose={() => setPairOpen(false)}
+          />
+        )}
+      </MotionLayer>
 
       {config ? (
         <DeckEditor
           config={config}
-          deviceCount={pairedDevices.length}
+          deviceCount={serverStatus.active_clients}
+          onPendingChange={setHasPendingEdits}
           onConfigUpdated={handleConfigUpdated}
           onExportProfile={handleExportProfile}
           onImportProfile={handleImportProfile}
@@ -1009,57 +1070,66 @@ export function App() {
         </div>
       )}
 
-      {whatsNewOpen && (
-        <WhatsNewModal
-          currentVersion={appVersion}
-          onDismiss={handleDismissWhatsNew}
-        />
-      )}
+      <MotionLayer>
+        {whatsNewOpen && (
+          <WhatsNewModal
+            currentVersion={appVersion}
+            onDismiss={handleDismissWhatsNew}
+          />
+        )}
+      </MotionLayer>
 
-      {toastMsg && (
-        <div className="toast" role="status" key={toastMsg.t}>
-          {toastMsg.tone === "progress" ? (
-            <span className="spinner" aria-hidden="true" />
-          ) : (
-            <span>
-              <DeckIcon
-                name={toastMsg.tone === "ok" ? "check" : "alert"}
-                size={14}
-                style={{
-                  color: toastMsg.tone === "ok" ? "#30d158" : "#ff8a82",
+      <MotionLayer>
+        {toastMsg && (
+          <div
+            className="toast"
+            role="status"
+            data-tone={toastMsg.tone}
+            key={toastMsg.tone === "progress" ? "progress" : toastMsg.t}
+          >
+            {toastMsg.tone === "progress" ? (
+              <span className="spinner" aria-hidden="true" />
+            ) : (
+              <span>
+                <DeckIcon
+                  name={toastMsg.tone === "ok" ? "check" : "alert"}
+                  size={14}
+                  style={{
+                    color: toastMsg.tone === "ok" ? "#30d158" : "#ff8a82",
+                  }}
+                />
+              </span>
+            )}
+            <span>{toastMsg.msg}</span>
+            {toastMsg.actionLabel && toastMsg.onAction && (
+              <button
+                type="button"
+                className="toast-action"
+                onClick={toastMsg.onAction}
+                disabled={installingUpdate}
+              >
+                {toastMsg.actionLabel}
+              </button>
+            )}
+            {toastMsg.dismissible && (
+              <button
+                type="button"
+                className="icon-btn sm toast-dismiss"
+                onClick={() => {
+                  if (pendingUpdateRef.current) {
+                    void pendingUpdateRef.current.close().catch(() => {});
+                    pendingUpdateRef.current = null;
+                  }
+                  dismissToast();
                 }}
-              />
-            </span>
-          )}
-          <span>{toastMsg.msg}</span>
-          {toastMsg.actionLabel && toastMsg.onAction && (
-            <button
-              type="button"
-              className="toast-action"
-              onClick={toastMsg.onAction}
-              disabled={installingUpdate}
-            >
-              {toastMsg.actionLabel}
-            </button>
-          )}
-          {toastMsg.dismissible && (
-            <button
-              type="button"
-              className="icon-btn sm toast-dismiss"
-              onClick={() => {
-                if (pendingUpdateRef.current) {
-                  void pendingUpdateRef.current.close().catch(() => {});
-                  pendingUpdateRef.current = null;
-                }
-                dismissToast();
-              }}
-              aria-label="Dismiss update notification"
-            >
-              <DeckIcon name="x" size={12} />
-            </button>
-          )}
-        </div>
-      )}
+                aria-label="Dismiss update notification"
+              >
+                <DeckIcon name="x" size={12} />
+              </button>
+            )}
+          </div>
+        )}
+      </MotionLayer>
     </div>
   );
 }
