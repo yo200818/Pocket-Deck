@@ -15,6 +15,32 @@ export const LAST_SEEN_VERSION_STORAGE_KEY = "pocketdeck_last_seen_version";
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.3.1",
+    date: "Dec 2026",
+    highlights: [
+      {
+        tag: "Improved",
+        text: "GitHub Actions workflows now pin every external action to an immutable 40-character commit SHA with least-privilege permissions and weekly Dependabot tracking.",
+      },
+      {
+        tag: "Improved",
+        text: "Hardened Tauri Content Security Policy directives (object-src 'none', base-uri 'self', form-action 'self') and narrowed desktop updater IPC capabilities to check and downloadAndInstall only.",
+      },
+      {
+        tag: "Improved",
+        text: "Hardened the LAN WebSocket server with message and frame size limits, per-connection and global rate limits, connection and idle timeouts, Origin validation, strict payload checks, and immediate revocation across all protected messages.",
+      },
+      {
+        tag: "Improved",
+        text: "Added magic-byte and SVG safety checks for custom icons, stricter URL scheme and script argument validation, HTTPS downgrade protection for favicon fetching, and automatic redaction of tokens, PINs, passwords, and Bearer headers in diagnostic logs and panic reports.",
+      },
+      {
+        tag: "Fixed",
+        text: "Verified active workspace dependencies report zero npm vulnerabilities; legacy code warnings remain isolated outside the active build. Encrypted LAN WebSocket transport (TLS 1.3 / WSS) is deferred to v1.4.0.",
+      },
+    ],
+  },
+  {
     version: "1.3.0",
     date: "Dec 2026",
     highlights: [

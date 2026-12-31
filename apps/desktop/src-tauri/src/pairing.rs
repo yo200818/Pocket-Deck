@@ -131,7 +131,10 @@ impl PairedDeviceStore {
                 format!("Failed to read paired devices at {}: {err}", path.display())
             })?;
             let parsed: PairedDevicesFile = serde_json::from_str(&raw).map_err(|err| {
-                format!("Failed to parse paired devices at {}: {err}", path.display())
+                format!(
+                    "Failed to parse paired devices at {}: {err}",
+                    path.display()
+                )
             })?;
             if parsed.schema_version != PAIRED_DEVICES_SCHEMA_VERSION {
                 return Err(format!(
@@ -234,10 +237,19 @@ impl PairedDeviceStore {
             return false;
         }
         let candidate_hash = hash_device_token(trimmed);
+        self.is_device_hash_active(device_id, &candidate_hash).await
+    }
+
+    /// Fast in-memory check using a pre-computed SHA-256 token hash so every
+    /// protected WebSocket message enforces immediate revocation without re-hashing.
+    pub async fn is_device_hash_active(&self, device_id: &str, token_hash: &str) -> bool {
+        if device_id.is_empty() || token_hash.is_empty() {
+            return false;
+        }
         let devices = self.devices.read().await;
         devices.iter().any(|rec| {
             rec.device_id == device_id
-                && constant_time_eq(rec.token_hash.as_bytes(), candidate_hash.as_bytes())
+                && constant_time_eq(rec.token_hash.as_bytes(), token_hash.as_bytes())
         })
     }
 
@@ -293,8 +305,8 @@ pub fn hash_device_token(token: &str) -> String {
 
 /// Renders an offline compact SVG QR code with a 4-module quiet zone.
 pub fn render_qr_svg(data: &str) -> Result<String, String> {
-    let code = QrCode::new(data.as_bytes())
-        .map_err(|err| format!("Failed to encode QR code: {err}"))?;
+    let code =
+        QrCode::new(data.as_bytes()).map_err(|err| format!("Failed to encode QR code: {err}"))?;
     let width = code.width();
     let quiet = 4usize;
     let total = width + quiet * 2;
@@ -430,8 +442,15 @@ mod tests {
             .expect("device found");
         assert_eq!(verified.device_id, info.device_id);
 
-        assert!(reloaded.revoke_device(&info.device_id).await.expect("revoke"));
-        assert!(!reloaded.is_device_token_active(&info.device_id, &token).await);
+        assert!(reloaded
+            .revoke_device(&info.device_id)
+            .await
+            .expect("revoke"));
+        assert!(
+            !reloaded
+                .is_device_token_active(&info.device_id, &token)
+                .await
+        );
         assert!(reloaded
             .verify_and_touch_token(&token)
             .await

@@ -304,8 +304,66 @@ pub fn is_valid_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Returns true if raw SVG bytes are free of active script/embedding constructs.
+pub fn is_safe_svg_bytes(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = text.trim_start();
+    if !(trimmed.starts_with("<svg")
+        || trimmed.starts_with("<SVG")
+        || (trimmed.starts_with("<?xml") && text.to_ascii_lowercase().contains("<svg")))
+    {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    const FORBIDDEN_SUBSTRINGS: &[&str] = &[
+        "<script",
+        "<foreignobject",
+        "<iframe",
+        "<embed",
+        "<object",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "<!entity",
+        "<!doctype",
+    ];
+    if FORBIDDEN_SUBSTRINGS.iter().any(|pat| lower.contains(pat)) {
+        return false;
+    }
+    // Reject inline event handler attributes such as onload=, onerror=, onclick=.
+    let bytes_lower = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < bytes_lower.len() {
+        if (bytes_lower[i].is_ascii_whitespace()
+            || bytes_lower[i] == b'/'
+            || bytes_lower[i] == b'"'
+            || bytes_lower[i] == b'\'')
+            && bytes_lower[i + 1] == b'o'
+            && bytes_lower[i + 2] == b'n'
+            && bytes_lower[i + 3].is_ascii_alphabetic()
+        {
+            let mut j = i + 3;
+            while j < bytes_lower.len() && bytes_lower[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            while j < bytes_lower.len() && bytes_lower[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes_lower.len() && bytes_lower[j] == b'=' {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Validates a button icon field: either a built-in icon identifier or a bounded safe image data URL.
 pub fn validate_button_icon(icon: &str) -> Result<(), String> {
+    use base64::Engine;
+
     let trimmed = icon.trim();
     if trimmed.is_empty() {
         return Err("Button icon cannot be empty".to_string());
@@ -316,21 +374,45 @@ pub fn validate_button_icon(icon: &str) -> Result<(), String> {
                 "Custom icon data URL exceeds {MAX_ICON_DATA_URL_LEN} bytes"
             ));
         }
-        let rest = trimmed
-            .strip_prefix("data:image/png;base64,")
-            .or_else(|| trimmed.strip_prefix("data:image/jpeg;base64,"))
-            .or_else(|| trimmed.strip_prefix("data:image/webp;base64,"))
-            .or_else(|| trimmed.strip_prefix("data:image/svg+xml;base64,"))
-            .or_else(|| trimmed.strip_prefix("data:image/x-icon;base64,"))
-            .ok_or_else(|| {
-                "Custom icon must be a base64 PNG, JPEG, WebP, SVG, or ICO data URL".to_string()
-            })?;
+        let (mime, rest) = if let Some(r) = trimmed.strip_prefix("data:image/png;base64,") {
+            ("image/png", r)
+        } else if let Some(r) = trimmed.strip_prefix("data:image/jpeg;base64,") {
+            ("image/jpeg", r)
+        } else if let Some(r) = trimmed.strip_prefix("data:image/webp;base64,") {
+            ("image/webp", r)
+        } else if let Some(r) = trimmed.strip_prefix("data:image/svg+xml;base64,") {
+            ("image/svg+xml", r)
+        } else if let Some(r) = trimmed.strip_prefix("data:image/x-icon;base64,") {
+            ("image/x-icon", r)
+        } else {
+            return Err(
+                "Custom icon must be a base64 PNG, JPEG, WebP, SVG, or ICO data URL".to_string(),
+            );
+        };
         if rest.is_empty()
             || !rest
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
         {
             return Err("Custom icon contains invalid base64 data".to_string());
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(rest)
+            .map_err(|_| "Custom icon contains invalid base64 encoding".to_string())?;
+        let magic_ok = match mime {
+            "image/png" => decoded.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "image/jpeg" => decoded.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "image/webp" => {
+                decoded.len() >= 12 && &decoded[..4] == b"RIFF" && &decoded[8..12] == b"WEBP"
+            }
+            "image/x-icon" => decoded.starts_with(&[0x00, 0x00, 0x01, 0x00]),
+            "image/svg+xml" => is_safe_svg_bytes(&decoded),
+            _ => false,
+        };
+        if !magic_ok {
+            return Err(format!(
+                "Custom icon payload does not match safe {mime} content"
+            ));
         }
         return Ok(());
     }
@@ -355,15 +437,44 @@ pub fn validate_http_url(url: &str) -> Result<(), String> {
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("URL must not contain whitespace or control characters".to_string());
     }
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("URL must start with https:// or http://".to_string());
-    }
     let after_scheme = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or("");
-    if after_scheme.is_empty() {
+        .ok_or_else(|| "URL must start with https:// or http://".to_string())?;
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() {
         return Err("URL must include a host".to_string());
+    }
+    // Validate optional port syntax so malformed authorities are rejected early.
+    if let Some(stripped) = authority.strip_prefix('[') {
+        let Some(close) = stripped.find(']') else {
+            return Err("Invalid IPv6 host in URL".to_string());
+        };
+        let host = &stripped[..close];
+        if host.is_empty() {
+            return Err("URL host cannot be empty".to_string());
+        }
+        let after = &stripped[close + 1..];
+        if let Some(port_str) = after.strip_prefix(':') {
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| "Invalid port in URL".to_string())?;
+            if port == 0 {
+                return Err("URL port must be between 1 and 65535".to_string());
+            }
+        } else if !after.is_empty() {
+            return Err("Invalid host syntax in URL".to_string());
+        }
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err("URL host cannot be empty".to_string());
+        }
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| "Invalid port in URL".to_string())?;
+        if port == 0 {
+            return Err("URL port must be between 1 and 65535".to_string());
+        }
     }
     Ok(())
 }
@@ -524,12 +635,34 @@ const BLOCKED_LAUNCH_SCHEMES: &[&str] = &[
     "jscript",
     "file",
     "data",
+    "blob",
     "ftp",
     "mhtml",
     "cmd",
     "powershell",
     "pwsh",
+    "wscript",
+    "cscript",
+    "hta",
+    "jar",
+    "jnlp",
+    "smb",
+    "dav",
+    "davs",
+    "rlogin",
+    "telnet",
+    "ssh",
+    "ws",
+    "wss",
+    "bash",
+    "wsl",
+    "outlook",
     "ms-msdt",
+    "ms-appinstaller",
+    "ms-officecmd",
+    "ms-cxh",
+    "ms-cxh-full",
+    "ms-help",
     "search-ms",
     "search",
     "res",
@@ -561,7 +694,7 @@ fn split_launch_args(raw: &str) -> Result<Vec<String>, String> {
             _ => {
                 if !in_quotes && matches!(c, '&' | '|' | ';' | '<' | '>' | '`' | '$') {
                     return Err(
-                        "Application arguments must not contain shell metacharacters".to_string()
+                        "Application arguments must not contain shell metacharacters".to_string(),
                     );
                 }
                 current.push(c);
@@ -669,9 +802,7 @@ pub fn validate_launch_target(raw: &str) -> Result<ValidatedLaunchTarget, String
                     .chars()
                     .any(|c| c.is_whitespace() || c == '"' || c == '\'')
                 {
-                    return Err(
-                        "Deep link URI must not contain whitespace or quotes".to_string()
-                    );
+                    return Err("Deep link URI must not contain whitespace or quotes".to_string());
                 }
                 return Ok(ValidatedLaunchTarget::Uri(trimmed.to_string()));
             }
@@ -862,8 +993,14 @@ pub fn validate_script_args(raw: &str) -> Result<(), String> {
             "Script arguments must be at most {MAX_SCRIPT_ARGS_LEN} characters"
         ));
     }
-    if raw.chars().any(|c| c.is_control()) {
-        return Err("Script arguments must not contain control characters".to_string());
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '&' | '|' | ';' | '<' | '>' | '`' | '^' | '%' | '!'))
+    {
+        return Err(
+            "Script arguments must not contain control characters or shell metacharacters"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -879,7 +1016,10 @@ pub fn validate_webhook_headers(headers: &BTreeMap<String, String>) -> Result<()
         if name.is_empty() || name.len() > 128 {
             return Err("Webhook header names must be between 1 and 128 characters".to_string());
         }
-        if name.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':') {
+        if name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ':')
+        {
             return Err(format!("Invalid webhook header name '{name}'"));
         }
         if v.len() > 1024 || v.chars().any(|c| c.is_control()) {
@@ -947,7 +1087,9 @@ fn validate_leaf_action(
         }
         ActionType::OpenUrl => {
             let Some(url) = params.url.as_deref() else {
-                return Err(format!("Action '{context}' (open_url) requires parameters.url"));
+                return Err(format!(
+                    "Action '{context}' (open_url) requires parameters.url"
+                ));
             };
             if params.control.is_some()
                 || params.shortcut.is_some()
@@ -1036,9 +1178,7 @@ fn validate_leaf_action(
                 ));
             }
             let Some(text) = params.text.as_deref() else {
-                return Err(format!(
-                    "Action '{context}' requires parameters.text"
-                ));
+                return Err(format!("Action '{context}' requires parameters.text"));
             };
             if params.url.is_some()
                 || params.control.is_some()
@@ -1105,9 +1245,7 @@ fn validate_leaf_action(
         }
         ActionType::ObsToggleStream | ActionType::ObsToggleRecord => {
             if target != ActionTarget::WindowsHost {
-                return Err(format!(
-                    "Action '{context}' (OBS) must target windows_host"
-                ));
+                return Err(format!("Action '{context}' (OBS) must target windows_host"));
             }
             if params.url.is_some()
                 || params.control.is_some()
@@ -1257,7 +1395,10 @@ pub fn validate_action(action: &ActionConfig) -> Result<(), String> {
     }
     let name = action.name.trim();
     if name.is_empty() || name.len() > 64 {
-        return Err(format!("Action '{}' must have a name (1..=64 chars)", action.id));
+        return Err(format!(
+            "Action '{}' must have a name (1..=64 chars)",
+            action.id
+        ));
     }
 
     match action.action_type {
@@ -1679,18 +1820,27 @@ pub fn validate_config(config: &DeckConfig) -> Result<(), String> {
         }
         let pname = profile.name.trim();
         if pname.is_empty() || pname.len() > 64 {
-            return Err(format!("Profile '{}' name must be 1..=64 chars", profile.id));
+            return Err(format!(
+                "Profile '{}' name must be 1..=64 chars",
+                profile.id
+            ));
         }
         if let Some(exe) = profile.auto_switch_exe.as_deref() {
             validate_auto_switch_exe(exe).map_err(|err| {
-                format!("Profile '{}' has invalid auto_switch_exe: {err}", profile.id)
+                format!(
+                    "Profile '{}' has invalid auto_switch_exe: {err}",
+                    profile.id
+                )
             })?;
         }
         if profile.id == config.active_profile_id {
             active_profile_found = true;
         }
         if profile.pages.is_empty() {
-            return Err(format!("Profile '{}' must have at least one page", profile.id));
+            return Err(format!(
+                "Profile '{}' must have at least one page",
+                profile.id
+            ));
         }
 
         for page in &profile.pages {
@@ -2228,8 +2378,8 @@ pub fn import_profile_from_json(
     current: &DeckConfig,
     raw_json: &str,
 ) -> Result<(DeckConfig, String, String), String> {
-    let imported: DeckConfig = serde_json::from_str(raw_json)
-        .map_err(|err| format!("Invalid profile JSON: {err}"))?;
+    let imported: DeckConfig =
+        serde_json::from_str(raw_json).map_err(|err| format!("Invalid profile JSON: {err}"))?;
     validate_config(&imported)?;
 
     let mut used_ids = collect_all_identifiers(current);
@@ -2300,12 +2450,230 @@ pub fn import_profile_from_json(
     Ok((merged, imported_profile_name, imported_profile_id))
 }
 
+/// Restricts a file's permissions to the current OS user (and SYSTEM/Administrators on Windows).
+pub fn restrict_file_to_current_user(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+            format!(
+                "Failed to set 0600 permissions on {}: {err}",
+                path.display()
+            )
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win_acl::restrict_file_to_current_user(path)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_acl {
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_INFO_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: isize,
+            desired_access: u32,
+            token_handle: *mut isize,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: isize,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            security_descriptor: *mut c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            owner_sid: *mut c_void,
+            group_sid: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    struct HandleGuard(isize);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    struct LocalMemGuard(*mut c_void);
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    fn current_user_sid_string() -> Result<String, String> {
+        let mut token: isize = 0;
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 || token == 0 {
+            return Err("OpenProcessToken failed".to_string());
+        }
+        let _token_guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_INFO_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed == 0 {
+            return Err("GetTokenInformation size query failed".to_string());
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_INFO_CLASS,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err("GetTokenInformation failed".to_string());
+        }
+
+        let token_user = unsafe { &*(buf.as_ptr() as *const TokenUser) };
+        let mut sid_str_ptr: *mut u16 = std::ptr::null_mut();
+        let ok = unsafe { ConvertSidToStringSidW(token_user.user.sid, &mut sid_str_ptr) };
+        if ok == 0 || sid_str_ptr.is_null() {
+            return Err("ConvertSidToStringSidW failed".to_string());
+        }
+        let _sid_guard = LocalMemGuard(sid_str_ptr.cast());
+
+        let mut len = 0usize;
+        unsafe {
+            while *sid_str_ptr.add(len) != 0 {
+                len += 1;
+            }
+            Ok(String::from_utf16_lossy(std::slice::from_raw_parts(
+                sid_str_ptr,
+                len,
+            )))
+        }
+    }
+
+    pub fn restrict_file_to_current_user(path: &Path) -> Result<(), String> {
+        let user_sid = current_user_sid_string()?;
+        // Protected DACL: Full Access strictly to SYSTEM, Builtin Administrators, and current user SID.
+        let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})");
+        let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
+        }
+        let _sd_guard = LocalMemGuard(sd);
+
+        let mut dacl_present: i32 = 0;
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let mut dacl_defaulted: i32 = 0;
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        };
+        if ok == 0 || dacl_present == 0 || dacl.is_null() {
+            return Err("GetSecurityDescriptorDacl failed".to_string());
+        }
+
+        let mut path_w: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let win_err = unsafe {
+            SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        if win_err != 0 {
+            return Err(format!(
+                "SetNamedSecurityInfoW failed on {} (error {win_err})",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Atomically writes any serializable JSON document to `target_path` by writing to a sibling
 /// temporary file, flushing OS buffers (`sync_all`), and renaming onto `target_path`.
-pub fn write_atomic_json_value<T: Serialize>(
-    target_path: &Path,
-    value: &T,
-) -> Result<(), String> {
+pub fn write_atomic_json_value<T: Serialize>(target_path: &Path, value: &T) -> Result<(), String> {
     if let Some(parent) = target_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("Failed to create config directory: {err}"))?;
@@ -2321,11 +2689,17 @@ pub fn write_atomic_json_value<T: Serialize>(
     let tmp_path = target_path.with_file_name(format!("{file_name}.tmp.{}", Uuid::new_v4()));
 
     let write_result = (|| -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
             .open(&tmp_path)
             .map_err(|err| format!("Failed to create temp config file: {err}"))?;
+        let _ = restrict_file_to_current_user(&tmp_path);
         file.write_all(&serialized)
             .map_err(|err| format!("Failed to write temp config file: {err}"))?;
         file.sync_all()
@@ -2334,6 +2708,7 @@ pub fn write_atomic_json_value<T: Serialize>(
 
         fs::rename(&tmp_path, target_path)
             .map_err(|err| format!("Failed to atomically replace config file: {err}"))?;
+        let _ = restrict_file_to_current_user(target_path);
         Ok(())
     })();
 
@@ -2492,9 +2867,7 @@ mod tests {
         assert!(!patch.operations.is_empty());
 
         // Stale expected_revision is rejected without mutating disk or memory.
-        let stale = store
-            .commit_update(Some(1), |prev| Ok(prev.clone()))
-            .await;
+        let stale = store.commit_update(Some(1), |prev| Ok(prev.clone())).await;
         assert!(stale.is_err());
 
         // Reloading from disk returns revision 2 and updated fields.
@@ -2506,6 +2879,9 @@ mod tests {
             reloaded_cfg.profiles[0].pages[0].buttons[0].label,
             "Ping Host!"
         );
+
+        restrict_file_to_current_user(&path).expect("apply restrictive OS ACL");
+        let _ = fs::read_to_string(&path).expect("current user retains read access");
 
         let _ = fs::remove_file(&path);
     }
@@ -2522,8 +2898,14 @@ mod tests {
         assert!(validate_launch_target("discord://-/channels/@me").is_ok());
         assert!(validate_launch_target("steam://rungameid/730").is_ok());
         assert!(validate_launch_target("  spotify://  ").is_ok());
-        assert!(validate_launch_target(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App").is_ok());
-        assert!(validate_launch_target(r"C:\Program Files\Discord\Update.exe --processStart Discord.exe").is_ok());
+        assert!(validate_launch_target(
+            r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        )
+        .is_ok());
+        assert!(validate_launch_target(
+            r"C:\Program Files\Discord\Update.exe --processStart Discord.exe"
+        )
+        .is_ok());
         let long_uri = format!("discord://{}", "a".repeat(900));
         assert!(long_uri.len() <= MAX_APP_PATH_LEN);
         assert!(validate_launch_target(&long_uri).is_ok());
@@ -2560,10 +2942,20 @@ mod tests {
         assert!(validate_button_icon("zap").is_ok());
         assert!(validate_button_icon("volume-2").is_ok());
         assert!(validate_button_icon("data:image/png;base64,iVBORw0KGgo=").is_ok());
-        assert!(validate_button_icon("data:image/jpeg;base64,/9j/4AAQ=").is_ok());
+        assert!(validate_button_icon("data:image/jpeg;base64,/9j/4AAQ").is_ok());
         assert!(validate_button_icon("data:image/x-icon;base64,AAABAAEAEBAAAA==").is_ok());
+        assert!(validate_button_icon("data:image/png;base64,PHNjcmlwdD4=").is_err());
+        assert!(validate_button_icon(
+            "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+"
+        )
+        .is_err());
+        assert!(validate_button_icon("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxjaXJjbGUgY3g9IjEiIGN5PSIxIiByPSIxIi8+PC9zdmc+").is_ok());
         assert!(validate_button_icon("data:text/html;base64,PHNjcmlwdD4=").is_err());
         assert!(validate_button_icon("data:image/png;base64,not valid!").is_err());
+        assert!(validate_script_args("-Configuration Release").is_ok());
+        assert!(validate_script_args("-x & whoami").is_err());
+        assert!(validate_launch_target("ms-appinstaller:?source=https://evil.test").is_err());
+        assert!(validate_http_url("https://example.com:99999/test").is_err());
 
         assert_eq!(parse_keyboard_shortcut("F9").unwrap(), vec!["F9"]);
         assert_eq!(parse_keyboard_shortcut("f24").unwrap(), vec!["F24"]);
@@ -2595,7 +2987,10 @@ mod tests {
     async fn button_data_url_icon_survives_patch_and_snapshot_roundtrip() {
         let path = temp_config_path("icon-roundtrip");
         let store = ConfigStore::load_or_init(path.clone()).expect("init store");
-        let data_icon = format!("data:image/png;base64,{}", "AAAA".repeat(128));
+        let data_icon = format!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB{}",
+            "AAAA".repeat(128)
+        );
 
         let (updated, patch) = store
             .commit_update(Some(1), |prev| {
@@ -2676,8 +3071,15 @@ mod tests {
 
         // Delay above MAX_SEQUENCE_DELAY_MS must fail.
         let mut bad_delay = cfg.clone();
-        bad_delay.actions.last_mut().unwrap().parameters.steps.as_mut().unwrap()[0].delay_ms =
-            MAX_SEQUENCE_DELAY_MS + 1;
+        bad_delay
+            .actions
+            .last_mut()
+            .unwrap()
+            .parameters
+            .steps
+            .as_mut()
+            .unwrap()[0]
+            .delay_ms = MAX_SEQUENCE_DELAY_MS + 1;
         assert!(validate_config(&bad_delay).is_err());
 
         // Empty sequence must fail.
@@ -2687,7 +3089,14 @@ mod tests {
 
         // Nested sequence inside sequence must fail.
         let mut nested_seq = cfg.clone();
-        nested_seq.actions.last_mut().unwrap().parameters.steps.as_mut().unwrap()[0]
+        nested_seq
+            .actions
+            .last_mut()
+            .unwrap()
+            .parameters
+            .steps
+            .as_mut()
+            .unwrap()[0]
             .action
             .action_type = ActionType::Sequence;
         assert!(validate_config(&nested_seq).is_err());
