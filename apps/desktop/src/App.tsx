@@ -95,7 +95,7 @@ export function App() {
   const [appVersion, setAppVersion] = useState<string>(() =>
     typeof __APP_VERSION__ === "string"
       ? normalizeVersion(__APP_VERSION__)
-      : "1.3.0",
+      : "1.3.1",
   );
   const checkedWhatsNewRef = useRef(false);
   const [activeTheme, setActiveTheme] = useState<ActiveAppThemePayload | null>(null);

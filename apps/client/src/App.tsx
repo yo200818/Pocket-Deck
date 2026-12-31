@@ -935,7 +935,7 @@ export function App() {
     const fallback =
       typeof __APP_VERSION__ === "string"
         ? normalizeVersion(__APP_VERSION__)
-        : "1.3.0";
+        : "1.3.1";
     if (isAndroidNative && window.PocketDeckAndroid?.getAppVersion) {
       try {
         return normalizeVersion(

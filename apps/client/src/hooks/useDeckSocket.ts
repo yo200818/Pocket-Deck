@@ -415,6 +415,7 @@ export function useDeckSocket() {
       : null,
   );
   const pairedOnSocketRef = useRef<boolean>(false);
+  const revokedRef = useRef<boolean>(false);
   const configRef = useRef<DeckConfig | null>(initialConfig);
   const revisionRef = useRef<number>(initialConfig?.revision ?? 0);
   const socketRef = useRef<WebSocket | null>(null);
@@ -604,7 +605,10 @@ export function useDeckSocket() {
 
   const resetAuthToNeedsPin = useCallback((reason: string) => {
     pairedOnSocketRef.current = false;
+    revokedRef.current = true;
     pendingPinRef.current = null;
+    clearReconnectTimer();
+    clearSyncWatchdog();
     authRef.current = null;
     savedHostRef.current = null;
     configRef.current = null;
@@ -968,6 +972,13 @@ export function useDeckSocket() {
 
       setConnectionState("disconnected");
       setLatencyMs(null);
+      if (revokedRef.current) {
+        setLastEvent(
+          serverPairingErrorRef.current ||
+            "Device access was revoked. Re-pair with a 6-digit PIN.",
+        );
+        return;
+      }
       const closeDetail = formatCloseEvent(event, wsUrl);
       setLastEvent(`${closeDetail} · retrying…`);
       if (!wasPaired && !serverPairingErrorRef.current) {
@@ -1182,6 +1193,7 @@ export function useDeckSocket() {
       const deviceName =
         rawDeviceName?.trim().slice(0, 64) || detectDefaultDeviceName();
       pendingPinRef.current = { pin: cleanPin, deviceName };
+      revokedRef.current = false;
       serverPairingErrorRef.current = null;
       setPairingError(null);
 
@@ -1205,6 +1217,7 @@ export function useDeckSocket() {
 
   const switchHostConnection = useCallback(() => {
     pairedOnSocketRef.current = false;
+    revokedRef.current = false;
     pendingPinRef.current = null;
     serverPairingErrorRef.current = null;
     usedManualIpRef.current = false;

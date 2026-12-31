@@ -22,11 +22,11 @@ use crate::actions::{
     build_rejected_action_result, validate_and_execute_action_async, ActionDeduplicator,
     ActionFingerprint, BeginOutcome, DeviceSession,
 };
+use crate::audio_mixer;
 use crate::config::{
     action_contains_mic_mute, validate_audio_path, ActionConfig, ActionType, ButtonItem,
     ConfigPatchPayload, ConfigStore, DeckConfig, SystemControlKind,
 };
-use crate::audio_mixer;
 use crate::discovery::{run_discovery_loop, HostIdentity};
 use crate::mdns::MdnsAdvertiser;
 use crate::obs::ObsClient;
@@ -40,9 +40,8 @@ use crate::protocol::{
     ActionRequestPayload, ActionStatus, ActiveAppThemePayload, AudioMixerStatePayload,
     ButtonStateEntry, ButtonStatePayload, ButtonVisualState, MediaControlPayload, MessageType,
     ObsLiveState, PairRequestPayload, PairResultPayload, ProtocolEnvelope,
-    RequestAudioMixerPayload, SetAppMutePayload, SetAppVolumePayload,
-    SetDefaultAudioDevicePayload, SetMasterVolumePayload, SyncCheckRequestPayload,
-    SystemTelemetryPayload, PROTOCOL_VERSION,
+    RequestAudioMixerPayload, SetAppMutePayload, SetAppVolumePayload, SetDefaultAudioDevicePayload,
+    SetMasterVolumePayload, SyncCheckRequestPayload, SystemTelemetryPayload, PROTOCOL_VERSION,
 };
 use crate::soundboard::{normalize_audio_key, SoundboardManager};
 use crate::telemetry::TelemetryCollector;
@@ -53,6 +52,56 @@ pub const BIND_ADDRESS: &str = "0.0.0.0:9420";
 pub const MOBILE_PAIRING_TIP: &str = "Scan with Camera -> Add to Home Screen";
 const PATCH_HISTORY_LIMIT: usize = 64;
 const BROADCAST_CAPACITY: usize = 128;
+const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_WS_CONNECTIONS: usize = 32;
+const MAX_UNPAIRED_WS_CONNECTIONS: usize = 8;
+const MAX_INFLIGHT_ACTIONS_PER_SOCKET: usize = 8;
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_PAIRED_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const WS_UNPAIRED_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const UNPAIRED_MAX_LIFETIME: Duration = Duration::from_secs(180);
+const RATE_LIMIT_PER_CONN_CAPACITY: f64 = 120.0;
+const RATE_LIMIT_PER_CONN_REFILL_PER_SEC: f64 = 120.0;
+const RATE_LIMIT_GLOBAL_CAPACITY: f64 = 600.0;
+const RATE_LIMIT_GLOBAL_REFILL_PER_SEC: f64 = 600.0;
+const MAX_CONSECUTIVE_RATE_LIMIT_DROPS: u32 = 30;
+const PAIR_ATTEMPT_WINDOW: Duration = Duration::from_secs(10);
+const MAX_PAIR_ATTEMPTS_PER_WINDOW: usize = 10;
+const MAX_MESSAGE_ID_LEN: usize = 128;
+const MAX_AUDIO_TARGET_ID_LEN: usize = 512;
+
+/// Lightweight non-blocking token-bucket rate limiter (zero extra dependencies).
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: std::time::Instant,
+}
+
+impl TokenBucket {
+    fn new(capacity: f64, refill_per_sec: f64) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec,
+            last_refill: std::time::Instant::now(),
+        }
+    }
+
+    fn allow(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[derive(RustEmbed)]
 #[folder = "../../client/dist"]
@@ -93,6 +142,7 @@ pub struct ServerRuntime {
     lan_ip: RwLock<String>,
     host_identity: HostIdentity,
     active_clients: AtomicUsize,
+    unpaired_clients: AtomicUsize,
     config_store: Arc<ConfigStore>,
     device_store: Arc<PairedDeviceStore>,
     obs_client: Arc<ObsClient>,
@@ -111,6 +161,7 @@ pub struct ServerRuntime {
     patch_history: RwLock<VecDeque<ConfigPatchPayload>>,
     broadcast_tx: broadcast::Sender<ProtocolEnvelope>,
     revoked_tx: broadcast::Sender<String>,
+    global_rate_limiter: std::sync::Mutex<TokenBucket>,
     config_changed_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
     server_stopped_tx: watch::Sender<bool>,
@@ -154,6 +205,7 @@ impl ServerRuntime {
             lan_ip: RwLock::new(detect_lan_ipv4()),
             host_identity,
             active_clients: AtomicUsize::new(0),
+            unpaired_clients: AtomicUsize::new(0),
             config_store,
             device_store,
             obs_client,
@@ -172,6 +224,10 @@ impl ServerRuntime {
             patch_history: RwLock::new(VecDeque::with_capacity(PATCH_HISTORY_LIMIT)),
             broadcast_tx,
             revoked_tx,
+            global_rate_limiter: std::sync::Mutex::new(TokenBucket::new(
+                RATE_LIMIT_GLOBAL_CAPACITY,
+                RATE_LIMIT_GLOBAL_REFILL_PER_SEC,
+            )),
             config_changed_notify: Arc::new(Notify::new()),
             shutdown_tx,
             server_stopped_tx,
@@ -264,11 +320,7 @@ impl ServerRuntime {
         if action.action_type != ActionType::Toggle {
             return false;
         }
-        let state_count = action
-            .parameters
-            .states
-            .as_deref()
-            .map_or(0, |s| s.len());
+        let state_count = action.parameters.states.as_deref().map_or(0, |s| s.len());
         if state_count < 2 {
             return false;
         }
@@ -388,9 +440,10 @@ impl ServerRuntime {
         ));
         let button_payload =
             compute_button_states(&config, mic_muted, &obs_state, &toggle_map, &playing_keys);
-        let _ = self
-            .broadcast_tx
-            .send(ProtocolEnvelope::button_state(config.revision, &button_payload));
+        let _ = self.broadcast_tx.send(ProtocolEnvelope::button_state(
+            config.revision,
+            &button_payload,
+        ));
         if let Some(app_handle) = self.app_handle.read().await.as_ref() {
             let _ = app_handle.emit("button-states-changed", &button_payload);
         }
@@ -435,10 +488,7 @@ impl ServerRuntime {
                 .all(|pair| pair[0].revision == pair[1].base_revision);
 
         if is_contiguous {
-            contiguous
-                .iter()
-                .map(ProtocolEnvelope::patch)
-                .collect()
+            contiguous.iter().map(ProtocolEnvelope::patch).collect()
         } else {
             vec![ProtocolEnvelope::snapshot(&config, reply_id)]
         }
@@ -597,11 +647,7 @@ impl ServerRuntime {
 
         if self.server_active.load(Ordering::Acquire) {
             let mut stopped_rx = self.server_stopped_tx.subscribe();
-            let _ = tokio::time::timeout(
-                timeout,
-                stopped_rx.wait_for(|stopped| *stopped),
-            )
-            .await;
+            let _ = tokio::time::timeout(timeout, stopped_rx.wait_for(|stopped| *stopped)).await;
         }
 
         if self.discovery_active.load(Ordering::Acquire) {
@@ -656,10 +702,11 @@ impl ServerRuntime {
             }
 
             let config = self.config_store.get().await;
-            let has_rules = config
-                .profiles
-                .iter()
-                .any(|p| p.auto_switch_exe.as_deref().is_some_and(|s| !s.trim().is_empty()));
+            let has_rules = config.profiles.iter().any(|p| {
+                p.auto_switch_exe
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
             let auto_create = self.settings_store.get().auto_create_page_for_new_apps;
             let has_clients = self.active_clients.load(Ordering::Acquire) > 0;
 
@@ -695,9 +742,7 @@ impl ServerRuntime {
                 }
                 let norm_exe = normalize_exe_basename(&exe_name);
                 let changed = !norm_exe.is_empty()
-                    && last_fg_exe
-                        .as_deref()
-                        .is_none_or(|prev| prev != norm_exe);
+                    && last_fg_exe.as_deref().is_none_or(|prev| prev != norm_exe);
                 if changed {
                     last_fg_exe = Some(norm_exe.clone());
 
@@ -804,9 +849,10 @@ impl ServerRuntime {
                         secondary_hex: "#5E5CE6".to_string(),
                         bg_tint_hex: "#0B0D14".to_string(),
                     };
-                    let _ = self
-                        .broadcast_tx
-                        .send(ProtocolEnvelope::active_app_theme(config.revision, &cleared));
+                    let _ = self.broadcast_tx.send(ProtocolEnvelope::active_app_theme(
+                        config.revision,
+                        &cleared,
+                    ));
                     let current_is_auto_profile = config
                         .profiles
                         .iter()
@@ -919,11 +965,23 @@ struct ClientGuard {
 }
 
 impl ClientGuard {
-    async fn connect(runtime: Arc<ServerRuntime>) -> Self {
-        runtime.active_clients.fetch_add(1, Ordering::AcqRel);
+    async fn try_connect(runtime: Arc<ServerRuntime>) -> Option<Self> {
+        let reserved =
+            runtime
+                .active_clients
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    if current < MAX_CONCURRENT_WS_CONNECTIONS {
+                        Some(current + 1)
+                    } else {
+                        None
+                    }
+                });
+        if reserved.is_err() {
+            return None;
+        }
         runtime.client_connected_notify.notify_waiters();
         runtime.emit_status().await;
-        Self { runtime }
+        Some(Self { runtime })
     }
 }
 
@@ -953,12 +1011,26 @@ async fn permissive_cors_layer(req: Request, next: Next) -> Response {
     if req.method() == Method::OPTIONS {
         return Response::builder()
             .status(StatusCode::NO_CONTENT)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
+            .header(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            )
             .header(
                 header::ACCESS_CONTROL_ALLOW_METHODS,
                 HeaderValue::from_static("GET, POST, OPTIONS"),
             )
-            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"))
+            .header(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("*"),
+            )
+            .header(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            )
+            .header(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            )
             .body(axum::body::Body::empty())
             .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response());
     }
@@ -976,6 +1048,14 @@ async fn permissive_cors_layer(req: Request, next: Next) -> Response {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
     );
     response
 }
@@ -1041,11 +1121,156 @@ fn serve_embedded_file(path: &str) -> Option<Response> {
         .ok()
 }
 
+struct UnpairedSlotGuard {
+    runtime: Arc<ServerRuntime>,
+    active: bool,
+}
+
+impl UnpairedSlotGuard {
+    fn try_acquire(runtime: Arc<ServerRuntime>) -> Option<Self> {
+        let ok =
+            runtime
+                .unpaired_clients
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    if current < MAX_UNPAIRED_WS_CONNECTIONS {
+                        Some(current + 1)
+                    } else {
+                        None
+                    }
+                });
+        if ok.is_ok() {
+            Some(Self {
+                runtime,
+                active: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            self.runtime.unpaired_clients.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for UnpairedSlotGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn is_loopback_host(host_no_port: &str) -> bool {
+    let lower = host_no_port.trim().to_ascii_lowercase();
+    if lower == "localhost" || lower == "::1" {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    if let Ok(ip) = lower.parse::<std::net::Ipv6Addr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+fn split_origin_authority(origin: &str) -> Option<(&str, &str, &str)> {
+    let trimmed = origin.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host_no_port = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    if host_no_port.is_empty() {
+        return None;
+    }
+    Some((scheme, authority, host_no_port))
+}
+
+/// Explicitly validates WebSocket `Origin` to block CSWSH from untrusted websites
+/// and arbitrary other devices on the LAN, while preserving Studio, Android, iOS,
+/// localhost dev servers, exact same-host PWA, and this host's LAN IP endpoint.
+fn is_allowed_ws_origin(origin: &str, request_host: Option<&str>, server_lan_ip: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some((scheme, authority, host_no_port)) = split_origin_authority(trimmed) else {
+        return false;
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let host_lower = host_no_port.to_ascii_lowercase();
+
+    // Exact Tauri desktop & mobile WebView origins.
+    if scheme_lower == "tauri" && host_lower == "localhost" {
+        return true;
+    }
+    if matches!(scheme_lower.as_str(), "http" | "https") && host_lower == "tauri.localhost" {
+        return true;
+    }
+    if !matches!(scheme_lower.as_str(), "http" | "https") {
+        return false;
+    }
+
+    // Exact loopback dev/local origins.
+    if is_loopback_host(&host_lower) {
+        return true;
+    }
+
+    // Exact same-host match (LAN browser PWA served directly from this host, including hostname.local:9420).
+    if let Some(req_host) = request_host {
+        if authority.eq_ignore_ascii_case(req_host.trim()) {
+            return true;
+        }
+    }
+
+    // Exact PocketDeck host LAN endpoint (<lan_ip>:9420).
+    let expected_lan_authority = format!("{}:{SERVER_PORT}", server_lan_ip.trim());
+    !server_lan_ip.trim().is_empty() && authority.eq_ignore_ascii_case(&expected_lan_authority)
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
     State(runtime): State<Arc<ServerRuntime>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, runtime))
+) -> Response {
+    if let Some(origin_val) = headers.get(header::ORIGIN) {
+        let Ok(origin_str) = origin_val.to_str() else {
+            return (StatusCode::FORBIDDEN, "Invalid Origin header").into_response();
+        };
+        let req_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        let lan_ip = runtime.lan_ip.read().await.clone();
+        if !is_allowed_ws_origin(origin_str, req_host, &lan_ip) {
+            return (StatusCode::FORBIDDEN, "Untrusted WebSocket Origin").into_response();
+        }
+    }
+
+    if runtime.active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_WS_CONNECTIONS {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Maximum concurrent WebSocket connections reached",
+        )
+            .into_response();
+    }
+
+    if runtime.unpaired_clients.load(Ordering::Acquire) >= MAX_UNPAIRED_WS_CONNECTIONS {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Maximum pending unauthenticated connections reached",
+        )
+            .into_response();
+    }
+
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, runtime))
 }
 
 async fn send_envelope(socket: &mut WebSocket, envelope: &ProtocolEnvelope) -> Result<(), ()> {
@@ -1059,13 +1284,33 @@ async fn send_envelope(socket: &mut WebSocket, envelope: &ProtocolEnvelope) -> R
 }
 
 async fn handle_socket(mut socket: WebSocket, runtime: Arc<ServerRuntime>) {
-    let _guard = ClientGuard::connect(Arc::clone(&runtime)).await;
+    let Some(_guard) = ClientGuard::try_connect(Arc::clone(&runtime)).await else {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+    let Some(mut unpaired_guard) = UnpairedSlotGuard::try_acquire(Arc::clone(&runtime)) else {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
     let mut session = DeviceSession::unpaired(Uuid::new_v4().to_string());
     let mut mixer_subscribed = false;
     let mut shutdown_rx = runtime.shutdown_tx.subscribe();
     let mut broadcast_rx = runtime.broadcast_tx.subscribe();
     let mut revoked_rx = runtime.revoked_tx.subscribe();
     let (action_tx, mut action_rx) = tokio::sync::mpsc::channel::<Vec<ProtocolEnvelope>>(32);
+    let action_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_ACTIONS_PER_SOCKET));
+    let mut conn_limiter = TokenBucket::new(
+        RATE_LIMIT_PER_CONN_CAPACITY,
+        RATE_LIMIT_PER_CONN_REFILL_PER_SEC,
+    );
+    let mut consecutive_drops: u32 = 0;
+    let mut pair_attempts: VecDeque<std::time::Instant> = VecDeque::new();
+    let connected_at = std::time::Instant::now();
+    let mut last_activity = connected_at;
+    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume the immediate first tick so we don't ping at t=0.
+    let _ = ping_interval.tick().await;
 
     struct MixerSubGuard {
         runtime: Arc<ServerRuntime>,
@@ -1088,6 +1333,32 @@ async fn handle_socket(mut socket: WebSocket, runtime: Arc<ServerRuntime>) {
             _ = async { let _ = shutdown_rx.wait_for(|shutting_down| *shutting_down).await; } => {
                 let _ = socket.send(Message::Close(None)).await;
                 break;
+            }
+            _ = ping_interval.tick() => {
+                if !session.authorized && connected_at.elapsed() > UNPAIRED_MAX_LIFETIME {
+                    let rev = runtime.config_store.revision().await;
+                    let notice = ProtocolEnvelope::error(
+                        rev,
+                        None,
+                        "pairing_timeout",
+                        "Unauthenticated connection timed out",
+                    );
+                    let _ = send_envelope(&mut socket, &notice).await;
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+                let idle_limit = if session.authorized {
+                    WS_PAIRED_IDLE_TIMEOUT
+                } else {
+                    WS_UNPAIRED_IDLE_TIMEOUT
+                };
+                if last_activity.elapsed() > idle_limit {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
             }
             Some(envelopes) = action_rx.recv() => {
                 for envelope in envelopes {
@@ -1135,50 +1406,153 @@ async fn handle_socket(mut socket: WebSocket, runtime: Arc<ServerRuntime>) {
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        let is_async_action = session.authorized
-                            && serde_json::from_str::<ProtocolEnvelope>(&text).is_ok_and(|env| {
-                                env.protocol_version == PROTOCOL_VERSION
-                                    && env.message_type == MessageType::ActionRequest
-                            });
-                        if is_async_action {
+                        last_activity = std::time::Instant::now();
+
+                        let global_ok = runtime
+                            .global_rate_limiter
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .allow();
+                        if !conn_limiter.allow() || !global_ok {
+                            consecutive_drops = consecutive_drops.saturating_add(1);
+                            let rev = runtime.config_store.revision().await;
+                            let err_env = ProtocolEnvelope::error(
+                                rev,
+                                None,
+                                "rate_limited",
+                                "Too many messages; slow down",
+                            );
+                            if send_envelope(&mut socket, &err_env).await.is_err()
+                                || consecutive_drops >= MAX_CONSECUTIVE_RATE_LIMIT_DROPS
+                            {
+                                let _ = socket.send(Message::Close(None)).await;
+                                break;
+                            }
+                            continue;
+                        }
+                        consecutive_drops = 0;
+
+                        let envelope = match parse_and_validate_envelope(&text) {
+                            Ok(env) => env,
+                            Err((code, msg, reply_to)) => {
+                                let rev = runtime.config_store.revision().await;
+                                let err_env = ProtocolEnvelope::error(rev, reply_to, code, msg);
+                                if send_envelope(&mut socket, &err_env).await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                        };
+
+                        if envelope.message_type == MessageType::PairRequest {
+                            let now = std::time::Instant::now();
+                            while let Some(front) = pair_attempts.front() {
+                                if now.duration_since(*front) > PAIR_ATTEMPT_WINDOW {
+                                    pair_attempts.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if pair_attempts.len() >= MAX_PAIR_ATTEMPTS_PER_WINDOW {
+                                let rev = runtime.config_store.revision().await;
+                                let err_env = ProtocolEnvelope::error(
+                                    rev,
+                                    Some(envelope.message_id),
+                                    "rate_limited",
+                                    "Too many pairing requests. Please wait a moment.",
+                                );
+                                if send_envelope(&mut socket, &err_env).await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            pair_attempts.push_back(now);
+                        }
+
+                        if session.authorized && envelope.message_type != MessageType::PairRequest {
+                            let still_active = match session.token_hash.as_deref() {
+                                Some(hash) => {
+                                    runtime
+                                        .device_store
+                                        .is_device_hash_active(&session.device_id, hash)
+                                        .await
+                                }
+                                None => false,
+                            };
+                            if !still_active {
+                                session.revoke();
+                                let rev = runtime.config_store.revision().await;
+                                let notice = ProtocolEnvelope::error(
+                                    rev,
+                                    Some(envelope.message_id),
+                                    "device_revoked",
+                                    "Device access was revoked from PocketDeck Desktop",
+                                );
+                                let _ = send_envelope(&mut socket, &notice).await;
+                                let _ = socket.send(Message::Close(None)).await;
+                                break;
+                            }
+                        }
+
+                        if session.authorized && envelope.message_type == MessageType::ActionRequest {
+                            let Ok(permit) = Arc::clone(&action_semaphore).try_acquire_owned() else {
+                                let rev = runtime.config_store.revision().await;
+                                let err_env = ProtocolEnvelope::error(
+                                    rev,
+                                    Some(envelope.message_id),
+                                    "rate_limited",
+                                    "Too many concurrent action requests",
+                                );
+                                if send_envelope(&mut socket, &err_env).await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            };
                             let rt = Arc::clone(&runtime);
                             let mut sess = session.clone();
                             let tx = action_tx.clone();
-                            let text_owned = text.to_string();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 let mut ignored_mixer_sub = false;
-                                let responses = handle_client_text(
+                                let responses = handle_client_envelope(
                                     &rt,
                                     &mut sess,
                                     &mut ignored_mixer_sub,
-                                    &text_owned,
+                                    envelope,
                                 )
                                 .await;
                                 let _ = tx.send(responses).await;
                             });
                         } else {
-                            let responses = handle_client_text(
+                            let responses = handle_client_envelope(
                                 &runtime,
                                 &mut session,
                                 &mut mixer_subscribed,
-                                &text,
+                                envelope,
                             )
                             .await;
+                            if session.authorized {
+                                unpaired_guard.release();
+                            }
                             if mixer_subscribed != mixer_guard.active {
                                 runtime.set_client_mixer_subscription(mixer_subscribed);
                                 mixer_guard.active = mixer_subscribed;
                             }
-                            for envelope in responses {
-                                if send_envelope(&mut socket, &envelope).await.is_err() {
+                            for env in responses {
+                                if send_envelope(&mut socket, &env).await.is_err() {
                                     return;
                                 }
                             }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
+                        last_activity = std::time::Instant::now();
                         if socket.send(Message::Pong(payload)).await.is_err() {
                             break;
                         }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_activity = std::time::Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(_)) => {}
@@ -1189,38 +1563,72 @@ async fn handle_socket(mut socket: WebSocket, runtime: Arc<ServerRuntime>) {
     }
 }
 
+fn parse_and_validate_envelope(
+    text: &str,
+) -> Result<ProtocolEnvelope, (&'static str, String, Option<String>)> {
+    if text.len() > MAX_WS_MESSAGE_BYTES {
+        return Err((
+            "message_too_large",
+            format!("Message exceeds {MAX_WS_MESSAGE_BYTES} byte limit"),
+            None,
+        ));
+    }
+    let envelope = serde_json::from_str::<ProtocolEnvelope>(text).map_err(|err| {
+        (
+            "invalid_message",
+            format!("Malformed envelope: {err}"),
+            None,
+        )
+    })?;
+
+    if envelope.message_id.is_empty()
+        || envelope.message_id.len() > MAX_MESSAGE_ID_LEN
+        || envelope.message_id.chars().any(|c| c.is_control())
+    {
+        return Err((
+            "invalid_message",
+            format!("message_id must be 1..={MAX_MESSAGE_ID_LEN} printable characters"),
+            None,
+        ));
+    }
+
+    if envelope.protocol_version != PROTOCOL_VERSION {
+        return Err((
+            "unsupported_protocol",
+            format!(
+                "Unsupported protocol_version {}; expected {}",
+                envelope.protocol_version, PROTOCOL_VERSION
+            ),
+            Some(envelope.message_id),
+        ));
+    }
+
+    Ok(envelope)
+}
+
+#[cfg(test)]
 async fn handle_client_text(
     runtime: &Arc<ServerRuntime>,
     session: &mut DeviceSession,
     mixer_subscribed: &mut bool,
     text: &str,
 ) -> Vec<ProtocolEnvelope> {
-    let envelope = match serde_json::from_str::<ProtocolEnvelope>(text) {
+    let envelope = match parse_and_validate_envelope(text) {
         Ok(env) => env,
-        Err(err) => {
+        Err((code, msg, reply_to)) => {
             let rev = runtime.config_store.revision().await;
-            return vec![ProtocolEnvelope::error(
-                rev,
-                None,
-                "invalid_message",
-                format!("Malformed envelope: {err}"),
-            )];
+            return vec![ProtocolEnvelope::error(rev, reply_to, code, msg)];
         }
     };
+    handle_client_envelope(runtime, session, mixer_subscribed, envelope).await
+}
 
-    if envelope.protocol_version != PROTOCOL_VERSION {
-        let rev = runtime.config_store.revision().await;
-        return vec![ProtocolEnvelope::error(
-            rev,
-            Some(envelope.message_id),
-            "unsupported_protocol",
-            format!(
-                "Unsupported protocol_version {}; expected {}",
-                envelope.protocol_version, PROTOCOL_VERSION
-            ),
-        )];
-    }
-
+async fn handle_client_envelope(
+    runtime: &Arc<ServerRuntime>,
+    session: &mut DeviceSession,
+    mixer_subscribed: &mut bool,
+    envelope: ProtocolEnvelope,
+) -> Vec<ProtocolEnvelope> {
     if !session.authorized {
         if envelope.message_type != MessageType::PairRequest {
             let rev = runtime.config_store.revision().await;
@@ -1234,12 +1642,35 @@ async fn handle_client_text(
         return handle_pair_request(runtime, session, &envelope.message_id, envelope.payload).await;
     }
 
+    if envelope.message_type != MessageType::PairRequest {
+        let still_active = match session.token_hash.as_deref() {
+            Some(hash) => {
+                runtime
+                    .device_store
+                    .is_device_hash_active(&session.device_id, hash)
+                    .await
+            }
+            None => false,
+        };
+        if !still_active {
+            session.revoke();
+            let rev = runtime.config_store.revision().await;
+            return vec![ProtocolEnvelope::error(
+                rev,
+                Some(envelope.message_id),
+                "device_revoked",
+                "Device access was revoked from PocketDeck Desktop",
+            )];
+        }
+    }
+
     match envelope.message_type {
         MessageType::PairRequest => {
             handle_pair_request(runtime, session, &envelope.message_id, envelope.payload).await
         }
         MessageType::SyncCheck => {
-            let Ok(req) = serde_json::from_value::<SyncCheckRequestPayload>(envelope.payload) else {
+            let Ok(req) = serde_json::from_value::<SyncCheckRequestPayload>(envelope.payload)
+            else {
                 let rev = runtime.config_store.revision().await;
                 return vec![ProtocolEnvelope::error(
                     rev,
@@ -1261,12 +1692,18 @@ async fn handle_client_text(
             ));
             let button_payload =
                 compute_button_states(&config, mic_muted, &obs_state, &toggle_map, &playing_keys);
-            responses.push(ProtocolEnvelope::button_state(config.revision, &button_payload));
+            responses.push(ProtocolEnvelope::button_state(
+                config.revision,
+                &button_payload,
+            ));
             if let Some(theme) = runtime.current_theme().await {
                 responses.push(ProtocolEnvelope::active_app_theme(config.revision, &theme));
             }
             if let Some(telemetry) = runtime.latest_telemetry().await {
-                responses.push(ProtocolEnvelope::system_telemetry(config.revision, &telemetry));
+                responses.push(ProtocolEnvelope::system_telemetry(
+                    config.revision,
+                    &telemetry,
+                ));
             }
             responses
         }
@@ -1280,10 +1717,25 @@ async fn handle_client_text(
                     "Invalid ACTION_REQUEST payload",
                 )];
             };
+            if req.button_id.is_empty()
+                || req.button_id.len() > 64
+                || req.action_id.is_empty()
+                || req.action_id.len() > 64
+                || req.device_token.len() > 256
+            {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "ACTION_REQUEST field length out of bounds",
+                )];
+            }
             handle_action_request(runtime, session, &envelope.message_id, &req).await
         }
         MessageType::RequestAudioMixer => {
-            let Ok(req) = serde_json::from_value::<RequestAudioMixerPayload>(envelope.payload) else {
+            let Ok(req) = serde_json::from_value::<RequestAudioMixerPayload>(envelope.payload)
+            else {
                 let rev = runtime.config_store.revision().await;
                 return vec![ProtocolEnvelope::error(
                     rev,
@@ -1311,6 +1763,20 @@ async fn handle_client_text(
                     "Invalid SET_APP_VOLUME payload",
                 )];
             };
+            if !req.volume.is_finite()
+                || req
+                    .id
+                    .as_deref()
+                    .is_some_and(|s| s.len() > MAX_AUDIO_TARGET_ID_LEN)
+            {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid SET_APP_VOLUME field bounds",
+                )];
+            }
             let vol = req.volume.clamp(0.0, 1.0);
             // Non-blocking enqueue into the coalescing Core Audio worker thread —
             // never block the WebSocket loop or trigger a full mixer snapshot storm on drag ticks.
@@ -1327,6 +1793,19 @@ async fn handle_client_text(
                     "Invalid SET_APP_MUTE payload",
                 )];
             };
+            if req
+                .id
+                .as_deref()
+                .is_some_and(|s| s.len() > MAX_AUDIO_TARGET_ID_LEN)
+            {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid SET_APP_MUTE field bounds",
+                )];
+            }
             let id = req.id.clone();
             let pid = req.pid;
             let muted = req.muted;
@@ -1348,6 +1827,19 @@ async fn handle_client_text(
                     "Invalid SET_MASTER_VOLUME payload",
                 )];
             };
+            if req.volume.is_some_and(|v| !v.is_finite())
+                || req.target.as_deref().is_some_and(|t| {
+                    !t.eq_ignore_ascii_case("mic") && !t.eq_ignore_ascii_case("master")
+                })
+            {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid SET_MASTER_VOLUME field bounds",
+                )];
+            }
             let is_mic = req
                 .target
                 .as_deref()
@@ -1386,6 +1878,18 @@ async fn handle_client_text(
                     "Invalid SET_DEFAULT_AUDIO_DEVICE payload",
                 )];
             };
+            if req.device_id.trim().is_empty()
+                || req.device_id.len() > MAX_AUDIO_TARGET_ID_LEN
+                || req.device_id.chars().any(|c| c.is_control())
+            {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid SET_DEFAULT_AUDIO_DEVICE device_id",
+                )];
+            }
             let device_id = req.device_id;
             let data_flow = req.data_flow;
             let result = tokio::task::spawn_blocking(move || {
@@ -1578,11 +2082,8 @@ async fn handle_pair_request(
                         });
                     }
                 }
-                *session = DeviceSession::paired(
-                    info.device_id.clone(),
-                    info.device_name.clone(),
-                    token,
-                );
+                *session =
+                    DeviceSession::paired(info.device_id.clone(), info.device_name.clone(), token);
                 runtime.emit_paired_devices().await;
                 reply(PairResultPayload {
                     paired: true,
@@ -1644,8 +2145,7 @@ async fn handle_action_request(
         .validate_action_token(&req.device_token, &runtime.device_store)
         .await
     {
-        let rejected =
-            build_rejected_action_result(message_id, req, "unauthorized", reason, false);
+        let rejected = build_rejected_action_result(message_id, req, "unauthorized", reason, false);
         return vec![ProtocolEnvelope::action_result(
             current_rev,
             Some(message_id.to_string()),
@@ -2127,7 +2627,9 @@ mod tests {
 
         let info = runtime.pairing_info().await.expect("pairing info");
         assert_eq!(info.pin.len(), 6);
-        assert!(info.pairing_url.ends_with(&format!(":9420/deck?pin={}", info.pin)));
+        assert!(info
+            .pairing_url
+            .ends_with(&format!(":9420/deck?pin={}", info.pin)));
         assert!(info.qr_svg.contains("<svg "));
 
         let _ = std::fs::remove_file(cfg_path);
@@ -2221,7 +2723,10 @@ mod tests {
         assert_eq!(reauth[0].payload["paired"], true);
 
         // Revoke device -> live session2 ACTION_REQUEST fails immediately via DeviceSession hook.
-        assert!(runtime.revoke_paired_device(&device_id).await.expect("revoke"));
+        assert!(runtime
+            .revoke_paired_device(&device_id)
+            .await
+            .expect("revoke"));
         let action_after_revoke = serde_json::json!({
             "protocol_version": PROTOCOL_VERSION,
             "revision": 1,
@@ -2235,13 +2740,15 @@ mod tests {
             }
         })
         .to_string();
-        let revoked_res =
-            handle_client_text(&runtime, &mut session2, &mut mixer_sub2, &action_after_revoke)
-                .await;
-        let revoked_payload: ActionResultPayload =
-            serde_json::from_value(revoked_res[0].payload.clone()).expect("payload");
-        assert_eq!(revoked_payload.status, ActionStatus::Rejected);
-        assert_eq!(revoked_payload.code.as_deref(), Some("unauthorized"));
+        let revoked_res = handle_client_text(
+            &runtime,
+            &mut session2,
+            &mut mixer_sub2,
+            &action_after_revoke,
+        )
+        .await;
+        assert_eq!(revoked_res[0].message_type, MessageType::Error);
+        assert_eq!(revoked_res[0].payload["code"], "device_revoked");
 
         let _ = std::fs::remove_file(cfg_path);
         let _ = std::fs::remove_file(dev_path);
@@ -2386,15 +2893,24 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(runtime.snapshot().await.status, ServerLifecycleStatus::Running);
+        assert_eq!(
+            runtime.snapshot().await.status,
+            ServerLifecycleStatus::Running
+        );
 
         runtime.shutdown_and_wait(Duration::from_secs(2)).await;
         server_task.await.expect("server task joined");
-        assert_eq!(runtime.snapshot().await.status, ServerLifecycleStatus::Stopped);
+        assert_eq!(
+            runtime.snapshot().await.status,
+            ServerLifecycleStatus::Stopped
+        );
 
         // Immediately rebinding the same port must succeed with zero orphaned listener.
         let rebound = TcpListener::bind(bound_addr).await;
-        assert!(rebound.is_ok(), "port {bound_addr} was still held after shutdown");
+        assert!(
+            rebound.is_ok(),
+            "port {bound_addr} was still held after shutdown"
+        );
 
         let _ = std::fs::remove_file(cfg_path);
         let _ = std::fs::remove_file(dev_path);
@@ -2403,7 +2919,9 @@ mod tests {
 
     #[test]
     fn computes_live_obs_button_states_and_matches_auto_switch_profiles() {
-        use crate::config::{default_config, ActionParameters, ActionTarget, GridConfig, Page, Profile};
+        use crate::config::{
+            default_config, ActionParameters, ActionTarget, GridConfig, Page, Profile,
+        };
         use std::collections::BTreeMap;
 
         let mut cfg = default_config();
@@ -2415,7 +2933,10 @@ mod tests {
             pages: vec![Page {
                 id: "pg-obs".to_string(),
                 name: "OBS".to_string(),
-                grid: GridConfig { columns: 2, rows: 2 },
+                grid: GridConfig {
+                    columns: 2,
+                    rows: 2,
+                },
                 buttons: vec![
                     ButtonItem {
                         id: "btn-live".to_string(),
@@ -2520,7 +3041,8 @@ mod tests {
             current_scene: Some("Gaming".to_string()),
             muted_inputs,
         };
-        let payload = compute_button_states(&cfg, Some(false), &obs, &HashMap::new(), &HashSet::new());
+        let payload =
+            compute_button_states(&cfg, Some(false), &obs, &HashMap::new(), &HashSet::new());
         let state_of = |id: &str| {
             payload
                 .states
@@ -2603,9 +3125,11 @@ mod tests {
         )
         .await;
         assert_eq!(res.status, ActionStatus::Succeeded);
-        assert!(runtime
-            .advance_toggle_index_if_applicable(&cfg, &btn_id, "act-toggle-1")
-            .await);
+        assert!(
+            runtime
+                .advance_toggle_index_if_applicable(&cfg, &btn_id, "act-toggle-1")
+                .await
+        );
         assert_eq!(runtime.get_toggle_index(&btn_id).await, 1);
 
         let payload = runtime.current_button_states_payload().await;
@@ -2756,5 +3280,248 @@ mod tests {
         assert_eq!(match_auto_switch_profile(&cfg, ""), None);
         assert_eq!(match_auto_switch_profile(&cfg, "   "), None);
         assert_eq!(find_home_profile_id(&cfg).as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn ws_origin_validation_allows_legit_origins_and_blocks_external() {
+        let lan_ip = "192.168.1.5";
+        // Explicit trusted origins allowed.
+        assert!(is_allowed_ws_origin(
+            "http://tauri.localhost",
+            Some("192.168.1.5:9420"),
+            lan_ip
+        ));
+        assert!(is_allowed_ws_origin(
+            "https://tauri.localhost",
+            Some("192.168.1.5:9420"),
+            lan_ip
+        ));
+        assert!(is_allowed_ws_origin(
+            "tauri://localhost",
+            Some("192.168.1.5:9420"),
+            lan_ip
+        ));
+        assert!(is_allowed_ws_origin(
+            "http://localhost:1420",
+            Some("127.0.0.1:9420"),
+            lan_ip
+        ));
+        assert!(is_allowed_ws_origin(
+            "http://127.0.0.1:5173",
+            Some("127.0.0.1:9420"),
+            lan_ip
+        ));
+        assert!(is_allowed_ws_origin(
+            "http://192.168.1.5:9420",
+            Some("192.168.1.5:9420"),
+            lan_ip
+        ));
+        assert!(is_allowed_ws_origin(
+            "http://desktop.local:9420",
+            Some("desktop.local:9420"),
+            lan_ip
+        ));
+
+        // Broad LAN / arbitrary .local / untrusted external origins blocked.
+        assert!(!is_allowed_ws_origin(
+            "http://192.168.1.99:8000",
+            Some("192.168.1.5:9420"),
+            lan_ip
+        ));
+        assert!(!is_allowed_ws_origin(
+            "http://10.0.0.12:9420",
+            Some("192.168.1.5:9420"),
+            lan_ip
+        ));
+        assert!(!is_allowed_ws_origin(
+            "http://evil.local:9420",
+            Some("192.168.1.5:9420"),
+            lan_ip
+        ));
+        assert!(!is_allowed_ws_origin(
+            "http://192.168.1.5:8080",
+            Some("192.168.1.5:9420"),
+            lan_ip
+        ));
+        assert!(!is_allowed_ws_origin(
+            "https://evil.example",
+            Some("192.168.1.5:9420"),
+            lan_ip
+        ));
+        assert!(!is_allowed_ws_origin(
+            "null",
+            Some("192.168.1.5:9420"),
+            lan_ip
+        ));
+        assert!(!is_allowed_ws_origin(
+            "javascript:alert(1)",
+            Some("192.168.1.5:9420"),
+            lan_ip
+        ));
+    }
+
+    #[tokio::test]
+    async fn live_websocket_revocation_disconnects_and_blocks_reconnect() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let (runtime, cfg_path, dev_path, obs_path) = test_runtime("live-revoke-e2e");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let bound_addr = listener.local_addr().expect("local addr");
+
+        let rt_clone = Arc::clone(&runtime);
+        let server_task = tokio::spawn(async move {
+            rt_clone.serve_listener(listener, false).await;
+        });
+
+        for _ in 0..40 {
+            if runtime.snapshot().await.status == ServerLifecycleStatus::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let pin = runtime.pairing_info().await.expect("pairing info").pin;
+        let ws_url = format!("ws://{bound_addr}/ws");
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect");
+
+        let pair_req = serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "revision": 0,
+            "message_id": "pair-live-1",
+            "type": "PAIR_REQUEST",
+            "payload": { "pin": pin, "device_name": "Revoke Test Phone" }
+        })
+        .to_string();
+        ws_stream
+            .send(WsMessage::Text(pair_req.into()))
+            .await
+            .expect("send pair");
+
+        let pair_reply_raw = ws_stream.next().await.expect("reply").expect("ws ok");
+        let pair_env: ProtocolEnvelope =
+            serde_json::from_str(pair_reply_raw.to_text().expect("text")).expect("json");
+        let pair_res: PairResultPayload =
+            serde_json::from_value(pair_env.payload).expect("pair result");
+        assert!(pair_res.paired);
+        let device_id = pair_res.device_id.expect("device_id");
+        let token = pair_res.device_token.expect("device_token");
+
+        // Revoke device on host -> open socket must receive device_revoked error and close.
+        assert!(runtime
+            .revoke_paired_device(&device_id)
+            .await
+            .expect("revoke"));
+        let revoked_raw = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("timely revoke notice")
+            .expect("frame")
+            .expect("ws ok");
+        let revoked_env: ProtocolEnvelope =
+            serde_json::from_str(revoked_raw.to_text().expect("text")).expect("json");
+        assert_eq!(revoked_env.message_type, MessageType::Error);
+        assert_eq!(revoked_env.payload["code"], "device_revoked");
+
+        let close_frame = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("timely close");
+        assert!(matches!(close_frame, None | Some(Ok(WsMessage::Close(_)))));
+
+        // Attempting to reconnect using the revoked token must fail with invalid_token.
+        let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("reconnect socket");
+        let reauth_req = serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "revision": 0,
+            "message_id": "reauth-revoked",
+            "type": "PAIR_REQUEST",
+            "payload": { "device_token": token, "device_id": device_id }
+        })
+        .to_string();
+        ws2.send(WsMessage::Text(reauth_req.into()))
+            .await
+            .expect("send reauth");
+        let reauth_raw = ws2.next().await.expect("reauth reply").expect("ws ok");
+        let reauth_env: ProtocolEnvelope =
+            serde_json::from_str(reauth_raw.to_text().expect("text")).expect("json");
+        assert_eq!(reauth_env.message_type, MessageType::PairResult);
+        assert_eq!(reauth_env.payload["paired"], false);
+        assert_eq!(reauth_env.payload["code"], "invalid_token");
+
+        runtime.shutdown_and_wait(Duration::from_secs(2)).await;
+        server_task.await.expect("server task joined");
+
+        let _ = std::fs::remove_file(cfg_path);
+        let _ = std::fs::remove_file(dev_path);
+        let _ = std::fs::remove_file(obs_path);
+    }
+
+    #[test]
+    fn token_bucket_allows_burst_and_limits_flood() {
+        let mut bucket = TokenBucket::new(5.0, 0.0);
+        for _ in 0..5 {
+            assert!(bucket.allow());
+        }
+        assert!(!bucket.allow());
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_message_id_non_finite_volume_and_revoked_non_action_messages() {
+        let (runtime, cfg_path, dev_path, obs_path) = test_runtime("hardening-gates");
+        let mut session = DeviceSession::unpaired("sock-h");
+        let (device_id, _token) = pair_test_session(&runtime, &mut session).await;
+
+        let bad_id = serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "revision": 1,
+            "message_id": "",
+            "type": "PING",
+            "payload": {}
+        })
+        .to_string();
+        let mut mixer_sub = false;
+        let res = handle_client_text(&runtime, &mut session, &mut mixer_sub, &bad_id).await;
+        assert_eq!(res[0].message_type, MessageType::Error);
+        assert_eq!(res[0].payload["code"], "invalid_message");
+
+        // Invalid target name on SET_MASTER_VOLUME must be rejected.
+        let bad_target = serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "revision": 1,
+            "message_id": "bad-target-1",
+            "type": "SET_MASTER_VOLUME",
+            "payload": { "target": "speaker_unknown", "volume": 0.5 }
+        })
+        .to_string();
+        let res = handle_client_text(&runtime, &mut session, &mut mixer_sub, &bad_target).await;
+        assert_eq!(res[0].message_type, MessageType::Error);
+        assert_eq!(res[0].payload["code"], "invalid_payload");
+
+        // Revoking the device immediately blocks non-ACTION_REQUEST protected messages.
+        assert!(runtime
+            .revoke_paired_device(&device_id)
+            .await
+            .expect("revoke"));
+        let sync_after_revoke = serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "revision": 1,
+            "message_id": "sync-revoked",
+            "type": "SYNC_CHECK",
+            "payload": { "last_revision": 1 }
+        })
+        .to_string();
+        let res =
+            handle_client_text(&runtime, &mut session, &mut mixer_sub, &sync_after_revoke).await;
+        assert_eq!(res[0].message_type, MessageType::Error);
+        assert_eq!(res[0].payload["code"], "device_revoked");
+
+        let _ = std::fs::remove_file(cfg_path);
+        let _ = std::fs::remove_file(dev_path);
+        let _ = std::fs::remove_file(obs_path);
     }
 }

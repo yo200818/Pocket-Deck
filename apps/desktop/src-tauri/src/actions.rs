@@ -265,7 +265,10 @@ fn validate_action_request_preamble<'a>(
     if !session.can_execute_actions() {
         return Err(reject(
             "unauthorized",
-            format!("Device '{}' is not authorized to execute host actions", session.device_id),
+            format!(
+                "Device '{}' is not authorized to execute host actions",
+                session.device_id
+            ),
         ));
     }
 
@@ -282,7 +285,10 @@ fn validate_action_request_preamble<'a>(
     let Some(button) = find_button_by_id(config, &req.button_id) else {
         return Err(reject(
             "button_not_found",
-            format!("Button '{}' does not exist in active configuration", req.button_id),
+            format!(
+                "Button '{}' does not exist in active configuration",
+                req.button_id
+            ),
         ));
     };
 
@@ -322,7 +328,10 @@ fn validate_action_request_preamble<'a>(
     if action.action_type == ActionType::SystemMonitor {
         return Err(reject(
             "monitor_not_executable",
-            format!("System monitor '{}' renders live telemetry on the client", action.id),
+            format!(
+                "System monitor '{}' renders live telemetry on the client",
+                action.id
+            ),
         ));
     }
 
@@ -385,7 +394,13 @@ pub fn validate_and_execute_action(
     req: &ActionRequestPayload,
     request_message_id: &str,
 ) -> ActionResultPayload {
-    validate_and_execute_with_runner(session, config, req, request_message_id, execute_allowlisted)
+    validate_and_execute_with_runner(
+        session,
+        config,
+        req,
+        request_message_id,
+        execute_allowlisted,
+    )
 }
 
 #[cfg(test)]
@@ -546,7 +561,9 @@ async fn execute_single_leaf_async(
                     .as_deref()
                     .ok_or_else(|| "Missing audio_path".to_string())?;
                 let volume = parameters.volume.unwrap_or(100).min(100);
-                let mode = parameters.playback_mode.unwrap_or(AudioPlaybackMode::Overlap);
+                let mode = parameters
+                    .playback_mode
+                    .unwrap_or(AudioPlaybackMode::Overlap);
                 let key = button_id.unwrap_or_else(|| {
                     validate_audio_path(audio_path)
                         .map(|p| normalize_audio_key(&p))
@@ -774,15 +791,14 @@ fn execute_leaf_action(
         ActionType::Soundboard | ActionType::StopAudio => {
             Err("Audio actions must be executed via SoundboardManager".to_string())
         }
-        ActionType::Toggle => {
-            Err("Toggle actions must be executed asynchronously via execute_allowlisted_async".to_string())
-        }
-        ActionType::Sequence => {
-            Err("Sequences must be executed asynchronously via execute_allowlisted_async".to_string())
-        }
-        ActionType::Folder => {
-            Err("Folder actions are handled on the client".to_string())
-        }
+        ActionType::Toggle => Err(
+            "Toggle actions must be executed asynchronously via execute_allowlisted_async"
+                .to_string(),
+        ),
+        ActionType::Sequence => Err(
+            "Sequences must be executed asynchronously via execute_allowlisted_async".to_string(),
+        ),
+        ActionType::Folder => Err("Folder actions are handled on the client".to_string()),
         ActionType::ObsToggleStream
         | ActionType::ObsToggleRecord
         | ActionType::ObsSetScene
@@ -866,7 +882,10 @@ pub fn extract_app_icon(app_path: &str) -> Result<String, String> {
         }
     };
     if !path.is_file() {
-        return Err(format!("Application executable not found: {}", path.display()));
+        return Err(format!(
+            "Application executable not found: {}",
+            path.display()
+        ));
     }
     platform::extract_app_icon(&path)
 }
@@ -889,8 +908,110 @@ pub fn get_foreground_process_exe_name() -> Option<String> {
     platform::get_foreground_process_info().map(|(exe, _path)| exe)
 }
 
+pub fn redact_sensitive_text(input: &str) -> String {
+    let mut out = input.to_string();
+
+    // Redact query-string pin parameters (e.g. ?pin=123456 or &pin=123456).
+    for prefix in ["?pin=", "&pin=", "pin="] {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].to_ascii_lowercase().find(prefix) {
+            let start = search_from + rel;
+            let val_start = start + prefix.len();
+            // Avoid rewriting unrelated words like "spin=".
+            if prefix == "pin=" && start > 0 {
+                let prev = out.as_bytes()[start - 1];
+                if prev.is_ascii_alphanumeric() || prev == b'_' {
+                    search_from = val_start;
+                    continue;
+                }
+            }
+            let val_end = out[val_start..]
+                .find(|c: char| !c.is_ascii_digit())
+                .map_or(out.len(), |off| val_start + off);
+            if val_end > val_start {
+                out.replace_range(val_start..val_end, "[REDACTED]");
+                search_from = val_start + "[REDACTED]".len();
+            } else {
+                search_from = val_start;
+            }
+        }
+    }
+
+    // Redact sensitive JSON string fields regardless of casing.
+    const JSON_SECRET_KEYS: &[&str] = &[
+        "device_token",
+        "token_hash",
+        "pairing_token",
+        "pairingtoken",
+        "token",
+        "pin",
+        "password",
+        "secret",
+        "authentication",
+        "authorization",
+        "private_key",
+        "privatekey",
+    ];
+    for key in JSON_SECRET_KEYS {
+        let needle = format!("\"{key}\"");
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].to_ascii_lowercase().find(&needle) {
+            let key_start = search_from + rel;
+            let after_key = key_start + needle.len();
+            let ws_end = out[after_key..]
+                .find(|c: char| !c.is_ascii_whitespace())
+                .map_or(out.len(), |off| after_key + off);
+            if ws_end < out.len() && out.as_bytes()[ws_end] == b':' {
+                let after_colon = ws_end + 1;
+                let val_ws_end = out[after_colon..]
+                    .find(|c: char| !c.is_ascii_whitespace())
+                    .map_or(out.len(), |off| after_colon + off);
+                if val_ws_end < out.len() && out.as_bytes()[val_ws_end] == b'"' {
+                    let str_start = val_ws_end + 1;
+                    let mut i = str_start;
+                    let bytes = out.as_bytes();
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        out.replace_range(str_start..i, "[REDACTED]");
+                        search_from = str_start + "[REDACTED]".len() + 1;
+                        continue;
+                    }
+                }
+            }
+            search_from = after_key;
+        }
+    }
+
+    // Redact HTTP Bearer / Authorization header values.
+    let mut auth_search = 0usize;
+    while let Some(rel) = out[auth_search..].to_ascii_lowercase().find("bearer ") {
+        let val_start = auth_search + rel + "bearer ".len();
+        let val_end = out[val_start..]
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',' || c == ';')
+            .map_or(out.len(), |off| val_start + off);
+        if val_end > val_start && &out[val_start..val_end] != "[REDACTED]" {
+            out.replace_range(val_start..val_end, "[REDACTED]");
+            auth_search = val_start + "[REDACTED]".len();
+        } else {
+            auth_search = val_start;
+        }
+    }
+
+    out
+}
+
 pub fn append_log(tag: &str, message: &str) {
-    platform::append_log(tag, message);
+    let redacted = redact_sensitive_text(message);
+    platform::append_log(tag, &redacted);
 }
 
 pub fn read_diagnostic_log() -> Result<String, String> {
@@ -904,7 +1025,8 @@ pub fn install_panic_hook() {
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "unknown location".to_string());
-        append_log("panic", &format!("PANIC at {location}: {info}"));
+        let redacted = redact_sensitive_text(&info.to_string());
+        append_log("panic", &format!("PANIC at {location}: {redacted}"));
         prev(info);
     }));
 }
@@ -1018,8 +1140,8 @@ pub fn parse_start_apps_json(raw: &str) -> Result<Vec<StoreAppInfo>, String> {
     if trimmed.is_empty() || trimmed == "null" {
         return Ok(Vec::new());
     }
-    let val: serde_json::Value =
-        serde_json::from_str(trimmed).map_err(|err| format!("Failed to parse StartApps JSON: {err}"))?;
+    let val: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|err| format!("Failed to parse StartApps JSON: {err}"))?;
     let items: Vec<&serde_json::Value> = match &val {
         serde_json::Value::Array(arr) => arr.iter().collect(),
         obj @ serde_json::Value::Object(_) => vec![obj],
@@ -1251,13 +1373,8 @@ fn detect_image_mime(bytes: &[u8], content_type: Option<&str>) -> Option<&'stati
     if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
         return Some("image/x-icon");
     }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let trimmed = text.trim_start();
-        if trimmed.starts_with("<svg")
-            || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
-        {
-            return Some("image/svg+xml");
-        }
+    if crate::config::is_safe_svg_bytes(bytes) {
+        return Some("image/svg+xml");
     }
     let ct = content_type?.to_ascii_lowercase();
     if ct.contains("image/png") {
@@ -1266,7 +1383,7 @@ fn detect_image_mime(bytes: &[u8], content_type: Option<&str>) -> Option<&'stati
         Some("image/jpeg")
     } else if ct.contains("image/webp") {
         Some("image/webp")
-    } else if ct.contains("image/svg+xml") {
+    } else if ct.contains("image/svg+xml") && crate::config::is_safe_svg_bytes(bytes) {
         Some("image/svg+xml")
     } else if ct.contains("image/x-icon") || ct.contains("image/vnd.microsoft.icon") {
         Some("image/x-icon")
@@ -1419,18 +1536,8 @@ mod platform {
         ) -> i32;
         fn TranslateMessage(lp_msg: *const WinMsg) -> i32;
         fn DispatchMessageW(lp_msg: *const WinMsg) -> isize;
-        fn PostThreadMessageW(
-            id_thread: u32,
-            msg: u32,
-            w_param: usize,
-            l_param: isize,
-        ) -> i32;
-        fn SetTimer(
-            hwnd: isize,
-            n_id_event: usize,
-            u_elapse: u32,
-            lp_timer_func: usize,
-        ) -> usize;
+        fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn SetTimer(hwnd: isize, n_id_event: usize, u_elapse: u32, lp_timer_func: usize) -> usize;
         fn KillTimer(hwnd: isize, u_id_event: usize) -> i32;
         fn GetForegroundWindow() -> isize;
         fn SetForegroundWindow(hwnd: isize) -> i32;
@@ -1465,11 +1572,7 @@ mod platform {
         fn GetLastError() -> u32;
         fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
-        fn OpenProcess(
-            dw_desired_access: u32,
-            b_inherit_handle: i32,
-            dw_process_id: u32,
-        ) -> isize;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
         fn QueryFullProcessImageNameW(
             h_process: isize,
             dw_flags: u32,
@@ -1552,7 +1655,8 @@ mod platform {
                 GetWindowThreadProcessId(hwnd, &mut pid)
             };
 
-            let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_fg =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
             let attached_target = target_tid != 0
                 && target_tid != cur_tid
                 && target_tid != fg_tid
@@ -2002,12 +2106,12 @@ mod platform {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-        {
-            let _ = writeln!(file, "[{secs}] [{tag}] {message}");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        if let Ok(mut file) = opts.open(&log_path) {
+            let _ = crate::config::restrict_file_to_current_user(&log_path);
+            let safe_message = super::redact_sensitive_text(message);
+            let _ = writeln!(file, "[{secs}] [{tag}] {safe_message}");
         }
     }
 
@@ -2104,7 +2208,9 @@ mod platform {
                 while *self.0.add(len) != 0 {
                     len += 1;
                 }
-                Some(String::from_utf16_lossy(std::slice::from_raw_parts(self.0, len)))
+                Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                    self.0, len,
+                )))
             }
         }
     }
@@ -2404,7 +2510,10 @@ mod platform {
         match target {
             crate::config::ValidatedLaunchTarget::Executable { path, args } => {
                 if !path.is_file() {
-                    return Err(format!("Application executable not found: {}", path.display()));
+                    return Err(format!(
+                        "Application executable not found: {}",
+                        path.display()
+                    ));
                 }
                 let is_exe = path
                     .extension()
@@ -2680,6 +2789,20 @@ mod platform {
                 c
             }
             "bat" => {
+                if let Some(raw_args) = args {
+                    if raw_args.chars().any(|c| {
+                        c.is_control()
+                            || matches!(
+                                c,
+                                '&' | '|' | ';' | '<' | '>' | '`' | '^' | '%' | '!' | '"'
+                            )
+                    }) {
+                        return Err(
+                            "Batch script arguments must not contain cmd.exe metacharacters or quotes"
+                                .to_string(),
+                        );
+                    }
+                }
                 let mut c = Command::new("cmd.exe");
                 c.arg("/C").arg(path);
                 for a in &parsed_args {
@@ -2742,7 +2865,7 @@ mod platform {
             crate::config::WebhookMethod::Post => "POST",
             crate::config::WebhookMethod::Put => "PUT",
         };
-        let agent_w: Vec<u16> = "PocketDeck/1.2\0".encode_utf16().collect();
+        let agent_w: Vec<u16> = "PocketDeck/1.3.1\0".encode_utf16().collect();
         let mut session = unsafe {
             WinHttpOpen(
                 agent_w.as_ptr(),
@@ -3041,7 +3164,12 @@ mod platform {
 
         let mut rgba = Vec::with_capacity(pixel_bytes);
         if let Some(mask) = mask_bgra {
-            for (px, mpx) in raw_bgra.as_chunks::<4>().0.iter().zip(mask.as_chunks::<4>().0) {
+            for (px, mpx) in raw_bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(mask.as_chunks::<4>().0)
+            {
                 let opaque = mpx[0] == 0 && mpx[1] == 0 && mpx[2] == 0;
                 rgba.push(px[2]);
                 rgba.push(px[1]);
@@ -3103,7 +3231,7 @@ mod platform {
         const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
         const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
         const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
-        const WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS: u32 = 2;
+        const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
         const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1;
         const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
         const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
@@ -3174,7 +3302,7 @@ mod platform {
         }
         let _req_guard = HandleGuard(req);
 
-        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         unsafe {
             WinHttpSetOption(
                 req,
@@ -3184,17 +3312,8 @@ mod platform {
             );
         }
 
-        let sent = unsafe {
-            WinHttpSendRequest(
-                req,
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-            )
-        };
+        let sent =
+            unsafe { WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) };
         if sent == 0 {
             return Err("Failed to send HTTP request for favicon".to_string());
         }
@@ -3244,12 +3363,7 @@ mod platform {
             let to_read = chunk.len().min(max_bytes - out.len()) as u32;
             let mut read_bytes: u32 = 0;
             let ok = unsafe {
-                WinHttpReadData(
-                    req,
-                    chunk.as_mut_ptr().cast(),
-                    to_read,
-                    &mut read_bytes,
-                )
+                WinHttpReadData(req, chunk.as_mut_ptr().cast(), to_read, &mut read_bytes)
             };
             if ok == 0 || read_bytes == 0 {
                 break;
@@ -3435,7 +3549,7 @@ mod platform {
             let hhook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, hmod, 0) };
             if hhook == 0 {
                 let _ = ready_tx.send(Err(
-                    "Failed to install Windows low-level keyboard hook".to_string(),
+                    "Failed to install Windows low-level keyboard hook".to_string()
                 ));
                 return;
             }
@@ -3724,9 +3838,13 @@ mod tests {
         };
 
         let unauthorized = DeviceSession::unpaired("dev-1");
-        let res = validate_and_execute_with_runner(&unauthorized, &cfg, &req, "m1", |_, _| {
-            unreachable!()
-        });
+        let res = validate_and_execute_with_runner(
+            &unauthorized,
+            &cfg,
+            &req,
+            "m1",
+            |_, _| unreachable!(),
+        );
         assert_eq!(res.status, ActionStatus::Rejected);
         assert_eq!(res.code.as_deref(), Some("unauthorized"));
 
@@ -3735,18 +3853,25 @@ mod tests {
             source_revision: 99,
             ..req.clone()
         };
-        let res = validate_and_execute_with_runner(&ok_session, &cfg, &stale_req, "m2", |_, _| {
-            unreachable!()
-        });
+        let res = validate_and_execute_with_runner(
+            &ok_session,
+            &cfg,
+            &stale_req,
+            "m2",
+            |_, _| unreachable!(),
+        );
         assert_eq!(res.status, ActionStatus::Rejected);
         assert_eq!(res.code.as_deref(), Some("revision_mismatch"));
 
         let mut disabled_cfg = cfg.clone();
         disabled_cfg.actions[0].enabled = false;
-        let res =
-            validate_and_execute_with_runner(&ok_session, &disabled_cfg, &req, "m3", |_, _| {
-                unreachable!()
-            });
+        let res = validate_and_execute_with_runner(
+            &ok_session,
+            &disabled_cfg,
+            &req,
+            "m3",
+            |_, _| unreachable!(),
+        );
         assert_eq!(res.status, ActionStatus::Rejected);
         assert_eq!(res.code.as_deref(), Some("action_disabled"));
 
@@ -3804,7 +3929,9 @@ mod tests {
             action_type: ActionType::HostPing,
             parameters: Default::default(),
         };
-        assert!(test_allowlisted_action_with_runner(&bad_target, 1, |_, _| unreachable!()).is_err());
+        assert!(
+            test_allowlisted_action_with_runner(&bad_target, 1, |_, _| unreachable!()).is_err()
+        );
 
         let bad_url = ActionConfig {
             id: "act-bad-url".to_string(),
@@ -3902,7 +4029,10 @@ mod tests {
                     "Unexpected mic status message: {first_msg}"
                 );
                 let expected_after_first = first_msg == "Microphone muted";
-                assert_eq!(platform::is_default_microphone_muted(), Some(expected_after_first));
+                assert_eq!(
+                    platform::is_default_microphone_muted(),
+                    Some(expected_after_first)
+                );
                 let second_msg = platform::toggle_default_microphone_mute()
                     .expect("Restoring original microphone mute state should succeed");
                 assert_ne!(first_msg, second_msg);
@@ -4019,16 +4149,18 @@ mod tests {
             columns: 3,
             rows: 3,
         };
-        cfg.profiles[0].pages[0].buttons.push(crate::config::ButtonItem {
-            id: "btn-folder".to_string(),
-            label: "Tools".to_string(),
-            icon: Some("folder".to_string()),
-            color: Some("#FF9F0A".to_string()),
-            row: 2,
-            col: 0,
-            action_id: Some("act-folder".to_string()),
-            secondary_action_id: None,
-        });
+        cfg.profiles[0].pages[0]
+            .buttons
+            .push(crate::config::ButtonItem {
+                id: "btn-folder".to_string(),
+                label: "Tools".to_string(),
+                icon: Some("folder".to_string()),
+                color: Some("#FF9F0A".to_string()),
+                row: 2,
+                col: 0,
+                action_id: Some("act-folder".to_string()),
+                secondary_action_id: None,
+            });
 
         let session = DeviceSession::paired("dev-1", "Phone", "tok");
         let nested_req = ActionRequestPayload {
@@ -4109,5 +4241,18 @@ mod tests {
         let parsed = parse_start_apps_json(array).expect("array parses");
         let names: Vec<&str> = parsed.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, vec!["Calculator", "Spotify"]);
+    }
+
+    #[test]
+    fn redact_sensitive_text_masks_tokens_pins_passwords_and_bearer_headers() {
+        let sample = r#"url=http://192.168.1.5:9420/deck?pin=123456 {"device_token":"abcdef0123456789","password":"secret!","pin":"654321"} Authorization: Bearer my-secret-jwt-value spin=42"#;
+        let redacted = redact_sensitive_text(sample);
+        assert!(!redacted.contains("123456"));
+        assert!(!redacted.contains("abcdef0123456789"));
+        assert!(!redacted.contains("secret!"));
+        assert!(!redacted.contains("654321"));
+        assert!(!redacted.contains("my-secret-jwt-value"));
+        assert!(redacted.contains("spin=42"));
+        assert!(redacted.contains("[REDACTED]"));
     }
 }
