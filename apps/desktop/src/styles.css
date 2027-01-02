@@ -1,19 +1,52 @@
+/* All editor surfaces use the same pair of neutral scales. The hardware
+   stays graphite so keys look the same in Studio and on the controller. */
 :root {
-  --canvas: #050506;
-  --panel: #0b0b0d;
-  --raise: #141417;
-  --line: rgba(255, 255, 255, 0.07);
-  --line-2: rgba(255, 255, 255, 0.11);
-  --text: #f5f5f7;
-  --muted: #8e8e93;
-  --faint: #5a5a60;
-  --blue: #0a84ff;
-  --green: #30d158;
-  --red: #ff453a;
-  --rim: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  color-scheme: light;
+  --canvas: #f0f1f4;
+  --panel: #fff;
+  --rail-bg: #fafafb;
+  --raise: #f5f6f8;
+  --hover: #eaecf0;
+  --line: #e1e3e8;
+  --line-2: #d6d9e0;
+  --text: #191c23;
+  --ink: #333842;
+  --muted: #545b69;
+  --faint: #646c79;
+  --accent: #225ede;
+  --accent-soft: #174ec6;
+  --accent-wash: #e5edff;
+  --action: #205ddd;
+  --action-hover: #154fc7;
+  --green: #168352;
+  --red: #b92e31;
+  --warn-bg: #fff8e6;
+  --warn-border: #e5b84b;
+  --warn-ink: #7a4f00;
+  --badge-new-bg: #e7f6ee;
+  --badge-new-ink: #11663f;
+  --badge-new-border: #b6dfc8;
+  --badge-fixed-bg: #e5edff;
+  --badge-fixed-ink: #174ec6;
+  --badge-fixed-border: #bdd2ff;
+  --badge-improved-bg: #f3ecff;
+  --badge-improved-ink: #642cb3;
+  --badge-improved-border: #d6c2f5;
+  --blue: var(--accent);
+  --rim: 0 1px 2px #14223a08;
+  --field: var(--panel);
+  --shadow: 0 12px 48px #1624401a, 0 3px 9px #1624400f;
+  --mark-ink: #fff;
+  --mark-dot: #6ea0ff;
+  --bar: 64px;
+  --rail: clamp(218px, 16.8vw, 286px);
+  --inspect: clamp(336px, 24.5vw, 408px);
+  --pad: clamp(18px, 1.52vw, 26px);
+  --control: 41px;
+  --space: 21px;
   --font-sans: "Inter", system-ui, sans-serif;
   --sans: "Inter", system-ui, sans-serif;
-  --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
 }
 
 * {
@@ -139,11 +172,24 @@ svg.i {
 }
 
 .server {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 7px;
   font-size: 12px;
   color: var(--muted);
+  border-radius: 999px;
+  padding: 5px 8px;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.server:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.server:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .server code {
@@ -1483,6 +1529,11 @@ body.deck-dragging * {
   cursor: pointer;
 }
 
+.range:focus-visible {
+  outline: 2px solid var(--accent, var(--blue));
+  outline-offset: 3px;
+}
+
 .range::-webkit-slider-thumb {
   -webkit-appearance: none;
   width: 16px;
@@ -2004,25 +2055,43 @@ textarea.input {
   pointer-events: none;
 }
 
+/* Live playing soundboard pulse (GPU-only pseudo-element opacity/transform) */
 .cap.is-playing {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 0 0 1px color-mix(in srgb, var(--c) 70%, transparent),
+    0 0 0 2px color-mix(in srgb, var(--c) 38%, transparent),
+    0 6px 16px -4px color-mix(in srgb, var(--c) 50%, transparent);
+}
+
+.cap.is-playing::after,
+.slot .cap.is-playing::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    90% 70% at 50% 100%,
+    color-mix(in srgb, var(--c) 40%, transparent),
+    transparent 74%
+  );
+  box-shadow:
+    inset 0 0 0 2px color-mix(in srgb, var(--c) 90%, #ffffff),
+    inset 0 0 14px color-mix(in srgb, var(--c) 35%, transparent);
+  pointer-events: none;
+  will-change: opacity, transform;
   animation: soundPulse 1.3s ease-in-out infinite;
 }
 
 @keyframes soundPulse {
   0%,
   100% {
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.16),
-      inset 0 0 0 1px color-mix(in srgb, var(--c) 65%, transparent),
-      0 0 0 2px color-mix(in srgb, var(--c) 35%, transparent),
-      0 6px 16px -4px color-mix(in srgb, var(--c) 50%, transparent);
+    opacity: 0.35;
+    transform: scale(0.985);
   }
   50% {
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.24),
-      inset 0 0 0 1.5px color-mix(in srgb, var(--c) 90%, #ffffff),
-      0 0 0 4px color-mix(in srgb, var(--c) 45%, transparent),
-      0 8px 20px -2px color-mix(in srgb, var(--c) 65%, transparent);
+    opacity: 1;
+    transform: scale(1);
   }
 }
 
@@ -2279,15 +2348,15 @@ textarea.input {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-height: 0;
   opacity: 0;
-  transition: opacity 0.14s ease, max-height 0.14s ease;
+  transform: translateY(-2px);
+  transition: opacity 0.14s ease, transform 0.14s ease;
 }
 
 .auto-page-row:hover .auto-page-meta small,
 .auto-page-row:focus-visible .auto-page-meta small {
-  max-height: 16px;
   opacity: 0.78;
+  transform: translateY(0);
 }
 
 .auto-page-badge {
@@ -2873,7 +2942,7 @@ textarea.input {
   background: #16181e;
   border: 1px solid #252830;
   color: #f5f5f7;
-  font-family: "Inter", system-ui, sans-serif;
+  font-family: var(--sans);
   flex: none;
   z-index: 15;
 }
@@ -2984,42 +3053,6 @@ textarea.input {
   cursor: default;
 }
 
-/* All editor surfaces use the same pair of neutral scales. The hardware
-   stays graphite so keys look the same in Studio and on the controller. */
-:root {
-  color-scheme: light;
-  --canvas: #f0f1f4;
-  --panel: #fff;
-  --rail-bg: #fafafb;
-  --raise: #f5f6f8;
-  --hover: #eaecf0;
-  --line: #e1e3e8;
-  --line-2: #d6d9e0;
-  --text: #191c23;
-  --ink: #333842;
-  --muted: #545b69;
-  --faint: #646c79;
-  --accent: #225ede;
-  --accent-soft: #174ec6;
-  --accent-wash: #e5edff;
-  --action: #205ddd;
-  --action-hover: #154fc7;
-  --green: #168352;
-  --red: #b92e31;
-  --blue: var(--accent);
-  --rim: 0 1px 2px #14223a08;
-  --field: var(--panel);
-  --shadow: 0 12px 48px #1624401a, 0 3px 9px #1624400f;
-  --mark-ink: #fff;
-  --mark-dot: #6ea0ff;
-  --bar: 64px;
-  --rail: clamp(218px, 16.8vw, 286px);
-  --inspect: clamp(336px, 24.5vw, 408px);
-  --pad: clamp(18px, 1.52vw, 26px);
-  --control: 41px;
-  --space: 21px;
-  --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-}
 :root[data-studio-theme="dark"] {
   color-scheme: dark;
   --canvas: #111215;
@@ -3040,6 +3073,18 @@ textarea.input {
   --action-hover: #3166e2;
   --green: #5ec698;
   --red: #ff8b8c;
+  --warn-bg: rgba(255, 196, 61, 0.14);
+  --warn-border: rgba(255, 196, 61, 0.42);
+  --warn-ink: #ffd666;
+  --badge-new-bg: rgba(48, 209, 88, 0.16);
+  --badge-new-ink: #7ee787;
+  --badge-new-border: rgba(48, 209, 88, 0.34);
+  --badge-fixed-bg: rgba(100, 160, 255, 0.16);
+  --badge-fixed-ink: #a0beff;
+  --badge-fixed-border: rgba(100, 160, 255, 0.34);
+  --badge-improved-bg: rgba(191, 130, 255, 0.16);
+  --badge-improved-ink: #d9b6ff;
+  --badge-improved-border: rgba(191, 130, 255, 0.34);
   --rim: inset 0 1px #ffffff07;
   --field: #26272c;
   --mark-ink: #202124;
@@ -3068,8 +3113,8 @@ button:disabled {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.app :is(input, textarea, select):focus {
-  box-shadow: 0 0 0 1px var(--accent);
+.app :is(input, textarea, select):focus-visible {
+  box-shadow: none;
 }
 .app .icon-btn {
   width: 36px;
@@ -3518,10 +3563,28 @@ button:disabled {
   overscroll-behavior: contain;
 }
 .stage-foot {
-  font-size: 0.81rem;
+  font-size: 0.78rem;
   color: var(--muted);
   position: absolute;
-  bottom: 4px;
+  bottom: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.stage-foot .stage-hint kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  line-height: 1.3;
+  color: var(--ink);
+  background: var(--raise);
+  border: 1px solid var(--line-2);
 }
 .stage-foot .hidden-note {
   color: var(--red);
@@ -4333,7 +4396,6 @@ input[type="checkbox"] {
     inset: 0;
     background: #0009;
   }
-  .server,
   .brand .divider {
     display: none;
   }
@@ -4803,15 +4865,25 @@ input[type="checkbox"] {
 .app .sub-label {
   color: var(--muted);
 }
-.app
-  :is(
-    .whatsnew-badge,
-    .whatsnew-badge.is-improved,
-    .whatsnew-badge.is-new,
-    .whatsnew-badge.is-fixed
-  ) {
-  background: var(--accent-wash);
-  color: var(--accent-soft);
+.app .whatsnew-head,
+.app .whatsnew-foot,
+.app .whatsnew-history {
+  border-color: var(--line);
+}
+.app .whatsnew-badge.is-new {
+  background: var(--badge-new-bg);
+  color: var(--badge-new-ink);
+  border-color: var(--badge-new-border);
+}
+.app .whatsnew-badge.is-fixed {
+  background: var(--badge-fixed-bg);
+  color: var(--badge-fixed-ink);
+  border-color: var(--badge-fixed-border);
+}
+.app .whatsnew-badge.is-improved {
+  background: var(--badge-improved-bg);
+  color: var(--badge-improved-ink);
+  border-color: var(--badge-improved-border);
 }
 .app .whatsnew-got-it:hover {
   background: var(--action-hover);
@@ -4843,7 +4915,6 @@ input[type="checkbox"] {
 }
 @media (max-width: 1080px) {
   .brand .divider,
-  .server,
   .active-app-chip {
     display: none;
   }
@@ -5545,14 +5616,18 @@ input[type="checkbox"] {
     --key-lift: 1;
   }
 }
-.demo-screen{padding:0 14px;border-radius:26px;background:#202124;border:1px solid #494b51;width:min(436px,96vw);max-width:98vw;max-height:98dvh;color:white;font-family:Inter,sans-serif}
+.demo-screen{padding:0 14px;border-radius:26px;background:#202124;border:1px solid #494b51;width:min(436px,96vw);max-width:98vw;max-height:98dvh;color:white;font-family:var(--sans)}
 .demo-screen::backdrop{background:#050507bd;backdrop-filter:blur(6px)}
 .demo-screen div{display:flex;align-items:center;justify-content:space-between;padding-left:6px;height:54px}
 .demo-screen button{font-size:24px;height:44px;width:44px}
 .demo-screen iframe{display:block;border:1px solid #37383d;width:100%;height:min(800px,calc(94dvh - 104px));border-radius:16px;background:#101113}
 .demo-screen p{font-size:13px;text-align:center;color:#cbcbd2}
 .demo-phone{background:none;box-shadow:none;border-color:transparent}
-@media(max-width:1100px){.server,.brand .divider{display:none}}
+@media(max-width:1100px){
+  .brand .divider{display:none}
+  .server{width:28px;height:28px;padding:0;justify-content:center;border-radius:50%}
+  .server .server-label,.server code{display:none}
+}
 @media(max-width:940px){.demo-phone .wide-label{display:none}}
 @media(max-width:410px){.top-actions{gap:0}}
 
@@ -5869,4 +5944,200 @@ input[type="checkbox"] {
 .app .dropdown-item[data-highlighted="true"] {
   background: var(--hover);
   color: var(--text);
+}
+
+/* ---------- Hardware Tray Monitor Scoped Tokens (Light & Dark Safe) ---------- */
+.tray {
+  --hw-ink: #f5f5f7;
+  --hw-sub: rgba(235, 235, 245, 0.78);
+  --hw-good: #6ee7b7;
+  --hw-warn: #ffd666;
+  --hw-crit: #ff8a80;
+}
+.tray .mon-val,
+.tray .mon-net-line {
+  color: var(--hw-ink);
+}
+.tray .mon-net-line.is-primary {
+  color: var(--c, var(--hw-ink));
+}
+.tray .mon-net-line.is-secondary {
+  color: rgba(245, 245, 247, 0.86);
+}
+.tray .mon-sub {
+  color: var(--hw-sub);
+}
+.tray .mon-ring-fill {
+  stroke: var(--c, var(--accent));
+}
+.tray .mon-ring-text {
+  color: var(--hw-ink);
+}
+.tray .mon-tile[data-level="good"] .mon-val {
+  color: var(--hw-good);
+}
+.tray .mon-tile[data-level="warn"] .mon-ring-fill {
+  stroke: var(--hw-warn);
+}
+.tray .mon-tile[data-level="warn"] .mon-ring-text {
+  color: var(--hw-warn);
+}
+.tray .mon-tile[data-level="crit"] .mon-ring-fill {
+  stroke: var(--hw-crit);
+}
+.tray .mon-tile[data-level="crit"] .mon-ring-text,
+.tray .mon-tile[data-level="crit"] .mon-val {
+  color: var(--hw-crit);
+}
+
+/* ---------- Pairing Panel Semantic Classes (Light & Dark Safe) ---------- */
+.app .pair-key-id {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.app .pair-lock-icon {
+  color: var(--green);
+  flex: none;
+}
+.app .pair-trust-wrap {
+  margin-top: 8px;
+}
+.app .pair-trust-body {
+  text-align: left;
+  margin-top: 6px;
+  line-height: 1.48;
+  color: var(--ink);
+  background: var(--raise);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 11px;
+}
+.app .pair-trust-actions {
+  margin-top: 8px;
+}
+.app .pair-repair-banner {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-ink);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+}
+.app .pair-device-icon {
+  background: var(--raise);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  cursor: default;
+}
+.app .pair-repair-badge {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-ink);
+  vertical-align: middle;
+}
+.app .pair-confirm-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+.app .revoke.is-confirm {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
+.app .pair-cancel-btn {
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+/* ---------- Studio Settings Popover Hierarchy ---------- */
+.app .settings-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.app .settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.app .settings-section + .settings-section {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.app .settings-section-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--faint);
+}
+.app .settings-menu-btn {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 0 11px;
+  height: 34px;
+  border-radius: 8px;
+  transition: background 120ms ease, border-color 120ms ease, transform 90ms ease;
+}
+.app .settings-menu-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.app .settings-dev-details {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.app .settings-dev-details > summary {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 0;
+  user-select: none;
+}
+.app .settings-dev-details > summary::-webkit-details-marker {
+  display: none;
+}
+.app .settings-dev-details > summary::after {
+  content: "▸";
+  font-size: 11px;
+  color: var(--faint);
+  transition: transform 140ms ease;
+}
+.app .settings-dev-details[open] > summary::after {
+  transform: rotate(90deg);
+}
+.app .settings-dev-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.app .settings-dev-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.app .obs-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }

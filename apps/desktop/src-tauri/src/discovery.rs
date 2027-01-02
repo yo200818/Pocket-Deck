@@ -81,16 +81,31 @@ pub struct DiscoveryBeacon {
     pub pc_name: String,
     pub port: u16,
     pub version: String,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_sha256: Option<String>,
 }
 
 impl DiscoveryBeacon {
+    #[cfg(test)]
     pub fn for_host(identity: &HostIdentity, ws_port: u16) -> Self {
+        Self::for_host_with_tls(identity, ws_port, None)
+    }
+
+    pub fn for_host_with_tls(
+        identity: &HostIdentity,
+        ws_port: u16,
+        public_key_sha256: Option<String>,
+    ) -> Self {
         Self {
             service: DISCOVERY_SERVICE_NAME.to_string(),
             pc_id: identity.pc_id.clone(),
             pc_name: identity.pc_name.clone(),
             port: ws_port,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            tls: public_key_sha256.is_some(),
+            public_key_sha256,
         }
     }
 
@@ -132,6 +147,7 @@ pub async fn run_discovery_loop(
     identity: HostIdentity,
     ws_port: u16,
     lan_ip: String,
+    public_key_sha256: Option<String>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     let bind_addr = format!("0.0.0.0:{DISCOVERY_PORT}");
@@ -143,7 +159,7 @@ pub async fn run_discovery_loop(
         }
     };
 
-    run_discovery_on_socket(socket, identity, ws_port, lan_ip, shutdown_rx).await;
+    run_discovery_on_socket(socket, identity, ws_port, lan_ip, public_key_sha256, shutdown_rx).await;
 }
 
 pub async fn run_discovery_on_socket(
@@ -151,9 +167,10 @@ pub async fn run_discovery_on_socket(
     identity: HostIdentity,
     ws_port: u16,
     lan_ip: String,
+    public_key_sha256: Option<String>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let payload = DiscoveryBeacon::for_host(&identity, ws_port).to_json_bytes();
+    let payload = DiscoveryBeacon::for_host_with_tls(&identity, ws_port, public_key_sha256).to_json_bytes();
     let targets = compute_broadcast_targets(&lan_ip, DISCOVERY_PORT);
     let mut interval = tokio::time::interval(DISCOVERY_BROADCAST_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -256,6 +273,7 @@ mod tests {
             identity.clone(),
             9420,
             "127.0.0.1".to_string(),
+            Some("a".repeat(64)),
             rx,
         ));
 

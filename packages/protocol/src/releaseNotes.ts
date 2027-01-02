@@ -15,6 +15,48 @@ export const LAST_SEEN_VERSION_STORAGE_KEY = "pocketdeck_last_seen_version";
 
 export const RELEASE_NOTES: readonly ReleaseNoteEntry[] = [
   {
+    version: "1.4.0",
+    date: "Jan 2027",
+    highlights: [
+      {
+        tag: "New",
+        text: "End-to-end TLS 1.3 encryption (WSS/HTTPS via rustls) replaces unencrypted port 9420 traffic with zero silent downgrade, paired with a permanent DPAPI-protected Windows host identity and public-key pinning.",
+      },
+      {
+        tag: "New",
+        text: "Cryptographically verified pairing: QR codes carry a single-use credential and host public-key fingerprint, while 6-digit PIN pairing uses SPAKE2 with 60-second expiry, single-use rotation, and 5-attempt/30s cooldown.",
+      },
+      {
+        tag: "New",
+        text: "Android Keystore-backed encrypted vault and native TLS 1.3 WSS client keep device auth tokens and host trust credentials completely out of WebView JavaScript and localStorage, with blanket cleartext traffic disabled.",
+      },
+      {
+        tag: "New",
+        text: "Long-press any supported deck button to open a dedicated live control page with sliders, real-time readouts, and a consistent Back button that preserves your active page and connection state.",
+      },
+      {
+        tag: "New",
+        text: "Expanded real-time resource monitoring tiles (CPU per-core sparkline/clock/temp, GPU/VRAM, RAM, Disk drives & R/W throughput, Network adapters, and laptop Battery/power).",
+      },
+      {
+        tag: "New",
+        text: "Reactive Microphone button animates live from Windows Core Audio peak levels (zero audio recording) with distinct Idle, Speaking, and Muted states.",
+      },
+      {
+        tag: "New",
+        text: "Dedicated Discord & Supported Apps Voice Mixer with per-user volume (0–200%) and mute controls via local Discord RPC (with clean fallback to Windows per-app Core Audio sliders).",
+      },
+      {
+        tag: "New",
+        text: "PC Approval Relay forwards user-mode confirmation prompts to your phone with single-use request IDs and countdown timers. Elevated Windows UAC dialogs remain isolated and display as informational notices only.",
+      },
+      {
+        tag: "Fixed",
+        text: "Fixed drag-and-drop button reordering in PocketDeck Studio using pointer capture, disabled WebView2 native OLE drag interception, timestamped click suppression, and serialized revision-safe swaps.",
+      },
+    ],
+  },
+  {
     version: "1.3.1",
     date: "Dec 2026",
     highlights: [

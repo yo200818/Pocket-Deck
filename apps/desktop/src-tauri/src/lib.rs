@@ -7,10 +7,13 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, Tray
 use tauri::{Manager, RunEvent, State, WindowEvent};
 
 mod actions;
+mod approval_relay;
 mod audio_mixer;
 mod config;
+mod discord_mixer;
 mod discovery;
 mod mdns;
+mod mic_level;
 mod obs;
 mod pairing;
 mod profile_generator;
@@ -19,6 +22,11 @@ mod server;
 mod soundboard;
 mod telemetry;
 mod theme_extractor;
+mod tls;
+
+use approval_relay::ApprovalRelayManager;
+use discord_mixer::{DiscordMixerManager, DiscordRpcSettings, DISCORD_SETTINGS_FILE_NAME};
+use tls::{HostTlsIdentityManager, HostTlsMetadata, HOST_TLS_IDENTITY_FILE_NAME};
 
 use config::{
     action_contains_mic_mute, build_exported_profile_config, collect_referenced_action_ids,
@@ -347,6 +355,92 @@ fn start_shortcut_recording(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn stop_shortcut_recording() {
     actions::stop_shortcut_recording();
+}
+
+#[tauri::command]
+async fn get_host_tls_metadata(
+    runtime: State<'_, Arc<ServerRuntime>>,
+) -> Result<HostTlsMetadata, String> {
+    Ok(runtime.tls_manager().metadata().await)
+}
+
+#[tauri::command]
+async fn export_host_cert_pem(
+    runtime: State<'_, Arc<ServerRuntime>>,
+) -> Result<String, String> {
+    Ok(runtime.tls_manager().cert_pem().await)
+}
+
+#[tauri::command]
+async fn rotate_host_identity(
+    runtime: State<'_, Arc<ServerRuntime>>,
+) -> Result<HostTlsMetadata, String> {
+    let lan_ip = runtime.snapshot().await.lan_ip;
+    let meta = runtime.tls_manager().rotate_identity(&lan_ip).await?;
+    Ok(meta)
+}
+
+#[tauri::command]
+async fn get_discord_rpc_settings(
+    runtime: State<'_, Arc<ServerRuntime>>,
+) -> Result<DiscordRpcSettings, String> {
+    Ok(runtime.discord_mixer().settings().await)
+}
+
+#[tauri::command]
+async fn save_discord_rpc_settings(
+    runtime: State<'_, Arc<ServerRuntime>>,
+    settings: DiscordRpcSettings,
+) -> Result<DiscordRpcSettings, String> {
+    let saved = runtime.discord_mixer().update_settings(settings).await?;
+    let _ = runtime.broadcast_discord_mixer_now().await;
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn list_pending_approvals(
+    runtime: State<'_, Arc<ServerRuntime>>,
+) -> Result<Vec<protocol::ApprovalRequestPayload>, String> {
+    Ok(runtime.approval_relay().list_pending().await)
+}
+
+#[tauri::command]
+async fn send_test_approval_prompt(
+    runtime: State<'_, Arc<ServerRuntime>>,
+    title: Option<String>,
+    detail: Option<String>,
+    elevated_only: Option<bool>,
+) -> Result<protocol::ApprovalRequestPayload, String> {
+    let is_uac = elevated_only.unwrap_or(false);
+    let (req, _rx) = runtime
+        .approval_relay()
+        .submit_request(
+            if is_uac { "Windows UAC" } else { "PocketDeck Studio" },
+            title.unwrap_or_else(|| {
+                if is_uac {
+                    "Admin prompt waiting on PC".to_string()
+                } else {
+                    "Confirm action from phone".to_string()
+                }
+            }),
+            detail.or_else(|| {
+                Some(if is_uac {
+                    "Elevated Windows prompts cannot be approved remotely. Please check your PC screen.".to_string()
+                } else {
+                    "Tap Approve or Deny on your phone to test the encrypted approval relay.".to_string()
+                })
+            }),
+            if is_uac {
+                protocol::ApprovalKind::UacNotice
+            } else {
+                protocol::ApprovalKind::Integration
+            },
+            60,
+            is_uac,
+        )
+        .await;
+    runtime.broadcast_approval_request(&req).await;
+    Ok(req)
 }
 
 #[tauri::command]
@@ -680,6 +774,18 @@ pub fn run() {
             let settings_store = Arc::new(StudioSettingsStore::load_or_init(settings_path));
             let identity_path = app_data_dir.join(HOST_IDENTITY_FILE_NAME);
             let host_identity = HostIdentity::load_or_init(identity_path);
+            let tls_path = app_data_dir.join(HOST_TLS_IDENTITY_FILE_NAME);
+            let initial_lan_ip = server::detect_lan_ipv4();
+            let tls_manager = HostTlsIdentityManager::load_or_init(
+                tls_path,
+                &host_identity.pc_id,
+                &host_identity.pc_name,
+                &initial_lan_ip,
+            )
+            .map_err(std::io::Error::other)?;
+            let discord_path = app_data_dir.join(DISCORD_SETTINGS_FILE_NAME);
+            let discord_mixer = DiscordMixerManager::load_or_init(discord_path);
+            let approval_relay = ApprovalRelayManager::new();
             let runtime = ServerRuntime::new(
                 Arc::clone(&config_store),
                 Arc::clone(&device_store),
@@ -687,6 +793,9 @@ pub fn run() {
                 Arc::clone(&theme_cache),
                 Arc::clone(&settings_store),
                 host_identity,
+                Arc::clone(&tls_manager),
+                Arc::clone(&discord_mixer),
+                Arc::clone(&approval_relay),
             )
             .map_err(std::io::Error::other)?;
             app.manage(config_store);
@@ -768,6 +877,13 @@ pub fn run() {
             regenerate_pairing_pin,
             list_paired_devices,
             revoke_paired_device,
+            get_host_tls_metadata,
+            export_host_cert_pem,
+            rotate_host_identity,
+            get_discord_rpc_settings,
+            save_discord_rpc_settings,
+            list_pending_approvals,
+            send_test_approval_prompt,
             get_obs_status,
             save_obs_settings,
             pick_executable,

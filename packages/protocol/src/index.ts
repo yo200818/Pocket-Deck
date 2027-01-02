@@ -47,12 +47,15 @@ export type ActionType =
   | "obs_set_scene"
   | "obs_toggle_mute"
   | "system_monitor"
+  | "reactive_mic"
+  | "discord_mixer"
+  | "approval_relay"
   | "webhook"
   | "run_script";
 
 export type LeafActionType = Exclude<
   ActionType,
-  "sequence" | "folder" | "toggle" | "system_monitor"
+  "sequence" | "folder" | "toggle" | "system_monitor" | "discord_mixer" | "approval_relay"
 >;
 
 export type MonitorMetricKind =
@@ -61,6 +64,8 @@ export type MonitorMetricKind =
   | "gpu"
   | "disk"
   | "network"
+  | "battery"
+  | "system"
   | "clock";
 
 export type WebhookMethod = "GET" | "POST" | "PUT";
@@ -171,6 +176,9 @@ export interface DeckConfig {
 export type MessageType =
   | "PAIR_REQUEST"
   | "PAIR_RESULT"
+  | "SPAKE2_INIT"
+  | "SPAKE2_CHALLENGE"
+  | "SPAKE2_FINISH"
   | "CONFIG_SNAPSHOT"
   | "CONFIG_PATCH"
   | "SYNC_CHECK"
@@ -182,6 +190,7 @@ export type MessageType =
   | "BUTTON_STATE"
   | "ACTIVE_APP_THEME"
   | "SYSTEM_TELEMETRY"
+  | "MIC_LEVEL"
   | "AUDIO_MIXER_STATE"
   | "REQUEST_AUDIO_MIXER"
   | "SET_APP_VOLUME"
@@ -189,6 +198,13 @@ export type MessageType =
   | "SET_MASTER_VOLUME"
   | "SET_DEFAULT_AUDIO_DEVICE"
   | "MEDIA_CONTROL"
+  | "DISCORD_MIXER_STATE"
+  | "REQUEST_DISCORD_MIXER"
+  | "SET_DISCORD_USER_VOLUME"
+  | "SET_DISCORD_USER_MUTE"
+  | "APPROVAL_REQUEST"
+  | "APPROVAL_RESPONSE"
+  | "APPROVAL_RESOLVED"
   | "ERROR";
 
 export interface ProtocolEnvelope<T = unknown> {
@@ -251,8 +267,29 @@ export interface SyncCheckResponsePayload {
 
 export interface PairRequestPayload {
   pin?: string;
+  qr_token?: string;
   device_token?: string;
   device_id?: string;
+  device_name?: string;
+}
+
+export interface Spake2InitPayload {
+  msg_a_b64: string;
+  device_name?: string;
+}
+
+export interface Spake2ChallengePayload {
+  session_id: string;
+  msg_b_b64: string;
+  host_mac_b64: string;
+  pc_id: string;
+  pc_name: string;
+  host_public_key_sha256: string;
+}
+
+export interface Spake2FinishPayload {
+  session_id: string;
+  client_mac_b64: string;
   device_name?: string;
 }
 
@@ -263,6 +300,8 @@ export interface DiscoveredDesktop {
   ip: string;
   port: number;
   version: string;
+  tls?: boolean;
+  publicKeySha256?: string | null;
 }
 
 export interface PairResultPayload {
@@ -272,6 +311,8 @@ export interface PairResultPayload {
   device_name?: string | null;
   pc_id?: string | null;
   pc_name?: string | null;
+  host_public_key_sha256?: string | null;
+  security_version?: number | null;
   code?: string | null;
   message: string;
 }
@@ -331,6 +372,22 @@ export interface ActiveAppThemePayload {
   bgTintHex: string;
 }
 
+export interface DiskDriveTelemetry {
+  name: string;
+  mountPoint: string;
+  totalGb: number;
+  usedGb: number;
+  freeGb: number;
+  percent: number;
+}
+
+export interface NetworkAdapterTelemetry {
+  name: string;
+  upKbps: number;
+  downKbps: number;
+  active: boolean;
+}
+
 export interface SystemTelemetryPayload {
   cpuPercent: number;
   ramUsedGb: number;
@@ -341,6 +398,98 @@ export interface SystemTelemetryPayload {
   networkUpKbps: number;
   networkDownKbps: number;
   uptimeSeconds: number;
+  cpuPerCore?: number[];
+  cpuClockMhz?: number | null;
+  cpuTempC?: number | null;
+  gpuVramUsedMb?: number | null;
+  gpuVramTotalMb?: number | null;
+  gpuClockMhz?: number | null;
+  gpuTempC?: number | null;
+  ramAvailableGb?: number;
+  diskReadKbps?: number;
+  diskWriteKbps?: number;
+  disks?: DiskDriveTelemetry[];
+  networkAdapters?: NetworkAdapterTelemetry[];
+  batteryPercent?: number | null;
+  batteryCharging?: boolean | null;
+  powerPluggedIn?: boolean | null;
+}
+
+export interface MicLevelPayload {
+  level: number;
+  peak: number;
+  muted: boolean;
+  speaking: boolean;
+  deviceName?: string | null;
+}
+
+export interface PerUserAudioParticipant {
+  provider: string;
+  userId: string;
+  displayName: string;
+  volumePercent: number;
+  muted: boolean;
+  deafened: boolean;
+  speaking: boolean;
+}
+
+export interface DiscordMixerStatePayload {
+  connected: boolean;
+  authorized: boolean;
+  fallbackMode: boolean;
+  statusMessage: string;
+  channelName?: string | null;
+  participants: PerUserAudioParticipant[];
+}
+
+export interface RequestDiscordMixerPayload {
+  open: boolean;
+}
+
+export interface SetDiscordUserVolumePayload {
+  provider: string;
+  userId: string;
+  volumePercent: number;
+}
+
+export interface SetDiscordUserMutePayload {
+  provider: string;
+  userId: string;
+  muted: boolean;
+  deafened?: boolean;
+}
+
+export type ApprovalKind =
+  | "pairing"
+  | "script"
+  | "macro"
+  | "config_import"
+  | "integration"
+  | "toast"
+  | "uac_notice";
+
+export type ApprovalDecision = "approve" | "deny" | "dismiss";
+
+export interface ApprovalRequestPayload {
+  requestId: string;
+  sourceApp: string;
+  title: string;
+  detail?: string | null;
+  kind: ApprovalKind;
+  timestampEpochMs: number;
+  expiresAtEpochMs: number;
+  elevatedOnly: boolean;
+}
+
+export interface ApprovalResponsePayload {
+  requestId: string;
+  decision: ApprovalDecision;
+}
+
+export interface ApprovalResolvedPayload {
+  requestId: string;
+  outcome: "approved" | "denied" | "dismissed" | "expired" | "answered_on_pc";
+  message?: string | null;
 }
 
 export interface AudioSessionInfo {
@@ -461,6 +610,9 @@ export const DECK_ICONS: readonly DeckIconDefinition[] = [
   { id: "webhook", label: "Webhook" },
   { id: "script", label: "Script" },
   { id: "wand", label: "Auto-Page" },
+  { id: "shield", label: "Approval" },
+  { id: "users", label: "Voice Mixer" },
+  { id: "battery", label: "Battery" },
 ] as const;
 
 export const MONITOR_METRIC_OPTIONS: readonly {
@@ -470,8 +622,10 @@ export const MONITOR_METRIC_OPTIONS: readonly {
   { value: "cpu", label: "CPU Usage" },
   { value: "ram", label: "RAM Usage" },
   { value: "gpu", label: "GPU Usage" },
-  { value: "disk", label: "Disk Usage" },
+  { value: "disk", label: "Storage / Disk" },
   { value: "network", label: "Network Speed" },
+  { value: "battery", label: "Battery / Power" },
+  { value: "system", label: "System Overview" },
   { value: "clock", label: "Digital Clock" },
 ] as const;
 
@@ -499,6 +653,15 @@ export const SYSTEM_CONTROL_OPTIONS: readonly {
   { value: "media_prev", label: "Previous Track" },
   { value: "media_stop", label: "Stop Media" },
 ] as const;
+
+/**
+ * Formats a throughput rate in KB/s with consistent units across Desktop and Client.
+ */
+export function formatKbps(kbps: number): string {
+  const safe = Number.isFinite(kbps) && kbps > 0 ? kbps : 0;
+  if (safe >= 1024) return `${(safe / 1024).toFixed(1)} MB/s`;
+  return `${Math.round(safe)} KB/s`;
+}
 
 /**
  * Applies a validated CONFIG_PATCH onto a candidate copy of DeckConfig.

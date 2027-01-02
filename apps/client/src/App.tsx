@@ -23,22 +23,28 @@ import {
   type ButtonItem,
   type ButtonStateEntry,
   type ButtonVisualState,
+  type MicLevelPayload,
   type ObsLiveState,
   type Profile,
   type SystemTelemetryPayload,
 } from "@pocketdeck/protocol";
+import { ApprovalPopupOverlay } from "./components/ApprovalPopupOverlay";
 import { AudioMixerDrawer } from "./components/AudioMixerDrawer";
 import {
   AndroidSheet,
   AndroidSheetHost,
   AndroidShell,
 } from "./components/AndroidShell";
+import { DedicatedControlPage } from "./components/DedicatedControlPage";
+import { ReactiveMicVisual } from "./components/ReactiveMicVisual";
 import { SystemMonitorTile } from "./components/SystemMonitorTile";
 import { WhatsNewModal } from "./components/WhatsNewModal";
 
 declare const __APP_VERSION__: string;
 import {
   detectDefaultDeviceName,
+  formatPairingError,
+  getPairingNoticeKind,
   parseHostInput,
   useDeckSocket,
 } from "./hooks/useDeckSocket";
@@ -396,6 +402,12 @@ function formatActionTypeLabel(action?: ActionConfig): string {
       return "OBS Audio Mute";
     case "system_monitor":
       return "Live System Monitor";
+    case "reactive_mic":
+      return "Reactive Microphone";
+    case "discord_mixer":
+      return "Discord & App Voice Mixer";
+    case "approval_relay":
+      return "PC Approval Relay";
     case "webhook":
       return "HTTP Webhook";
     case "run_script":
@@ -451,6 +463,12 @@ function formatActionTargetSummary(action?: ActionConfig): string {
       return action.parameters.input_name || "No OBS input configured";
     case "system_monitor":
       return `Live ${(action.parameters.monitor_metric ?? "cpu").toUpperCase()} telemetry tile`;
+    case "reactive_mic":
+      return "Live mic reactivity · tap mutes, hold opens input controls";
+    case "discord_mixer":
+      return "Per-user voice volume mixer (Discord RPC / Core Audio fallback)";
+    case "approval_relay":
+      return "User-mode PC approval queue over TLS 1.3";
     case "webhook":
       return `${action.parameters.webhook_method ?? "POST"} ${action.parameters.webhook_url || "No URL"}`;
     case "run_script":
@@ -576,12 +594,27 @@ type ToggleVisualState = "on" | "muted" | "off";
 function getStatefulControlKind(
   action?: ActionConfig,
 ): "mic_mute" | "mute_toggle" | "media_play_pause" | null {
+  if (action?.type === "reactive_mic") return "mic_mute";
   if (action?.type !== "system_control") return null;
   const ctrl = action.parameters.control;
   if (ctrl === "mic_mute" || ctrl === "mute_toggle" || ctrl === "media_play_pause") {
     return ctrl;
   }
   return null;
+}
+
+function supportsDedicatedControlPage(action?: ActionConfig): boolean {
+  if (!action) return false;
+  return (
+    action.type === "reactive_mic" ||
+    action.type === "system_monitor" ||
+    action.type === "discord_mixer" ||
+    action.type === "approval_relay" ||
+    action.type === "system_control" ||
+    action.type === "sequence" ||
+    action.type === "toggle" ||
+    action.type.startsWith("obs_")
+  );
 }
 
 function resolveObsTileState(
@@ -630,6 +663,7 @@ interface DeckTileProps {
   serverEntry: ButtonStateEntry | undefined;
   obsState: ObsLiveState | null;
   telemetry: SystemTelemetryPayload | null;
+  micLevel: MicLevelPayload | null;
   toggleState: ToggleVisualState;
   visualStatus: "pending" | "succeeded" | "failed" | "rejected" | undefined;
   isFlashing: boolean;
@@ -653,6 +687,7 @@ const DeckTile = memo(function DeckTile({
   serverEntry,
   obsState,
   telemetry,
+  micLevel,
   toggleState,
   visualStatus,
   isFlashing,
@@ -665,7 +700,9 @@ const DeckTile = memo(function DeckTile({
 }: DeckTileProps) {
   const isLocalFolder = action?.type === "folder";
   const isMonitorTile = action?.type === "system_monitor";
-  const disabled = isLocalFolder || isMonitorTile
+  const isLocalInteractive =
+    action?.type === "discord_mixer" || action?.type === "approval_relay";
+  const disabled = isLocalFolder || isMonitorTile || isLocalInteractive
     ? !action?.enabled
     : !connectionConnected || !action || !action.enabled;
 
@@ -841,6 +878,16 @@ const DeckTile = memo(function DeckTile({
           accent={effectiveColor}
           label={displayLabel}
         />
+      ) : ctrlKind === "mic_mute" ? (
+        <>
+          <ReactiveMicVisual
+            micLevel={micLevel}
+            muted={toggleState === "muted"}
+            size={32}
+            accent={effectiveColor}
+          />
+          <span className="label">{displayLabel}</span>
+        </>
       ) : (
         <>
           <DeckIcon name={effectiveIcon} size={32} />
@@ -876,6 +923,9 @@ export function App() {
     buttonStates,
     activeAppTheme,
     systemTelemetry,
+    micLevel,
+    discordMixerState,
+    approvalRequests,
     audioMixerState,
     audioMixerError,
     submitPinPairing,
@@ -890,6 +940,10 @@ export function App() {
     setDefaultAudioDevice,
     clearAudioMixerError,
     sendMediaControl,
+    requestDiscordMixer,
+    setDiscordUserVolume,
+    setDiscordUserMute,
+    respondApproval,
     reconnectNow,
   } = deckSocket;
 
@@ -923,6 +977,10 @@ export function App() {
     loadDynamicColorsEnabled,
   );
   const [peekTarget, setPeekTarget] = useState<PeekState | null>(null);
+  const [controlPageTarget, setControlPageTarget] = useState<{
+    button: ButtonItem;
+    action?: ActionConfig;
+  } | null>(null);
   const [whatsNewOpen, setWhatsNewOpen] = useState<boolean>(false);
   const checkedWhatsNewRef = useRef(false);
   const [toggleStates, setToggleStates] = useState<
@@ -935,7 +993,7 @@ export function App() {
     const fallback =
       typeof __APP_VERSION__ === "string"
         ? normalizeVersion(__APP_VERSION__)
-        : "1.3.1";
+        : "1.4.0";
     if (isAndroidNative && window.PocketDeckAndroid?.getAppVersion) {
       try {
         return normalizeVersion(
@@ -1793,6 +1851,10 @@ export function App() {
         pushFolder(action.id);
         return;
       }
+      if (action?.type === "discord_mixer" || action?.type === "approval_relay") {
+        setControlPageTarget({ button, action });
+        return;
+      }
       if (action?.type === "system_monitor") {
         return;
       }
@@ -1897,8 +1959,12 @@ export function App() {
         const action = button.action_id
           ? actionsById.get(button.action_id)
           : undefined;
+        if (supportsDedicatedControlPage(action)) {
+          setControlPageTarget({ button, action });
+          return;
+        }
         setPeekTarget({ button, action, secondaryAction });
-      }, 500);
+      }, 420);
     },
     [
       actionsById,
@@ -2068,6 +2134,52 @@ export function App() {
           "--surface-tint": activeAppTheme.bgTintHex,
         } as CSSProperties)
       : {};
+
+  const preferredDark = (() => {
+    if (!isAndroidNative) return true;
+    try {
+      return window.localStorage.getItem("pocketdeck:android_theme") === "dark";
+    } catch {
+      return false;
+    }
+  })();
+
+  if (controlPageTarget) {
+    return (
+      <>
+        <DedicatedControlPage
+          button={controlPageTarget.button}
+          action={controlPageTarget.action}
+          telemetry={systemTelemetry}
+          micLevel={micLevel}
+          hostMicMuted={hostMicMuted}
+          mixer={audioMixerState}
+          discordMixer={discordMixerState}
+          approvals={approvalRequests}
+          obsState={obsState}
+          connected={connectionState === "connected"}
+          dark={preferredDark}
+          onBack={() => setControlPageTarget(null)}
+          onTrigger={() => handleTileExecute(controlPageTarget.button)}
+          onMasterAudio={setMasterVolume}
+          onSelectDevice={setDefaultAudioDevice}
+          onMediaControl={sendMediaControl}
+          onRequestDiscordMixer={requestDiscordMixer}
+          onDiscordUserVolume={setDiscordUserVolume}
+          onDiscordUserMute={setDiscordUserMute}
+          onRespondApproval={respondApproval}
+          onRequestMixer={setMixerOpen}
+          onHaptic={fireHaptic}
+        />
+        <ApprovalPopupOverlay
+          requests={approvalRequests}
+          onRespond={respondApproval}
+          onHaptic={fireHaptic}
+          dark={preferredDark}
+        />
+      </>
+    );
+  }
 
   if (isAndroidNative) {
     const peekAction = peekTarget?.action;
@@ -2240,6 +2352,7 @@ export function App() {
                       serverEntry={buttonStates[button.id]}
                       obsState={obsState}
                       telemetry={systemTelemetry}
+                      micLevel={micLevel}
                       toggleState={toggleState}
                       visualStatus={visualStatus}
                       isFlashing={isFlashing}
@@ -2420,6 +2533,10 @@ export function App() {
             mixer={audioMixerState}
             mixerError={audioMixerError}
             connected={connectionState === "connected"}
+            discordMixer={discordMixerState}
+            onRequestDiscordMixer={requestDiscordMixer}
+            onDiscordUserVolume={setDiscordUserVolume}
+            onDiscordUserMute={setDiscordUserMute}
             onMasterChange={setMasterVolume}
             onAppVolume={setAppVolume}
             onAppMute={setAppMute}
@@ -2431,6 +2548,12 @@ export function App() {
         ) : (
           renderDeckContent()
         )}
+        <ApprovalPopupOverlay
+          requests={approvalRequests}
+          onRespond={respondApproval}
+          onHaptic={fireHaptic}
+          dark={preferredDark}
+        />
       </AndroidShell>
     );
   }
@@ -2660,7 +2783,9 @@ export function App() {
                 <div className="update-progress-track" aria-hidden="true">
                   <div
                     className="update-progress-fill"
-                    style={{ width: `${updateState.progress}%` }}
+                    style={{
+                      transform: `scaleX(${Math.max(0, Math.min(1, updateState.progress / 100))})`,
+                    }}
                   />
                 </div>
               )}
@@ -2749,6 +2874,7 @@ export function App() {
                   <button
                     type="button"
                     role="switch"
+                    aria-label="Dynamic App Accent"
                     aria-checked={dynamicColorsEnabled}
                     className={`hw-toggle${dynamicColorsEnabled ? " on" : ""}`}
                     onClick={() => {
@@ -2770,6 +2896,7 @@ export function App() {
                   <button
                     type="button"
                     role="switch"
+                    aria-label="Haptic Feedback"
                     aria-checked={hapticsEnabled}
                     className={`hw-toggle${hapticsEnabled ? " on" : ""}`}
                     onClick={() => {
@@ -2801,6 +2928,7 @@ export function App() {
                   <button
                     type="button"
                     role="switch"
+                    aria-label="Keep Screen Awake"
                     disabled={!wakeLock.supported}
                     aria-checked={wakeLock.enabled}
                     className={`hw-toggle${wakeLock.enabled ? " on" : ""}`}
@@ -2925,7 +3053,9 @@ export function App() {
                         <div className="update-progress-track" aria-hidden="true">
                           <div
                             className="update-progress-fill"
-                            style={{ width: `${updateState.progress}%` }}
+                            style={{
+                              transform: `scaleX(${Math.max(0, Math.min(1, updateState.progress / 100))})`,
+                            }}
                           />
                         </div>
                       </div>
@@ -2975,6 +3105,10 @@ export function App() {
           mixer={audioMixerState}
           mixerError={audioMixerError}
           connected={connectionState === "connected"}
+          discordMixer={discordMixerState}
+          onRequestDiscordMixer={requestDiscordMixer}
+          onDiscordUserVolume={setDiscordUserVolume}
+          onDiscordUserMute={setDiscordUserMute}
           onMasterChange={setMasterVolume}
           onAppVolume={setAppVolume}
           onAppMute={setAppMute}
@@ -3005,11 +3139,28 @@ export function App() {
               </div>
             )}
 
-            {pairingError && (
-              <div className="pair-error" role="alert">
-                {pairingError}
-              </div>
-            )}
+            {pairingError && (() => {
+              const kind = getPairingNoticeKind(pairingError);
+              const friendly = formatPairingError(pairingError);
+              const title =
+                kind === "revoked"
+                  ? "Access revoked on PC"
+                  : kind === "re_pair"
+                    ? "Security upgrade requires re-pairing"
+                    : kind === "http_mismatch"
+                      ? "Switch to HTTPS"
+                      : null;
+              return (
+                <div
+                  className={title ? "pair-notice" : "pair-error"}
+                  data-kind={kind ?? "error"}
+                  role="alert"
+                >
+                  {title && <strong>{title}</strong>}
+                  <span>{friendly}</span>
+                </div>
+              );
+            })()}
 
             {pairingState === "needs_pin" ? (
               <form className="pair-form" onSubmit={handlePairSubmit}>
@@ -3349,6 +3500,7 @@ export function App() {
                         serverEntry={buttonStates[button.id]}
                         obsState={obsState}
                         telemetry={systemTelemetry}
+                        micLevel={micLevel}
                         toggleState={toggleState}
                         visualStatus={visualStatus}
                         isFlashing={isFlashing}
@@ -3488,6 +3640,11 @@ export function App() {
           onDismiss={handleDismissWhatsNew}
         />
       )}
+      <ApprovalPopupOverlay
+        requests={approvalRequests}
+        onRespond={respondApproval}
+        onHaptic={fireHaptic}
+      />
     </div>
   );
 }

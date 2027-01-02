@@ -7,7 +7,7 @@ import {
 } from "react";
 
 const PD_EASE_OUT = "cubic-bezier(.17,.82,.24,1)";
-const PD_EASE_SPRING = "cubic-bezier(.22,1.32,.36,1)";
+const PD_EASE_SPRING = "cubic-bezier(.22,1,.36,1)";
 
 export const prefersReducedMotion = (): boolean =>
   typeof window !== "undefined" &&

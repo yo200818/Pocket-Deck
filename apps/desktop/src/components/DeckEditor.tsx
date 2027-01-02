@@ -308,6 +308,9 @@ interface StarterPreset {
     | "folder"
     | "obs"
     | "monitor"
+    | "reactive_mic"
+    | "discord_mixer"
+    | "approval_relay"
     | "webhook"
     | "script";
   label: string;
@@ -576,6 +579,63 @@ const STARTER_PRESETS: readonly StarterPreset[] = [
     }),
   },
   {
+    id: "reactive_mic",
+    label: "Live Mic",
+    icon: "mic",
+    targetType: "reactive_mic",
+    make: (actionId) => ({
+      label: "Mic",
+      icon: "mic",
+      color: "#30D158",
+      action: {
+        id: actionId,
+        name: "Reactive Mic",
+        target: "windows_host",
+        enabled: true,
+        type: "reactive_mic",
+        parameters: {},
+      },
+    }),
+  },
+  {
+    id: "discord_mixer",
+    label: "Voice Mixer",
+    icon: "users",
+    targetType: "discord_mixer",
+    make: (actionId) => ({
+      label: "Voice",
+      icon: "users",
+      color: "#5865F2",
+      action: {
+        id: actionId,
+        name: "Discord & Voice Mixer",
+        target: "client_local",
+        enabled: true,
+        type: "discord_mixer",
+        parameters: {},
+      },
+    }),
+  },
+  {
+    id: "approval_relay",
+    label: "Approvals",
+    icon: "shield",
+    targetType: "approval_relay",
+    make: (actionId) => ({
+      label: "Approvals",
+      icon: "shield",
+      color: "#FF9F0A",
+      action: {
+        id: actionId,
+        name: "PC Approval Relay",
+        target: "client_local",
+        enabled: true,
+        type: "approval_relay",
+        parameters: {},
+      },
+    }),
+  },
+  {
     id: "webhook",
     label: "Webhook",
     icon: "webhook",
@@ -626,6 +686,9 @@ type InspectorActionTab =
   | "toggle"
   | "obs"
   | "system_monitor"
+  | "reactive_mic"
+  | "discord_mixer"
+  | "approval_relay"
   | "webhook"
   | "run_script"
   | "sequence"
@@ -666,6 +729,24 @@ const ACTION_TABS: readonly {
     short: "Monitor",
     name: "Live System Monitor",
     icon: "activity",
+  },
+  {
+    id: "reactive_mic",
+    short: "Live Mic",
+    name: "Reactive Microphone",
+    icon: "mic",
+  },
+  {
+    id: "discord_mixer",
+    short: "Voice",
+    name: "Discord & App Voice Mixer",
+    icon: "users",
+  },
+  {
+    id: "approval_relay",
+    short: "Approvals",
+    name: "PC Approval Relay",
+    icon: "shield",
   },
   {
     id: "webhook",
@@ -883,6 +964,7 @@ function defaultParametersForLeafType(type: LeafActionType): ActionParameters {
     case "obs_toggle_stream":
     case "obs_toggle_record":
     case "stop_audio":
+    case "reactive_mic":
     case "host_ping":
       return {};
   }
@@ -1679,6 +1761,7 @@ function DeckStage({
     null,
   );
   const [over, setOver] = useState<SlotPos | null>(null);
+  const [dragAnnouncement, setDragAnnouncement] = useState("");
   const els = useRef<Map<string, HTMLButtonElement>>(new Map());
   const prevRects = useRef<Map<string, DOMRect> | null>(null);
   const dragStateRef = useRef<{
@@ -1688,12 +1771,39 @@ function DeckStage({
     from: SlotPos;
     active: boolean;
     over: SlotPos | null;
+    sourceEl: HTMLButtonElement | null;
   } | null>(null);
-  const didDragRef = useRef(false);
+  const lastDragEndAtRef = useRef<number>(0);
   const onSwapRef = useRef(onSwap);
   onSwapRef.current = onSwap;
   const isFolderRef = useRef(isFolder);
   isFolderRef.current = isFolder;
+  const buttonsRef = useRef(surface.buttons);
+  buttonsRef.current = surface.buttons;
+  const effectiveRef = useRef(effective);
+  effectiveRef.current = effective;
+
+  const announceMove = (from: SlotPos, to: SlotPos) => {
+    const movedBtn = buttonsRef.current.find(
+      (k) => k.row === from.r && k.col === from.c,
+    );
+    const targetBtn = buttonsRef.current.find(
+      (k) => k.row === to.r && k.col === to.c,
+    );
+    const movedLabel = movedBtn
+      ? effectiveRef.current(movedBtn).label || "key"
+      : "key";
+    if (targetBtn) {
+      const targetLabel = effectiveRef.current(targetBtn).label || "key";
+      setDragAnnouncement(
+        `Swapped ${movedLabel} with ${targetLabel} at row ${to.r + 1}, column ${to.c + 1}.`,
+      );
+    } else {
+      setDragAnnouncement(
+        `Moved ${movedLabel} to row ${to.r + 1}, column ${to.c + 1}.`,
+      );
+    }
+  };
 
   useLayoutEffect(() => {
     const el = stageRef.current;
@@ -1739,6 +1849,16 @@ function DeckStage({
     };
 
     const clearDrag = () => {
+      const activeState = dragStateRef.current;
+      if (activeState?.sourceEl) {
+        try {
+          if (activeState.sourceEl.hasPointerCapture(activeState.pointerId)) {
+            activeState.sourceEl.releasePointerCapture(activeState.pointerId);
+          }
+        } catch {
+          // Ignore release errors when element unmounted.
+        }
+      }
       document.body.classList.remove("deck-dragging");
       dragStateRef.current = null;
       setDragFrom(null);
@@ -1754,6 +1874,11 @@ function DeckStage({
       if (!state.active) {
         if (Math.hypot(dx, dy) <= DRAG_THRESHOLD_PX) return;
         state.active = true;
+        try {
+          state.sourceEl?.setPointerCapture(e.pointerId);
+        } catch {
+          // Window listeners still track pointer safely if capture unavailable.
+        }
         document.body.classList.add("deck-dragging");
         window.getSelection()?.removeAllRanges();
         setDragFrom(state.from);
@@ -1781,20 +1906,17 @@ function DeckStage({
           : null;
       if (wasActive) {
         prevRects.current = measureCaps(els.current);
+        lastDragEndAtRef.current = performance.now();
       }
       clearDrag();
-      if (wasActive) {
-        didDragRef.current = true;
-        window.setTimeout(() => {
-          didDragRef.current = false;
-        }, 0);
-        if (
-          target &&
-          !(isFolderRef.current && target.r === 0 && target.c === 0) &&
-          (target.r !== from.r || target.c !== from.c)
-        ) {
-          onSwapRef.current(from, target);
-        }
+      if (
+        wasActive &&
+        target &&
+        !(isFolderRef.current && target.r === 0 && target.c === 0) &&
+        (target.r !== from.r || target.c !== from.c)
+      ) {
+        announceMove(from, target);
+        onSwapRef.current(from, target);
       }
     };
 
@@ -1802,7 +1924,7 @@ function DeckStage({
       if (!dragStateRef.current) return;
       if (dragStateRef.current.active) {
         prevRects.current = measureCaps(els.current);
-        didDragRef.current = true;
+        lastDragEndAtRef.current = performance.now();
       }
       clearDrag();
     };
@@ -1852,7 +1974,6 @@ function DeckStage({
     c: number,
   ) => {
     if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0)) return;
-    didDragRef.current = false;
     cancelElementAnimation(e.currentTarget);
     dragStateRef.current = {
       pointerId: e.pointerId,
@@ -1861,6 +1982,7 @@ function DeckStage({
       from: { r, c },
       active: false,
       over: null,
+      sourceEl: e.currentTarget,
     };
   };
 
@@ -1919,8 +2041,7 @@ function DeckStage({
                 else els.current.delete(k.id);
               }}
               onClick={() => {
-                if (didDragRef.current) {
-                  didDragRef.current = false;
+                if (performance.now() - lastDragEndAtRef.current < 260) {
                   return;
                 }
                 setSelected({ r, c });
@@ -1931,12 +2052,8 @@ function DeckStage({
             <button
               type="button"
               className={`slot-empty${isSel ? " sel sel-ring" : ""}`}
-              onPointerDown={() => {
-                didDragRef.current = false;
-              }}
               onClick={() => {
-                if (didDragRef.current) {
-                  didDragRef.current = false;
+                if (performance.now() - lastDragEndAtRef.current < 260) {
                   return;
                 }
                 setSelected({ r, c });
@@ -1993,6 +2110,7 @@ function DeckStage({
               !(isFolder && ((nr === 0 && nc === 0) || (r === 0 && c === 0)))
             ) {
               prevRects.current = measureCaps(els.current);
+              announceMove({ r, c }, { r: nr, c: nc });
               onSwap({ r, c }, { r: nr, c: nc });
               const tray = e.currentTarget;
               queueMicrotask(() =>
@@ -2011,13 +2129,19 @@ function DeckStage({
       >
         {slots}
       </div>
-      {hidden > 0 && (
-        <div className="stage-foot" role="status">
-          <span className="hidden-note">
-            {hidden} key{hidden > 1 ? "s" : ""} outside grid
+      <div className="stage-foot">
+        {hidden > 0 && (
+          <span className="hidden-note" role="status">
+            {hidden} key{hidden > 1 ? "s" : ""} outside grid ·
           </span>
-        </div>
-      )}
+        )}
+        <span className="stage-hint">
+          Drag to reorder · <kbd>Alt</kbd>+<kbd>Arrow</kbd> to move selected key
+        </span>
+      </div>
+      <span className="sr-only" role="status" aria-live="polite">
+        {dragAnnouncement}
+      </span>
     </div>
   );
 }
@@ -2246,6 +2370,9 @@ export function DeckEditor({
   const fileRef = useRef<HTMLInputElement | null>(null);
   const testTimerRef = useRef<number | null>(null);
   const lastRevisionRef = useRef<number>(config.revision);
+  const configRef = useRef<DeckConfig>(config);
+  configRef.current = config;
+  const swapQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     const applyPayload = (payload: ButtonStatePayload) => {
@@ -3035,11 +3162,48 @@ export function DeckEditor({
 
     if (!nextSaved) return;
     const hasPendingEdits = dirtyCount > 0;
-    void invoke<DeckConfig>("save_config", {
-      config: nextSaved,
-      expectedRevision: config.revision,
-    })
-      .then((updated) => {
+    const activeFolderId = activeFolder?.action.id ?? null;
+    const activeProfileId = profile.id;
+    const activePageId = pg.id;
+
+    // Serialize rapid back-to-back drag swaps so each write uses the latest committed revision.
+    swapQueueRef.current = swapQueueRef.current.then(async () => {
+      const base = configRef.current;
+      const queuedNext: DeckConfig = activeFolderId
+        ? {
+            ...base,
+            actions: base.actions.map((act) => {
+              if (act.id !== activeFolderId || act.type !== "folder") return act;
+              return {
+                ...act,
+                parameters: {
+                  ...act.parameters,
+                  buttons: swapButtons(act.parameters.buttons ?? []),
+                },
+              };
+            }),
+          }
+        : {
+            ...base,
+            profiles: base.profiles.map((p) =>
+              p.id !== activeProfileId
+                ? p
+                : {
+                    ...p,
+                    pages: p.pages.map((g) =>
+                      g.id !== activePageId
+                        ? g
+                        : { ...g, buttons: swapButtons(g.buttons) },
+                    ),
+                  },
+            ),
+          };
+      try {
+        const updated = await invoke<DeckConfig>("save_config", {
+          config: queuedNext,
+          expectedRevision: base.revision,
+        });
+        configRef.current = updated;
         lastRevisionRef.current = updated.revision;
         if (!hasPendingEdits) {
           setWorkingConfig(structuredClone(updated));
@@ -3048,11 +3212,11 @@ export function DeckEditor({
           updated,
           `Rearranged keys · synced to ${deviceCount} device${deviceCount === 1 ? "" : "s"}`,
         );
-      })
-      .catch((err) => {
-        setWorkingConfig(structuredClone(config));
+      } catch (err) {
+        setWorkingConfig(structuredClone(configRef.current));
         onToast(`Reorder failed: ${String(err)}`, false);
-      });
+      }
+    });
   };
 
   const onRemoveKey = () => {
@@ -3630,6 +3794,22 @@ export function DeckEditor({
         type: "system_monitor",
         target: "client_local",
         parameters: { monitor_metric: prevParams.monitor_metric ?? "cpu" },
+      });
+      return;
+    }
+    if (nextType === "reactive_mic") {
+      patchSelectedAction({
+        type: "reactive_mic",
+        target: "windows_host",
+        parameters: {},
+      });
+      return;
+    }
+    if (nextType === "discord_mixer" || nextType === "approval_relay") {
+      patchSelectedAction({
+        type: nextType,
+        target: "client_local",
+        parameters: {},
       });
       return;
     }
@@ -5481,6 +5661,27 @@ export function DeckEditor({
                     <DeckIcon name="plus" size={13} /> Add Step
                   </button>
                 </div>
+              )}
+
+              {eff.action.type === "reactive_mic" && (
+                <p className="hint">
+                  Animates in real time from Windows microphone peak level (zero audio recording).
+                  Tap toggles mic mute; long-press opens input device &amp; gain controls on your phone.
+                </p>
+              )}
+
+              {eff.action.type === "discord_mixer" && (
+                <p className="hint">
+                  Opens the per-user voice mixer for Discord RPC (with consent in Settings) or
+                  falls back cleanly to Windows per-app audio sessions.
+                </p>
+              )}
+
+              {eff.action.type === "approval_relay" && (
+                <p className="hint">
+                  Opens the encrypted PC approval queue on your phone. Elevated Windows UAC dialogs
+                  are isolated by Windows and display as informational alerts only.
+                </p>
               )}
 
               {eff.action.type === "system_monitor" && (

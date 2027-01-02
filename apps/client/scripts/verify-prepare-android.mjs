@@ -118,14 +118,32 @@ class MainActivity : TauriActivity() {
   ]) {
     assert.ok(firstManifest.includes(perm), `Missing permission ${perm}`);
   }
-  assert.ok(firstManifest.includes('android:usesCleartextTraffic="true"'));
+  assert.ok(firstManifest.includes('android:usesCleartextTraffic="false"'));
   assert.ok(firstManifest.includes('android:authorities="${applicationId}.fileprovider"'));
   assert.ok(!firstManifest.includes("\\${applicationId}"), "Escaped backslash leaked into AndroidManifest.xml");
+
+  const netSecPath = path.join(tempRoot, "src/main/res/xml/network_security_config.xml");
+  const netSecXml = fs.readFileSync(netSecPath, "utf8");
+  assert.ok(netSecXml.includes('cleartextTrafficPermitted="false"'), "network_security_config.xml must disable cleartext");
 
   // Validate build.gradle.kts
   assert.ok(firstGradle.includes("compileSdk = 36"));
   assert.ok(firstGradle.includes("targetSdk = 35"));
-  assert.ok(firstGradle.includes('manifestPlaceholders["usesCleartextTraffic"] = "true"'));
+  assert.ok(firstGradle.includes('manifestPlaceholders["usesCleartextTraffic"] = "false"'));
+
+  // Validate PocketDeckSecureStore.kt and PocketDeckWssClient.kt
+  const secureStorePath = path.join(pkgDir, "PocketDeckSecureStore.kt");
+  const wssClientPath = path.join(pkgDir, "PocketDeckWssClient.kt");
+  const secureStoreKt = fs.readFileSync(secureStorePath, "utf8");
+  const wssClientKt = fs.readFileSync(wssClientPath, "utf8");
+  assert.ok(secureStoreKt.includes("AndroidKeyStore"), "Missing AndroidKeyStore usage");
+  assert.ok(secureStoreKt.includes("AES/GCM/NoPadding"), "Missing AES-256-GCM encryption");
+  checkBalanced(secureStoreKt, "PocketDeckSecureStore.kt");
+
+  assert.ok(wssClientKt.includes("TLSv1.3"), "Native WSS client must enforce TLS 1.3");
+  assert.ok(wssClientKt.includes("SPKI pin rejected"), "Native WSS client must enforce SPKI pinning");
+  assert.ok(wssClientKt.includes('payload.remove("device_token")'), "Native WSS client must strip device_token before JS");
+  checkBalanced(wssClientKt, "PocketDeckWssClient.kt");
 
   // Validate PocketDeckAndroidBridge.kt imports, escapes, and syntax balance.
   for (const imp of [

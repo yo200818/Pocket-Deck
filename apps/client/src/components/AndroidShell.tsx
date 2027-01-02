@@ -15,6 +15,8 @@ import {
   type Page,
 } from "@pocketdeck/protocol";
 import {
+  formatPairingError,
+  getPairingNoticeKind,
   parseHostInput,
   type useDeckSocket,
 } from "../hooks/useDeckSocket";
@@ -601,12 +603,22 @@ function AndroidPairing({
     setDismissedError(null);
   }, [rawError, pairingBusy]);
 
+  const noticeKind =
+    rawError && dismissedError !== rawError
+      ? getPairingNoticeKind(rawError)
+      : null;
   const displayError =
     rawError && dismissedError !== rawError
-      ? rawError.includes("WebSocket") || rawError.includes("1006")
-        ? "Can’t reach this PC. Check your Wi-Fi and the address in Studio."
-        : rawError
+      ? formatPairingError(rawError)
       : null;
+  const noticeTitle =
+    noticeKind === "revoked"
+      ? "Access revoked on your PC"
+      : noticeKind === "re_pair"
+        ? "Re-pair required for v1.4.0"
+        : noticeKind === "http_mismatch"
+          ? "HTTPS required"
+          : null;
 
   const applyHostInput = (val: string) => {
     setPasteHint("");
@@ -872,9 +884,14 @@ function AndroidPairing({
           </div>
 
           {displayError && (
-            <p className="pd-error" role="alert">
-              {displayError}
-            </p>
+            <div
+              className={noticeTitle ? "pd-notice" : "pd-error"}
+              data-kind={noticeKind ?? "error"}
+              role="alert"
+            >
+              {noticeTitle && <strong>{noticeTitle}</strong>}
+              <span>{displayError}</span>
+            </div>
           )}
 
           <button

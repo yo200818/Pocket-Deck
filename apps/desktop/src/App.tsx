@@ -70,7 +70,7 @@ const INITIAL_STATUS: ServerStatus = {
   status: "starting",
   bind_address: "0.0.0.0:9420",
   lan_ip: "127.0.0.1",
-  lan_url: "http://127.0.0.1:9420/deck",
+  lan_url: "https://127.0.0.1:9420/deck",
   active_clients: 0,
   protocol_version: 2,
   revision: 1,
@@ -95,7 +95,7 @@ export function App() {
   const [appVersion, setAppVersion] = useState<string>(() =>
     typeof __APP_VERSION__ === "string"
       ? normalizeVersion(__APP_VERSION__)
-      : "1.3.1",
+      : "1.4.0",
   );
   const checkedWhatsNewRef = useRef(false);
   const [activeTheme, setActiveTheme] = useState<ActiveAppThemePayload | null>(null);
@@ -640,15 +640,25 @@ export function App() {
             PocketDeck <span>Studio</span>
           </span>
           <span className="divider" />
-          <span className="server" title={hostEndpoint}>
+          <button
+            type="button"
+            className="server"
+            title={`${serverLabel} · ${hostEndpoint}`}
+            aria-label={`${serverLabel}, ${hostEndpoint}. Open Devices and pairing`}
+            onClick={() => {
+              setObsOpen(false);
+              setSettingsOpen(false);
+              setPairOpen((open) => !open);
+            }}
+          >
             <span
               className="live-dot"
               data-status={serverStatus.status}
               aria-hidden="true"
             />
-            {serverLabel}
+            <span className="server-label">{serverLabel}</span>
             <code>{hostEndpoint}</code>
-          </span>
+          </button>
         </div>
 
         <div className="top-actions">
@@ -780,7 +790,7 @@ export function App() {
           <>
             <div className="scrim" onClick={() => setSettingsOpen(false)} />
             <div
-              className="popover obs-popover"
+              className="popover obs-popover settings-popover"
               role="dialog"
               aria-label="PocketDeck Studio Settings"
             >
@@ -795,7 +805,8 @@ export function App() {
                   <DeckIcon name="x" size={14} />
                 </button>
               </div>
-              <div className="obs-form">
+              <div className="settings-section">
+                <div className="settings-section-label">General</div>
                 <label className="obs-toggle">
                   <input
                     type="checkbox"
@@ -806,38 +817,42 @@ export function App() {
                 </label>
                 <p className="hint" style={{ margin: 0 }}>
                   Automatically creates a basic deck profile with smart shortcuts,
-                  app icon, and brand color when you open a known or new app with
-                  no profile yet.
+                  app icon, and brand color when you open an app with no profile yet.
                 </p>
+              </div>
+
+              <div className="settings-section">
+                <div className="settings-section-label">Integrations</div>
                 <button
                   type="button"
-                  className="btn2"
-                  style={{ alignSelf: "flex-start", marginTop: 4 }}
+                  className="btn2 settings-menu-btn"
                   onClick={() => {
                     setSettingsOpen(false);
                     setPairOpen(false);
                     setObsOpen(true);
                   }}
                 >
-                  <DeckIcon name="live" size={13} />
+                  <DeckIcon name="live" size={14} />
                   OBS WebSocket Settings…
                 </button>
+              </div>
+
+              <div className="settings-section">
+                <div className="settings-section-label">Updates &amp; Release Notes</div>
                 <button
                   type="button"
-                  className="btn2"
-                  style={{ alignSelf: "flex-start", marginTop: 4 }}
+                  className="btn2 settings-menu-btn"
                   onClick={() => {
                     setSettingsOpen(false);
                     setWhatsNewOpen(true);
                   }}
                 >
-                  <DeckIcon name="sparkles" size={13} />
+                  <DeckIcon name="sparkles" size={14} />
                   What&apos;s New (v{appVersion})
                 </button>
                 <button
                   type="button"
-                  className="btn2"
-                  style={{ alignSelf: "flex-start", marginTop: 4 }}
+                  className="btn2 settings-menu-btn"
                   disabled={checking || installingUpdate}
                   onClick={() => {
                     setSettingsOpen(false);
@@ -847,20 +862,51 @@ export function App() {
                   {checking ? (
                     <span className="spinner" aria-hidden="true" />
                   ) : (
-                    <DeckIcon name="download" size={13} />
+                    <DeckIcon name="download" size={14} />
                   )}
                   {checking ? "Checking…" : "Check for Updates"}
                 </button>
-                <button
-                  type="button"
-                  className="btn2"
-                  style={{ alignSelf: "flex-start", marginTop: 4 }}
-                  onClick={() => void handleCopyDiagnosticLog()}
-                >
-                  <DeckIcon name="file" size={13} />
-                  Copy Diagnostic Log
-                </button>
               </div>
+
+              <details className="settings-dev-details">
+                <summary>Diagnostics &amp; Developer Tools</summary>
+                <div className="settings-dev-body">
+                  <button
+                    type="button"
+                    className="btn2 settings-menu-btn"
+                    onClick={() => void handleCopyDiagnosticLog()}
+                  >
+                    <DeckIcon name="copy" size={14} />
+                    Copy Diagnostic Log
+                  </button>
+                  <div className="settings-dev-row">
+                    <button
+                      type="button"
+                      className="btn2"
+                      onClick={() => {
+                        void invoke("send_test_approval_prompt", { elevatedOnly: false })
+                          .then(() => toast("Sent approval prompt to connected phones"))
+                          .catch((err) => toast(`Approval test failed: ${String(err)}`, false));
+                      }}
+                    >
+                      <DeckIcon name="shield" size={13} />
+                      Test Approval Relay
+                    </button>
+                    <button
+                      type="button"
+                      className="btn2"
+                      onClick={() => {
+                        void invoke("send_test_approval_prompt", { elevatedOnly: true })
+                          .then(() => toast("Sent UAC notice alert to connected phones"))
+                          .catch((err) => toast(`Notice failed: ${String(err)}`, false));
+                      }}
+                    >
+                      <DeckIcon name="alert" size={13} />
+                      Test UAC Notice
+                    </button>
+                  </div>
+                </div>
+              </details>
             </div>
           </>
         )}
@@ -951,7 +997,21 @@ export function App() {
               aria-label="OBS Studio WebSocket Settings"
             >
               <div className="pop-head">
-                <h2>OBS Studio WebSocket v5</h2>
+                <div className="obs-head-left">
+                  <button
+                    type="button"
+                    className="icon-btn sm"
+                    onClick={() => {
+                      setObsOpen(false);
+                      setSettingsOpen(true);
+                    }}
+                    aria-label="Back to Studio settings"
+                    title="Back to Settings"
+                  >
+                    <DeckIcon name="arrow-left" size={14} />
+                  </button>
+                  <h2>OBS Studio WebSocket v5</h2>
+                </div>
                 <button
                   type="button"
                   className="icon-btn sm"

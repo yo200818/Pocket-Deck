@@ -15,7 +15,7 @@ mod tests {
             raw.contains(&expected_version),
             "tauri.conf.json version must match Cargo.toml"
         );
-        assert!(raw.contains("\"versionCode\": 1003001"));
+        assert!(raw.contains("\"versionCode\": 1004000"));
         assert!(raw.contains("\"minSdkVersion\": 24"));
         assert!(!raw.contains("script-src 'unsafe-inline'"));
         assert!(!raw.contains("script-src 'unsafe-eval'"));

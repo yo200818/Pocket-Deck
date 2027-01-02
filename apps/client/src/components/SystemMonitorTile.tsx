@@ -1,19 +1,14 @@
 import { useEffect, useState, type CSSProperties } from "react";
-import type {
-  MonitorMetricKind,
-  SystemTelemetryPayload,
+import {
+  formatKbps,
+  type MonitorMetricKind,
+  type SystemTelemetryPayload,
 } from "@pocketdeck/protocol";
 
 function thresholdColor(pct: number, fallback: string): string {
   if (pct >= 90) return "#ff453a";
   if (pct >= 75) return "#ff9f0a";
   return fallback;
-}
-
-function formatKbps(kbps: number): string {
-  if (kbps >= 1024) return `${(kbps / 1024).toFixed(1)} MB/s`;
-  if (kbps >= 100) return `${Math.round(kbps)} KB/s`;
-  return `${kbps.toFixed(0)} KB/s`;
 }
 
 export function SystemMonitorTile({
@@ -45,6 +40,47 @@ export function SystemMonitorTile({
           {hh}:{mm}
         </span>
         <span className="mon-sub">:{ss} · {label}</span>
+      </div>
+    );
+  }
+
+  if (metric === "battery") {
+    const batPct = telemetry?.batteryPercent;
+    const charging = telemetry?.batteryCharging;
+    const plugged = telemetry?.powerPluggedIn;
+    if (batPct === null || batPct === undefined) {
+      return (
+        <div className="mon-tile mon-clock" style={{ "--c": accent } as CSSProperties}>
+          <span className="mon-clock-time">AC</span>
+          <span className="mon-sub">{plugged ? "Plugged In" : "Desktop"}</span>
+        </div>
+      );
+    }
+    const batColor = batPct <= 15 && !charging ? "#ff453a" : charging ? "#30d158" : accent;
+    return (
+      <div className="mon-tile mon-clock" style={{ "--c": batColor } as CSSProperties}>
+        <span className="mon-clock-time" style={{ color: batColor }}>
+          {charging ? "⚡" : ""}{Math.round(batPct)}%
+        </span>
+        <span className="mon-sub">{charging ? "Charging" : label}</span>
+      </div>
+    );
+  }
+
+  if (metric === "system") {
+    if (!telemetry) {
+      return (
+        <div className="mon-tile mon-net" style={{ "--c": accent } as CSSProperties} aria-label={`${label} loading`}>
+          <span className="skeleton" style={{ width: 46, height: 10 }} aria-hidden="true" />
+          <span className="mon-sub">{label}</span>
+        </div>
+      );
+    }
+    return (
+      <div className="mon-tile mon-net" style={{ "--c": accent } as CSSProperties}>
+        <span className="mon-net-down" style={{ color: accent }}>CPU {Math.round(telemetry.cpuPercent)}%</span>
+        <span className="mon-net-up">RAM {Math.round(telemetry.ramPercent)}%</span>
+        <span className="mon-sub">{label}</span>
       </div>
     );
   }
@@ -136,7 +172,10 @@ export function SystemMonitorTile({
       <div className="mon-bar" aria-hidden="true">
         <div
           className="mon-bar-fill"
-          style={{ width: `${ringPct}%`, background: strokeColor }}
+          style={{
+            transform: `scaleX(${ringPct / 100})`,
+            background: strokeColor,
+          }}
         />
       </div>
       <span className="mon-sub">{subLabel}</span>

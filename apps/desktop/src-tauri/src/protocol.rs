@@ -12,6 +12,9 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub enum MessageType {
     PairRequest,
     PairResult,
+    Spake2Init,
+    Spake2Challenge,
+    Spake2Finish,
     ConfigSnapshot,
     ConfigPatch,
     SyncCheck,
@@ -23,6 +26,7 @@ pub enum MessageType {
     ButtonState,
     ActiveAppTheme,
     SystemTelemetry,
+    MicLevel,
     AudioMixerState,
     RequestAudioMixer,
     SetAppVolume,
@@ -30,6 +34,13 @@ pub enum MessageType {
     SetMasterVolume,
     SetDefaultAudioDevice,
     MediaControl,
+    DiscordMixerState,
+    RequestDiscordMixer,
+    SetDiscordUserVolume,
+    SetDiscordUserMute,
+    ApprovalRequest,
+    ApprovalResponse,
+    ApprovalResolved,
     Error,
 }
 
@@ -139,6 +150,35 @@ impl ProtocolEnvelope {
             .expect("SystemTelemetryPayload serialization cannot fail")
     }
 
+    pub fn mic_level(revision: u64, payload: &MicLevelPayload) -> Self {
+        Self::new(revision, MessageType::MicLevel, None, payload)
+            .expect("MicLevelPayload serialization cannot fail")
+    }
+
+    pub fn discord_mixer_state(revision: u64, payload: &DiscordMixerStatePayload) -> Self {
+        Self::new(revision, MessageType::DiscordMixerState, None, payload)
+            .expect("DiscordMixerStatePayload serialization cannot fail")
+    }
+
+    pub fn approval_request(revision: u64, payload: &ApprovalRequestPayload) -> Self {
+        Self::new(revision, MessageType::ApprovalRequest, None, payload)
+            .expect("ApprovalRequestPayload serialization cannot fail")
+    }
+
+    pub fn approval_resolved(revision: u64, payload: &ApprovalResolvedPayload) -> Self {
+        Self::new(revision, MessageType::ApprovalResolved, None, payload)
+            .expect("ApprovalResolvedPayload serialization cannot fail")
+    }
+
+    pub fn spake2_challenge(
+        revision: u64,
+        in_reply_to: Option<String>,
+        payload: &Spake2ChallengePayload,
+    ) -> Self {
+        Self::new(revision, MessageType::Spake2Challenge, in_reply_to, payload)
+            .expect("Spake2ChallengePayload serialization cannot fail")
+    }
+
     pub fn audio_mixer_state(revision: u64, payload: &AudioMixerStatePayload) -> Self {
         Self::new(revision, MessageType::AudioMixerState, None, payload)
             .expect("AudioMixerStatePayload serialization cannot fail")
@@ -185,8 +225,34 @@ pub struct SyncCheckResponsePayload {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PairRequestPayload {
     pub pin: Option<String>,
+    pub qr_token: Option<String>,
     pub device_token: Option<String>,
     pub device_id: Option<String>,
+    pub device_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Spake2InitPayload {
+    pub msg_a_b64: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Spake2ChallengePayload {
+    pub session_id: String,
+    pub msg_b_b64: String,
+    pub host_mac_b64: String,
+    pub pc_id: String,
+    pub pc_name: String,
+    pub host_public_key_sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Spake2FinishPayload {
+    pub session_id: String,
+    pub client_mac_b64: String,
+    #[serde(default)]
     pub device_name: Option<String>,
 }
 
@@ -203,6 +269,10 @@ pub struct PairResultPayload {
     pub pc_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pc_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_public_key_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_version: Option<u32>,
     pub code: Option<String>,
     pub message: String,
 }
@@ -293,6 +363,26 @@ pub struct ActiveAppThemePayload {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct DiskDriveTelemetry {
+    pub name: String,
+    pub mount_point: String,
+    pub total_gb: f32,
+    pub used_gb: f32,
+    pub free_gb: f32,
+    pub percent: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkAdapterTelemetry {
+    pub name: String,
+    pub up_kbps: f32,
+    pub down_kbps: f32,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct SystemTelemetryPayload {
     pub cpu_percent: f32,
     pub ram_used_gb: f32,
@@ -303,6 +393,144 @@ pub struct SystemTelemetryPayload {
     pub network_up_kbps: f32,
     pub network_down_kbps: f32,
     pub uptime_seconds: u64,
+    #[serde(default)]
+    pub cpu_per_core: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_clock_mhz: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_c: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_used_mb: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_total_mb: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_clock_mhz: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_temp_c: Option<f32>,
+    #[serde(default)]
+    pub ram_available_gb: f32,
+    #[serde(default)]
+    pub disk_read_kbps: f32,
+    #[serde(default)]
+    pub disk_write_kbps: f32,
+    #[serde(default)]
+    pub disks: Vec<DiskDriveTelemetry>,
+    #[serde(default)]
+    pub network_adapters: Vec<NetworkAdapterTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_charging: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_plugged_in: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MicLevelPayload {
+    pub level: f32,
+    pub peak: f32,
+    pub muted: bool,
+    pub speaking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PerUserAudioParticipant {
+    pub provider: String,
+    pub user_id: String,
+    pub display_name: String,
+    pub volume_percent: f32,
+    pub muted: bool,
+    pub deafened: bool,
+    pub speaking: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordMixerStatePayload {
+    pub connected: bool,
+    pub authorized: bool,
+    pub fallback_mode: bool,
+    pub status_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
+    pub participants: Vec<PerUserAudioParticipant>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RequestDiscordMixerPayload {
+    pub open: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDiscordUserVolumePayload {
+    pub provider: String,
+    pub user_id: String,
+    pub volume_percent: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDiscordUserMutePayload {
+    pub provider: String,
+    pub user_id: String,
+    pub muted: bool,
+    #[serde(default)]
+    pub deafened: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    Pairing,
+    Script,
+    Macro,
+    ConfigImport,
+    Integration,
+    Toast,
+    UacNotice,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+    Dismiss,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequestPayload {
+    pub request_id: String,
+    pub source_app: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub kind: ApprovalKind,
+    pub timestamp_epoch_ms: u64,
+    pub expires_at_epoch_ms: u64,
+    pub elevated_only: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalResponsePayload {
+    pub request_id: String,
+    pub decision: ApprovalDecision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalResolvedPayload {
+    pub request_id: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -451,6 +679,8 @@ mod tests {
                 device_name: Some("iPhone 15".to_string()),
                 pc_id: Some("pc-1".to_string()),
                 pc_name: Some("Studio PC".to_string()),
+                host_public_key_sha256: Some("a".repeat(64)),
+                security_version: Some(2),
                 code: None,
                 message: "Paired".to_string(),
             },

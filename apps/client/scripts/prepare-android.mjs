@@ -19,9 +19,11 @@ if (!fs.existsSync(manifestPath)) {
   process.exit(0);
 }
 
+// v1.4.0: Disable cleartext HTTP/WS globally. All LAN communication uses TLS 1.3 (WSS/HTTPS)
+// with SPKI public-key pinning inside the native Android layer.
 const desiredNetworkSecurityConfig = `<?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="true" />
+    <base-config cleartextTrafficPermitted="false" />
 </network-security-config>
 `;
 fs.mkdirSync(networkSecurityDir, { recursive: true });
@@ -30,7 +32,7 @@ if (
   fs.readFileSync(networkSecurityPath, "utf8") !== desiredNetworkSecurityConfig
 ) {
   fs.writeFileSync(networkSecurityPath, desiredNetworkSecurityConfig, "utf8");
-  console.log("[prepare-android] Wrote res/xml/network_security_config.xml for LAN cleartext traffic.");
+  console.log("[prepare-android] Wrote res/xml/network_security_config.xml (cleartext disabled).");
 }
 
 let manifest = fs.readFileSync(manifestPath, "utf8");
@@ -56,11 +58,11 @@ for (const perm of requiredPermissions) {
   }
 }
 
-// Allow LAN ws:// and http:// traffic to the local PocketDeck Windows host on Android 9+.
+// Strictly disable blanket cleartext traffic on Android 9+.
 if (/android:usesCleartextTraffic\s*=\s*"[^"]*"/i.test(manifest)) {
   const updated = manifest.replace(
     /android:usesCleartextTraffic\s*=\s*"[^"]*"/gi,
-    'android:usesCleartextTraffic="true"',
+    'android:usesCleartextTraffic="false"',
   );
   if (updated !== manifest) {
     manifest = updated;
@@ -69,7 +71,7 @@ if (/android:usesCleartextTraffic\s*=\s*"[^"]*"/i.test(manifest)) {
 } else {
   manifest = manifest.replace(
     /<application\b([^>]*)>/i,
-    '<application$1\n        android:usesCleartextTraffic="true">',
+    '<application$1\n        android:usesCleartextTraffic="false">',
   );
   manifestChanged = true;
 }
@@ -143,11 +145,10 @@ if (!manifest.includes("androidx.core.content.FileProvider")) {
 
 if (manifestChanged) {
   fs.writeFileSync(manifestPath, manifest, "utf8");
-  console.log("[prepare-android] Patched AndroidManifest.xml for LAN ws://, FileProvider & orientation handling.");
+  console.log("[prepare-android] Patched AndroidManifest.xml (TLS 1.3 only, FileProvider & orientation handling).");
 }
 
-// Pin compileSdk to 36 (required by :tauri-android AAR metadata), targetSdk to 35,
-// and ensure cleartext placeholder is enabled for release builds.
+// Pin compileSdk=36, targetSdk=35, and keep usesCleartextTraffic disabled.
 if (fs.existsSync(appGradlePath)) {
   const gradle = fs.readFileSync(appGradlePath, "utf8");
   const nextGradle = gradle
@@ -156,12 +157,12 @@ if (fs.existsSync(appGradlePath)) {
     .replace(/\btargetSdk\s*=\s*\d+/g, "targetSdk = 35")
     .replace(/\btargetSdkVersion\s+\d+/g, "targetSdkVersion 35")
     .replace(
-      /manifestPlaceholders\["usesCleartextTraffic"\]\s*=\s*"false"/g,
-      'manifestPlaceholders["usesCleartextTraffic"] = "true"',
+      /manifestPlaceholders\["usesCleartextTraffic"\]\s*=\s*"true"/g,
+      'manifestPlaceholders["usesCleartextTraffic"] = "false"',
     );
   if (nextGradle !== gradle) {
     fs.writeFileSync(appGradlePath, nextGradle, "utf8");
-    console.log("[prepare-android] Pinned compileSdk=36 and targetSdk=35 in app/build.gradle.kts.");
+    console.log("[prepare-android] Pinned compileSdk=36, targetSdk=35, usesCleartextTraffic=false in app/build.gradle.kts.");
   }
 
   const proguardPath = path.join(path.dirname(appGradlePath), "proguard-pocketdeck.pro");
@@ -170,17 +171,18 @@ if (fs.existsSync(appGradlePath)) {
     @android.webkit.JavascriptInterface <methods>;
 }
 -keep class **.PocketDeckAndroidBridge { *; }
+-keep class **.PocketDeckSecureStore { *; }
+-keep class **.PocketDeckWssClient { *; }
 `;
   if (
     !fs.existsSync(proguardPath) ||
     fs.readFileSync(proguardPath, "utf8") !== desiredProguard
   ) {
     fs.writeFileSync(proguardPath, desiredProguard, "utf8");
-    console.log("[prepare-android] Wrote proguard-pocketdeck.pro to preserve WebView JS bridge.");
+    console.log("[prepare-android] Wrote proguard-pocketdeck.pro to preserve native security bridge.");
   }
 }
 
-// Ensure edge-to-edge fallback and register PocketDeckAndroidBridge in MainActivity.kt.
 const javaRoot = path.join(androidMainDir, "java");
 function findMainActivity(dir) {
   if (!fs.existsSync(dir)) return null;
@@ -204,7 +206,415 @@ if (mainActivityPath) {
   const pkgMatch = kt.match(/^\s*package\s+([^\r\n]+)/m);
   if (pkgMatch) {
     const pkgName = pkgMatch[1].trim();
-    const bridgePath = path.join(path.dirname(mainActivityPath), "PocketDeckAndroidBridge.kt");
+    const pkgDir = path.dirname(mainActivityPath);
+
+    // 1. Android Keystore-backed AES-256-GCM encrypted storage.
+    const secureStorePath = path.join(pkgDir, "PocketDeckSecureStore.kt");
+    const secureStoreSource = `package ${pkgName}
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import org.json.JSONObject
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+class PocketDeckSecureStore(context: Context) {
+  private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+  private fun getOrCreateKey(): SecretKey {
+    val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+    val existing = ks.getKey(KEY_ALIAS, null)
+    if (existing is SecretKey) return existing
+
+    val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+    val spec = KeyGenParameterSpec.Builder(
+      KEY_ALIAS,
+      KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+    )
+      .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+      .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+      .setKeySize(256)
+      .build()
+    gen.init(spec)
+    return gen.generateKey()
+  }
+
+  private fun encrypt(plaintext: String): String {
+    val cipher = Cipher.getInstance(TRANSFORMATION)
+    cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+    val iv = cipher.iv
+    val ct = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+    return Base64.encodeToString(iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(ct, Base64.NO_WRAP)
+  }
+
+  private fun decrypt(blob: String): String? {
+    return try {
+      val sep = blob.indexOf(':')
+      if (sep <= 0) return null
+      val iv = Base64.decode(blob.substring(0, sep), Base64.NO_WRAP)
+      val ct = Base64.decode(blob.substring(sep + 1), Base64.NO_WRAP)
+      val cipher = Cipher.getInstance(TRANSFORMATION)
+      cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+      String(cipher.doFinal(ct), Charsets.UTF_8)
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  fun savePairing(record: JSONObject) {
+    val encoded = encrypt(record.toString())
+    prefs.edit().putString(KEY_PAIRING_RECORD, encoded).apply()
+  }
+
+  fun loadPairing(): JSONObject? {
+    val raw = prefs.getString(KEY_PAIRING_RECORD, null) ?: return null
+    val jsonStr = decrypt(raw) ?: return null
+    return try {
+      JSONObject(jsonStr)
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  fun clearPairing() {
+    prefs.edit().remove(KEY_PAIRING_RECORD).apply()
+  }
+
+  fun publicSummary(): JSONObject {
+    val rec = loadPairing()
+    val out = JSONObject()
+    if (rec == null) {
+      out.put("paired", false)
+      return out
+    }
+    val fp = rec.optString("hostPublicKeySha256", "")
+    val shortFp = fp.uppercase().take(16).chunked(4).joinToString("-")
+    out.put("paired", true)
+    out.put("pcId", rec.optString("pcId", ""))
+    out.put("pcName", rec.optString("pcName", "PocketDeck PC"))
+    out.put("deviceName", rec.optString("deviceName", "Android"))
+    out.put("lastHost", rec.optString("lastHost", ""))
+    out.put("hostPublicKeySha256", fp)
+    out.put("fingerprintShort", shortFp)
+    out.put("securityVersion", rec.optInt("securityVersion", 2))
+    return out
+  }
+
+  companion object {
+    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    private const val KEY_ALIAS = "pocketdeck_master_key_v1"
+    private const val PREFS_NAME = "pocketdeck_secure_vault"
+    private const val KEY_PAIRING_RECORD = "pairing_record_v2"
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+  }
+}
+`;
+    if (!fs.existsSync(secureStorePath) || fs.readFileSync(secureStorePath, "utf8") !== secureStoreSource) {
+      fs.writeFileSync(secureStorePath, secureStoreSource, "utf8");
+      console.log("[prepare-android] Wrote PocketDeckSecureStore.kt.");
+    }
+
+    // 2. Native TLS 1.3 WSS Client with SPKI SHA-256 pinning (credentials stay out of WebView JS).
+    const wssClientPath = path.join(pkgDir, "PocketDeckWssClient.kt");
+    const wssClientSource = `package ${pkgName}
+
+import android.util.Base64
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+import kotlin.concurrent.thread
+
+class PocketDeckWssClient(
+  private val secureStore: PocketDeckSecureStore,
+  private val onEvent: (JSONObject) -> Unit,
+) {
+  private val running = AtomicBoolean(false)
+  private val writeLock = Any()
+  @Volatile private var activeSocket: SSLSocket? = null
+  @Volatile private var output: BufferedOutputStream? = null
+  @Volatile private var peerSpkiSha256: String = ""
+  @Volatile private var connectedHost: String = ""
+  private val random = SecureRandom()
+
+  fun isConnected(): Boolean = running.get() && activeSocket?.isClosed == false
+
+  private fun constantTimeEquals(a: String, b: String): Boolean {
+    val ab = a.lowercase().toByteArray(Charsets.UTF_8)
+    val bb = b.lowercase().toByteArray(Charsets.UTF_8)
+    if (ab.size != bb.size) return false
+    var diff = 0
+    for (i in ab.indices) diff = diff or (ab[i].toInt() xor bb[i].toInt())
+    return diff == 0
+  }
+
+  private fun sha256Hex(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    val sb = StringBuilder(digest.size * 2)
+    for (b in digest) sb.append(String.format("%02x", b))
+    return sb.toString()
+  }
+
+  fun connect(hostPort: String, expectedSpkiSha256: String?, onOpen: (() -> Unit)? = null) {
+    disconnect()
+    val parts = hostPort.trim().split(":")
+    val host = parts[0].trim()
+    val port = if (parts.size >= 2) parts[1].toIntOrNull() ?: 9420 else 9420
+    if (host.isEmpty()) {
+      onEvent(JSONObject().put("event", "error").put("message", "Invalid host address"))
+      return
+    }
+    val pinned = expectedSpkiSha256?.trim()?.lowercase()?.takeIf { it.length == 64 }
+      ?: secureStore.loadPairing()?.optString("hostPublicKeySha256", "")?.lowercase()?.takeIf { it.length == 64 }
+    if (pinned == null) {
+      onEvent(JSONObject().put("event", "error").put("code", "pin_required").put("message", "Host public key fingerprint required before connecting."))
+      return
+    }
+
+    running.set(true)
+    connectedHost = host + ":" + port
+
+    thread(name = "PocketDeckNativeWss") {
+      try {
+        val tm = object : X509TrustManager {
+          override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+          override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+          override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+            if (chain.isEmpty()) throw CertificateException("Empty server certificate chain")
+            val spkiHex = sha256Hex(chain[0].publicKey.encoded)
+            if (!constantTimeEquals(spkiHex, pinned)) {
+              throw CertificateException("Host identity mismatch (SPKI pin rejected)")
+            }
+            peerSpkiSha256 = spkiHex
+          }
+        }
+        val sslCtx = SSLContext.getInstance("TLSv1.3")
+        sslCtx.init(null, arrayOf<TrustManager>(tm), random)
+        val socket = sslCtx.socketFactory.createSocket() as SSLSocket
+        socket.enabledProtocols = arrayOf("TLSv1.3")
+        socket.soTimeout = 15_000
+        socket.connect(InetSocketAddress(host, port), 8_000)
+        socket.startHandshake()
+        socket.soTimeout = 0
+        activeSocket = socket
+
+        val inStream = BufferedInputStream(socket.getInputStream())
+        val outStream = BufferedOutputStream(socket.getOutputStream())
+        output = outStream
+
+        val wsKeyBytes = ByteArray(16).also { random.nextBytes(it) }
+        val wsKey = Base64.encodeToString(wsKeyBytes, Base64.NO_WRAP)
+        val req = "GET /ws HTTP/1.1\r\n" +
+          "Host: " + host + ":" + port + "\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          "Origin: https://tauri.localhost\r\n" +
+          "Sec-WebSocket-Key: " + wsKey + "\r\n" +
+          "Sec-WebSocket-Version: 13\r\n\r\n"
+        outStream.write(req.toByteArray(Charsets.UTF_8))
+        outStream.flush()
+
+        val headerBuf = ByteArrayOutputStream()
+        var matched = 0
+        while (true) {
+          val b = inStream.read()
+          if (b < 0) throw IllegalStateException("EOF during WSS handshake")
+          headerBuf.write(b)
+          matched = when {
+            matched == 0 && b == 13 -> 1
+            matched == 1 && b == 10 -> 2
+            matched == 2 && b == 13 -> 3
+            matched == 3 && b == 10 -> 4
+            else -> 0
+          }
+          if (matched == 4) break
+          if (headerBuf.size() > 8192) throw IllegalStateException("Handshake header too large")
+        }
+        val headers = headerBuf.toString("UTF-8")
+        if (!headers.startsWith("HTTP/1.1 101")) {
+          throw IllegalStateException("WSS upgrade rejected")
+        }
+
+        onEvent(JSONObject().put("event", "open").put("host", connectedHost).put("fingerprint", peerSpkiSha256))
+        onOpen?.invoke()
+
+        readLoop(inStream)
+      } catch (err: Exception) {
+        onEvent(JSONObject().put("event", "error").put("message", err.message ?: "TLS connection failed"))
+      } finally {
+        disconnect()
+        onEvent(JSONObject().put("event", "close").put("host", connectedHost))
+      }
+    }
+  }
+
+  private fun readLoop(inStream: BufferedInputStream) {
+    while (running.get()) {
+      val b0 = inStream.read()
+      if (b0 < 0) break
+      val b1 = inStream.read()
+      if (b1 < 0) break
+      val opcode = b0 and 0x0F
+      val masked = (b1 and 0x80) != 0
+      var length = (b1 and 0x7F).toLong()
+      if (length == 126L) {
+        val hi = inStream.read()
+        val lo = inStream.read()
+        if (hi < 0 || lo < 0) break
+        length = ((hi shl 8) or lo).toLong()
+      } else if (length == 127L) {
+        var acc = 0L
+        for (i in 0 until 8) {
+          val v = inStream.read()
+          if (v < 0) return
+          acc = (acc shl 8) or v.toLong()
+        }
+        length = acc
+      }
+      if (length > 128 * 1024) break
+      val mask = if (masked) ByteArray(4).also { readFully(inStream, it) } else null
+      val data = ByteArray(length.toInt())
+      readFully(inStream, data)
+      if (mask != null) {
+        for (i in data.indices) data[i] = (data[i].toInt() xor mask[i % 4].toInt()).toByte()
+      }
+      when (opcode) {
+        0x1 -> handleServerText(String(data, Charsets.UTF_8))
+        0x9 -> sendFrame(0xA, data)
+        0x8 -> break
+      }
+    }
+  }
+
+  private fun readFully(inStream: BufferedInputStream, dst: ByteArray) {
+    var offset = 0
+    while (offset < dst.size) {
+      val n = inStream.read(dst, offset, dst.size - offset)
+      if (n <= 0) throw IllegalStateException("Unexpected EOF")
+      offset += n
+    }
+  }
+
+  private fun handleServerText(text: String) {
+    val env = try {
+      JSONObject(text)
+    } catch (_: Exception) {
+      return
+    }
+    val type = env.optString("type")
+    if (type == "PAIR_RESULT") {
+      val payload = env.optJSONObject("payload")
+      if (payload != null && payload.optBoolean("paired")) {
+        val existing = secureStore.loadPairing() ?: JSONObject()
+        val newToken = payload.optString("device_token", "")
+        if (newToken.isNotEmpty()) existing.put("deviceToken", newToken)
+        val devId = payload.optString("device_id", "")
+        if (devId.isNotEmpty()) existing.put("deviceId", devId)
+        val devName = payload.optString("device_name", "Android")
+        existing.put("deviceName", devName)
+        existing.put("pcId", payload.optString("pc_id", existing.optString("pcId", "")))
+        existing.put("pcName", payload.optString("pc_name", existing.optString("pcName", "PocketDeck PC")))
+        existing.put("hostPublicKeySha256", peerSpkiSha256)
+        existing.put("lastHost", connectedHost)
+        existing.put("securityVersion", payload.optInt("security_version", 2))
+        secureStore.savePairing(existing)
+        // Strip device_token before forwarding event to WebView JS!
+        payload.remove("device_token")
+      } else if (payload != null) {
+        val code = payload.optString("code")
+        if (code == "device_revoked" || code == "invalid_token" || code == "re_pair_required") {
+          secureStore.clearPairing()
+        }
+      }
+    }
+    onEvent(JSONObject().put("event", "message").put("envelope", env))
+  }
+
+  fun sendEnvelope(type: String, payload: JSONObject, revision: Long = 0L): Boolean {
+    if (type == "ACTION_REQUEST") {
+      val token = secureStore.loadPairing()?.optString("deviceToken", "") ?: ""
+      if (token.isEmpty()) return false
+      payload.put("device_token", token)
+    } else if (type == "PAIR_REQUEST" && !payload.has("qr_token") && !payload.has("pin")) {
+      val rec = secureStore.loadPairing() ?: return false
+      payload.put("device_token", rec.optString("deviceToken", ""))
+      payload.put("device_id", rec.optString("deviceId", ""))
+    }
+    val env = JSONObject()
+      .put("protocol_version", 2)
+      .put("revision", revision)
+      .put("message_id", UUID.randomUUID().toString())
+      .put("type", type)
+      .put("payload", payload)
+    return sendFrame(0x1, env.toString().toByteArray(Charsets.UTF_8))
+  }
+
+  private fun sendFrame(opcode: Int, payload: ByteArray): Boolean {
+    val out = output ?: return false
+    synchronized(writeLock) {
+      return try {
+        val mask = ByteArray(4).also { random.nextBytes(it) }
+        out.write(0x80 or (opcode and 0x0F))
+        val len = payload.size
+        when {
+          len <= 125 -> out.write(0x80 or len)
+          len <= 65535 -> {
+            out.write(0x80 or 126)
+            out.write((len shr 8) and 0xFF)
+            out.write(len and 0xFF)
+          }
+          else -> {
+            out.write(0x80 or 127)
+            for (i in 7 downTo 0) out.write(((len.toLong() shr (i * 8)) and 0xFF).toInt())
+          }
+        }
+        out.write(mask)
+        val masked = ByteArray(len)
+        for (i in 0 until len) masked[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+        out.write(masked)
+        out.flush()
+        true
+      } catch (_: Exception) {
+        false
+      }
+    }
+  }
+
+  fun disconnect() {
+    running.set(false)
+    output = null
+    try {
+      activeSocket?.close()
+    } catch (_: Exception) {
+      // Ignore close errors.
+    }
+    activeSocket = null
+  }
+}
+`;
+    if (!fs.existsSync(wssClientPath) || fs.readFileSync(wssClientPath, "utf8") !== wssClientSource) {
+      fs.writeFileSync(wssClientPath, wssClientSource, "utf8");
+      console.log("[prepare-android] Wrote PocketDeckWssClient.kt.");
+    }
+
+    // 3. Bridge exposing secure native WSS, discovery, haptics, and HTTPS updater to WebView JS.
+    const bridgePath = path.join(pkgDir, "PocketDeckAndroidBridge.kt");
     const bridgeSource = `package ${pkgName}
 
 import android.app.Activity
@@ -248,6 +658,13 @@ class PocketDeckAndroidBridge(
 ) {
   private val downloading = AtomicBoolean(false)
   private val discovering = AtomicBoolean(false)
+  private val secureStore = PocketDeckSecureStore(activity.applicationContext)
+  private val wssClient = PocketDeckWssClient(secureStore) { event ->
+    val script = "window.__pocketdeckNativeWsEvent && window.__pocketdeckNativeWsEvent($event);"
+    webView.post {
+      webView.evaluateJavascript(script, null)
+    }
+  }
 
   private fun emitUpdateEvent(
     status: String,
@@ -294,6 +711,50 @@ class PocketDeckAndroidBridge(
   }
 
   @JavascriptInterface
+  fun hasSecurePairing(): Boolean = secureStore.loadPairing() != null
+
+  @JavascriptInterface
+  fun getPairedHostInfo(): String = secureStore.publicSummary().toString()
+
+  @JavascriptInterface
+  fun connectSecure(host: String, expectedFingerprint: String?) {
+    wssClient.connect(host, expectedFingerprint) {
+      wssClient.sendEnvelope("PAIR_REQUEST", JSONObject())
+    }
+  }
+
+  @JavascriptInterface
+  fun pairWithQr(host: String, expectedFingerprint: String, qrToken: String, deviceName: String) {
+    wssClient.connect(host, expectedFingerprint) {
+      val payload = JSONObject()
+        .put("qr_token", qrToken)
+        .put("device_name", deviceName)
+      wssClient.sendEnvelope("PAIR_REQUEST", payload)
+    }
+  }
+
+  @JavascriptInterface
+  fun sendSecureMessage(type: String, payloadJson: String, revision: Long): Boolean {
+    val obj = try {
+      JSONObject(payloadJson)
+    } catch (_: Exception) {
+      return false
+    }
+    return wssClient.sendEnvelope(type, obj, revision)
+  }
+
+  @JavascriptInterface
+  fun disconnectSecure() {
+    wssClient.disconnect()
+  }
+
+  @JavascriptInterface
+  fun clearSecurePairing() {
+    wssClient.disconnect()
+    secureStore.clearPairing()
+  }
+
+  @JavascriptInterface
   fun triggerHaptic(durationMs: Int = 10) {
     val clamped = durationMs.coerceIn(5, 60).toLong()
     webView.post {
@@ -330,9 +791,9 @@ class PocketDeckAndroidBridge(
         @Suppress("DEPRECATION")
         pm.getPackageInfo(activity.packageName, 0)
       }
-      info.versionName ?: "1.3.1"
+      info.versionName ?: "1.4.0"
     } catch (_: Exception) {
-      "1.3.1"
+      "1.4.0"
     }
   }
 
@@ -423,12 +884,16 @@ class PocketDeckAndroidBridge(
             val pcName = json.optString("pcName").trim().ifEmpty { "PocketDeck PC" }
             val port = json.optInt("port", 9420).let { if (it in 1..65535) it else 9420 }
             val version = json.optString("version").trim()
+            val tls = json.optBoolean("tls", false)
+            val pubKeyFp = json.optString("publicKeySha256", "").trim()
             discovered[pcId] = JSONObject().apply {
               put("pcId", pcId)
               put("pcName", pcName)
               put("ip", sourceIp)
               put("port", port)
               put("version", version)
+              put("tls", tls)
+              if (pubKeyFp.isNotEmpty()) put("publicKeySha256", pubKeyFp)
             }
           } catch (_: Exception) {
             // Timeout tick or malformed UDP packet; continue listening until deadline.

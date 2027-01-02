@@ -1,19 +1,14 @@
 import { useEffect, useState } from "react";
-import type {
-  MonitorMetricKind,
-  SystemTelemetryPayload,
+import {
+  formatKbps,
+  type MonitorMetricKind,
+  type SystemTelemetryPayload,
 } from "@pocketdeck/protocol";
 
-function thresholdColor(pct: number, fallback: string): string {
-  if (pct >= 90) return "#FF453A";
-  if (pct >= 75) return "#FF9F0A";
-  return fallback;
-}
-
-function formatKbps(kbps: number): string {
-  if (kbps >= 1024) return `${(kbps / 1024).toFixed(1)}M`;
-  if (kbps >= 100) return `${Math.round(kbps)}K`;
-  return `${kbps.toFixed(0)}K`;
+function thresholdClass(pct: number): "ok" | "warn" | "crit" {
+  if (pct >= 90) return "crit";
+  if (pct >= 75) return "warn";
+  return "ok";
 }
 
 export function SystemMonitorTile({
@@ -51,6 +46,49 @@ export function SystemMonitorTile({
     );
   }
 
+  if (metric === "battery") {
+    const batPct = telemetry?.batteryPercent;
+    const charging = telemetry?.batteryCharging;
+    const plugged = telemetry?.powerPluggedIn;
+    if (batPct === null || batPct === undefined) {
+      return (
+        <div className="mon-tile" style={{ "--c": accent } as React.CSSProperties}>
+          <span className="mon-val" style={{ fontSize: Math.max(12, Math.round(size * 0.2)) }}>
+            AC
+          </span>
+          <span className="mon-sub">{plugged ? "Plugged In" : "Desktop"}</span>
+        </div>
+      );
+    }
+    const batLevel = batPct <= 15 && !charging ? "crit" : charging ? "good" : "ok";
+    return (
+      <div className="mon-tile" style={{ "--c": accent } as React.CSSProperties} data-level={batLevel}>
+        <span className="mon-val" style={{ fontSize: Math.max(13, Math.round(size * 0.22)) }}>
+          {charging ? "⚡" : ""}{Math.round(batPct)}%
+        </span>
+        <span className="mon-sub">{charging ? "Charging" : label}</span>
+      </div>
+    );
+  }
+
+  if (metric === "system") {
+    if (!telemetry) {
+      return (
+        <div className="mon-tile" style={{ "--c": accent } as React.CSSProperties} aria-label={`${label} loading`}>
+          <span className="skeleton" style={{ width: 42, height: 10 }} aria-hidden="true" />
+          <span className="mon-sub">{label}</span>
+        </div>
+      );
+    }
+    return (
+      <div className="mon-tile" style={{ "--c": accent } as React.CSSProperties}>
+        <span className="mon-net-line is-primary">CPU {Math.round(telemetry.cpuPercent)}%</span>
+        <span className="mon-net-line is-secondary">RAM {Math.round(telemetry.ramPercent)}%</span>
+        <span className="mon-sub">{label}</span>
+      </div>
+    );
+  }
+
   if (metric === "network") {
     if (!telemetry) {
       return (
@@ -65,8 +103,8 @@ export function SystemMonitorTile({
     const up = formatKbps(telemetry.networkUpKbps);
     return (
       <div className="mon-tile" style={{ "--c": accent } as React.CSSProperties}>
-        <span className="mon-net-line" style={{ color: accent }}>↓ {down}</span>
-        <span className="mon-net-line" style={{ opacity: 0.78 }}>↑ {up}</span>
+        <span className="mon-net-line is-primary">↓ {down}</span>
+        <span className="mon-net-line is-secondary">↑ {up}</span>
         <span className="mon-sub">{label}</span>
       </div>
     );
@@ -97,7 +135,7 @@ export function SystemMonitorTile({
 
   const displayVal = pct === null ? "N/A" : `${Math.round(pct)}%`;
   const ringPct = pct === null ? 0 : Math.min(100, Math.max(0, pct));
-  const color = pct === null ? accent : thresholdColor(ringPct, accent);
+  const level = pct === null ? "ok" : thresholdClass(ringPct);
   const sub =
     metric === "ram" && telemetry
       ? `${telemetry.ramUsedGb.toFixed(1)}G`
@@ -109,7 +147,7 @@ export function SystemMonitorTile({
   const ringSize = Math.max(36, Math.round(size * 0.46));
 
   return (
-    <div className="mon-tile">
+    <div className="mon-tile" style={{ "--c": accent } as React.CSSProperties} data-level={level}>
       <div className="mon-ring-wrap" style={{ width: ringSize, height: ringSize }}>
         <svg viewBox="0 0 44 44" className="mon-ring-svg" aria-hidden="true">
           <circle cx="22" cy="22" r={r} className="mon-ring-track" />
@@ -119,7 +157,6 @@ export function SystemMonitorTile({
             r={r}
             className="mon-ring-fill"
             style={{
-              stroke: color,
               strokeDasharray: circ,
               strokeDashoffset: offset,
             }}
@@ -127,7 +164,7 @@ export function SystemMonitorTile({
         </svg>
         <span
           className="mon-ring-text"
-          style={{ color: ringPct >= 75 ? color : "#fff", fontSize: Math.max(9, Math.round(ringSize * 0.24)) }}
+          style={{ fontSize: Math.max(9, Math.round(ringSize * 0.24)) }}
         >
           {displayVal}
         </span>

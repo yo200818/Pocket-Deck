@@ -4,6 +4,7 @@ import {
   type AudioDataFlow,
   type AudioDeviceInfo,
   type AudioMixerStatePayload,
+  type DiscordMixerStatePayload,
   type MediaControlCommand,
 } from "@pocketdeck/protocol";
 import { AndroidIcon } from "./AndroidMotion";
@@ -16,6 +17,19 @@ interface AudioMixerDrawerProps {
   mixer: AudioMixerStatePayload | null;
   mixerError: string | null;
   connected: boolean;
+  discordMixer?: DiscordMixerStatePayload | null;
+  onRequestDiscordMixer?: (open: boolean) => void;
+  onDiscordUserVolume?: (
+    provider: string,
+    userId: string,
+    volumePercent: number,
+  ) => void;
+  onDiscordUserMute?: (
+    provider: string,
+    userId: string,
+    muted: boolean,
+    deafened?: boolean,
+  ) => void;
   onMasterChange: (
     target: "output" | "mic",
     volume?: number,
@@ -59,6 +73,10 @@ export function AudioMixerDrawer({
   mixer,
   mixerError,
   connected,
+  discordMixer,
+  onRequestDiscordMixer,
+  onDiscordUserVolume,
+  onDiscordUserMute,
   onMasterChange,
   onAppVolume,
   onAppMute,
@@ -68,6 +86,7 @@ export function AudioMixerDrawer({
   onHaptic,
 }: AudioMixerDrawerProps) {
   const [pickerFlow, setPickerFlow] = useState<AudioDataFlow | null>(null);
+  const [discordOpen, setDiscordOpen] = useState(false);
   const [localPct, setLocalPct] = useState<Record<string, number>>({});
 
   const draggingKeysRef = useRef<Set<string>>(new Set());
@@ -85,9 +104,15 @@ export function AudioMixerDrawer({
     };
   }, []);
 
+  useEffect(() => {
+    if (!onRequestDiscordMixer || !discordOpen) return undefined;
+    onRequestDiscordMixer(true);
+    return () => onRequestDiscordMixer(false);
+  }, [discordOpen, onRequestDiscordMixer]);
+
   // Sync incoming broadcast values ONLY for sliders that are not dragging or in release cooldown.
   useEffect(() => {
-    if (!mixer) return;
+    if (!mixer && !discordMixer) return;
     const now = performance.now();
     setLocalPct((prev) => {
       let changed = false;
@@ -95,20 +120,26 @@ export function AudioMixerDrawer({
       const syncKey = (key: string, serverVol: number) => {
         if (draggingKeysRef.current.has(key)) return;
         if ((lockedUntilRef.current[key] ?? 0) > now) return;
-        const pct = Math.round(Math.max(0, Math.min(1, serverVol)) * 100);
+        const pct = Math.round(Math.max(0, serverVol));
         if (next[key] !== undefined && next[key] !== pct) {
           delete next[key];
           changed = true;
         }
       };
-      syncKey("master-out", mixer.masterVolume);
-      syncKey("master-mic", mixer.micVolume);
-      for (const sess of mixer.sessions) {
-        syncKey(sess.id, sess.volume);
+      if (mixer) {
+        syncKey("master-out", Math.min(1, mixer.masterVolume) * 100);
+        syncKey("master-mic", Math.min(1, mixer.micVolume) * 100);
+        for (const sess of mixer.sessions) {
+          syncKey(sess.id, Math.min(1, sess.volume) * 100);
+        }
+      }
+      for (const p of discordMixer?.participants ?? []) {
+        const maxVol = p.provider === "discord" ? 200 : 100;
+        syncKey(`dc:${p.provider}:${p.userId}`, Math.min(maxVol, p.volumePercent));
       }
       return changed ? next : prev;
     });
-  }, [mixer]);
+  }, [discordMixer, mixer]);
 
   const scheduleThrottled = useCallback((key: string, fn: () => void) => {
     latestPendingRef.current[key] = fn;
@@ -154,10 +185,15 @@ export function AudioMixerDrawer({
   }, []);
 
   const endDrag = useCallback(
-    (key: string, finalPct: number, sendFinal: (vol: number) => void) => {
+    (
+      key: string,
+      finalPct: number,
+      sendFinal: (vol: number) => void,
+      maxPct = 100,
+    ) => {
       draggingKeysRef.current.delete(key);
       lockedUntilRef.current[key] = performance.now() + SLIDER_RELEASE_LOCK_MS;
-      const clamped = Math.max(0, Math.min(100, Math.round(finalPct)));
+      const clamped = Math.max(0, Math.min(maxPct, Math.round(finalPct)));
       setLocalPct((prev) => ({ ...prev, [key]: clamped }));
       flushImmediately(key, () => sendFinal(clamped / 100));
     },
@@ -331,6 +367,105 @@ export function AudioMixerDrawer({
                 })
               )}
             </section>
+
+            {onRequestDiscordMixer && onDiscordUserVolume && onDiscordUserMute && (
+              <section className="pd-sessions pd-discord-section">
+                <button
+                  type="button"
+                  className="pd-device pd-discord-toggle"
+                  aria-expanded={discordOpen}
+                  disabled={!connected}
+                  onClick={() => {
+                    onHaptic(8);
+                    setDiscordOpen((v) => !v);
+                  }}
+                >
+                  <span className="pd-copy">
+                    <strong>Voice / Discord</strong>
+                    <small>
+                      {discordOpen
+                        ? discordMixer?.authorized
+                          ? discordMixer.channelName || "Discord Voice"
+                          : discordMixer?.fallbackMode
+                            ? "Windows Core Audio fallback"
+                            : "Loading voice sessions…"
+                        : discordMixer && discordMixer.participants.length > 0
+                          ? `${discordMixer.participants.length} active`
+                          : "Tap to manage per-user volume"}
+                    </small>
+                  </span>
+                  <AndroidIcon name={discordOpen ? "down" : "right"} size={19} />
+                </button>
+
+                {discordOpen && (
+                  <div className="pd-discord-list">
+                    {!discordMixer || discordMixer.participants.length === 0 ? (
+                      <div className="pd-noaudio" role="status">
+                        <AndroidIcon name="mic" size={24} />
+                        <span>
+                          {discordMixer?.statusMessage ||
+                            "No active voice participants right now."}
+                        </span>
+                      </div>
+                    ) : (
+                      discordMixer.participants.map((p) => {
+                        const maxVol = p.provider === "discord" ? 200 : 100;
+                        const sKey = `dc:${p.provider}:${p.userId}`;
+                        const localVal = localPct[sKey];
+                        const volPct = localVal === undefined ? p.volumePercent : localVal;
+                        return (
+                          <div key={sKey} className="pd-channel pd-session">
+                            <div className="pd-session-label">
+                              <DeckIcon name="message" size={18} />
+                              <strong>{p.displayName}</strong>
+                            </div>
+                            <MixerStripRow
+                              studio
+                              sliderKey={sKey}
+                              label={p.displayName}
+                              icon="mic"
+                              maxPct={maxVol}
+                              volume={volPct / 100}
+                              muted={p.muted}
+                              disabled={!connected}
+                              onDragStart={beginDrag}
+                              onDragChange={(k, pct) => {
+                                setLocalPct((prev) => ({ ...prev, [k]: pct }));
+                                scheduleThrottled(k, () =>
+                                  onDiscordUserVolume(p.provider, p.userId, pct),
+                                );
+                              }}
+                              onDragEnd={(k, pct) =>
+                                endDrag(
+                                  k,
+                                  pct,
+                                  (v) =>
+                                    onDiscordUserVolume(
+                                      p.provider,
+                                      p.userId,
+                                      Math.round(v * 100),
+                                    ),
+                                  maxVol,
+                                )
+                              }
+                              onMuteToggle={() => {
+                                onHaptic(9);
+                                onDiscordUserMute(
+                                  p.provider,
+                                  p.userId,
+                                  !p.muted,
+                                  p.deafened,
+                                );
+                              }}
+                            />
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
           </div>
         </div>
 
@@ -608,6 +743,90 @@ export function AudioMixerDrawer({
           </div>
         </div>
 
+        {/* VOICE / DISCORD */}
+        {onRequestDiscordMixer && onDiscordUserVolume && onDiscordUserMute && (
+          <div className="hw-group">
+            <div className="hw-section-row">
+              <h2 className="hw-section-header">VOICE / DISCORD</h2>
+              <button
+                type="button"
+                className="pair-inline-btn"
+                aria-expanded={discordOpen}
+                disabled={!connected}
+                onClick={() => {
+                  onHaptic(8);
+                  setDiscordOpen((v) => !v);
+                }}
+              >
+                {discordOpen ? "Hide" : "Show"}
+              </button>
+            </div>
+            {discordOpen && (
+              <div className="hw-card mixer-strip-list">
+                {!discordMixer || discordMixer.participants.length === 0 ? (
+                  <p className="mixer-empty">
+                    {discordMixer?.statusMessage ||
+                      "No active voice or Discord sessions right now."}
+                  </p>
+                ) : (
+                  discordMixer.participants.map((p) => {
+                    const maxVol = p.provider === "discord" ? 200 : 100;
+                    const sKey = `dc:${p.provider}:${p.userId}`;
+                    const localVal = localPct[sKey];
+                    const volPct = localVal === undefined ? p.volumePercent : localVal;
+                    return (
+                      <MixerStripRow
+                        key={sKey}
+                        sliderKey={sKey}
+                        label={p.displayName}
+                        subtitle={
+                          p.provider === "discord"
+                            ? discordMixer.channelName || "Discord Voice"
+                            : "Core Audio fallback"
+                        }
+                        icon="message"
+                        maxPct={maxVol}
+                        volume={volPct / 100}
+                        muted={p.muted}
+                        disabled={!connected}
+                        onDragStart={beginDrag}
+                        onDragChange={(k, pct) => {
+                          setLocalPct((prev) => ({ ...prev, [k]: pct }));
+                          scheduleThrottled(k, () =>
+                            onDiscordUserVolume(p.provider, p.userId, pct),
+                          );
+                        }}
+                        onDragEnd={(k, pct) =>
+                          endDrag(
+                            k,
+                            pct,
+                            (v) =>
+                              onDiscordUserVolume(
+                                p.provider,
+                                p.userId,
+                                Math.round(v * 100),
+                              ),
+                            maxVol,
+                          )
+                        }
+                        onMuteToggle={() => {
+                          onHaptic(10);
+                          onDiscordUserMute(
+                            p.provider,
+                            p.userId,
+                            !p.muted,
+                            p.deafened,
+                          );
+                        }}
+                      />
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* MEDIA */}
         <div className="hw-group">
           <h2 className="hw-section-header">MEDIA</h2>
@@ -738,6 +957,7 @@ function MixerStripRow({
   muted,
   disabled,
   accent,
+  maxPct = 100,
   onDragStart,
   onDragChange,
   onDragEnd,
@@ -752,17 +972,19 @@ function MixerStripRow({
   muted: boolean;
   disabled: boolean;
   accent?: string;
+  maxPct?: number;
   onDragStart: (key: string) => void;
   onDragChange: (key: string, pct: number) => void;
   onDragEnd: (key: string, pct: number) => void;
   onMuteToggle: () => void;
 }) {
-  const pct = Math.round(Math.max(0, Math.min(1, volume)) * 100);
+  const pct = Math.round(Math.max(0, Math.min(maxPct, volume * 100)));
+  const fillPct = maxPct > 0 ? Math.min(100, Math.max(0, (pct / maxPct) * 100)) : 0;
   const currentPctRef = useRef<number>(pct);
   currentPctRef.current = pct;
   const activeRef = useRef<boolean>(false);
 
-  const fillColor = muted ? "#ff453a" : (accent ?? "#3b82f6");
+  const fillColor = muted ? "var(--red, #ff453a)" : (accent ?? "var(--accent, #3b82f6)");
 
   const handleRelease = (fallbackVal?: number) => {
     if (!activeRef.current) return;
@@ -776,7 +998,7 @@ function MixerStripRow({
       className={studio ? "pd-range" : "mixer-slider"}
       aria-valuetext={`${pct}%`}
       min={0}
-      max={100}
+      max={maxPct}
       step={1}
       value={pct}
       disabled={disabled}
@@ -813,7 +1035,7 @@ function MixerStripRow({
       <div
         className="pd-fader"
         data-muted={muted}
-        style={{ "--pct": `${pct}%` } as CSSProperties}
+        style={{ "--pct": `${fillPct}%` } as CSSProperties}
       >
         <button
           className="pd-icon"
@@ -867,7 +1089,7 @@ function MixerStripRow({
       </div>
       <div
         className="mixer-slider-wrap"
-        style={{ "--pct": `${pct}%`, "--fill": fillColor } as CSSProperties}
+        style={{ "--pct": `${fillPct}%`, "--fill": fillColor } as CSSProperties}
       >
         <div className="mixer-slider-track" aria-hidden="true">
           <div className="mixer-slider-fill" />

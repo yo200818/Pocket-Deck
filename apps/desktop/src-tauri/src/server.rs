@@ -18,6 +18,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
 use uuid::Uuid;
 
+use crate::approval_relay::ApprovalRelayManager;
 use crate::actions::{
     build_rejected_action_result, validate_and_execute_action_async, ActionDeduplicator,
     ActionFingerprint, BeginOutcome, DeviceSession,
@@ -27,29 +28,37 @@ use crate::config::{
     action_contains_mic_mute, validate_audio_path, ActionConfig, ActionType, ButtonItem,
     ConfigPatchPayload, ConfigStore, DeckConfig, SystemControlKind,
 };
+use crate::discord_mixer::DiscordMixerManager;
 use crate::discovery::{run_discovery_loop, HostIdentity};
 use crate::mdns::MdnsAdvertiser;
+use crate::mic_level::{read_default_mic_raw_peak, MicLevelSmoother};
 use crate::obs::ObsClient;
 use crate::pairing::{
     render_qr_svg, PairedDeviceInfo, PairedDeviceStore, PairingPinManager, PinVerifyOutcome,
+    SECURITY_VERSION_V140,
 };
 use crate::profile_generator::{
     insert_generated_page, should_auto_create_for_exe, StudioSettingsStore,
 };
 use crate::protocol::{
-    ActionRequestPayload, ActionStatus, ActiveAppThemePayload, AudioMixerStatePayload,
-    ButtonStateEntry, ButtonStatePayload, ButtonVisualState, MediaControlPayload, MessageType,
-    ObsLiveState, PairRequestPayload, PairResultPayload, ProtocolEnvelope,
-    RequestAudioMixerPayload, SetAppMutePayload, SetAppVolumePayload, SetDefaultAudioDevicePayload,
-    SetMasterVolumePayload, SyncCheckRequestPayload, SystemTelemetryPayload, PROTOCOL_VERSION,
+    ActionRequestPayload, ActionStatus, ActiveAppThemePayload, ApprovalRequestPayload,
+    ApprovalResolvedPayload, ApprovalResponsePayload, AudioMixerStatePayload, ButtonStateEntry,
+    ButtonStatePayload, ButtonVisualState, DiscordMixerStatePayload, MediaControlPayload,
+    MessageType, MicLevelPayload, ObsLiveState, PairRequestPayload, PairResultPayload,
+    ProtocolEnvelope, RequestAudioMixerPayload, RequestDiscordMixerPayload, SetAppMutePayload,
+    SetAppVolumePayload, SetDefaultAudioDevicePayload, SetDiscordUserMutePayload,
+    SetDiscordUserVolumePayload, SetMasterVolumePayload, Spake2ChallengePayload,
+    Spake2FinishPayload, Spake2InitPayload, SyncCheckRequestPayload, SystemTelemetryPayload,
+    PROTOCOL_VERSION,
 };
 use crate::soundboard::{normalize_audio_key, SoundboardManager};
 use crate::telemetry::TelemetryCollector;
 use crate::theme_extractor::AppThemeCache;
+use crate::tls::{format_short_fingerprint, HostTlsIdentityManager};
 
 pub const SERVER_PORT: u16 = 9420;
 pub const BIND_ADDRESS: &str = "0.0.0.0:9420";
-pub const MOBILE_PAIRING_TIP: &str = "Scan with Camera -> Add to Home Screen";
+pub const MOBILE_PAIRING_TIP: &str = "Scan with PocketDeck or Camera · TLS 1.3 encrypted";
 const PATCH_HISTORY_LIMIT: usize = 64;
 const BROADCAST_CAPACITY: usize = 128;
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
@@ -125,14 +134,23 @@ pub struct ServerStatusSnapshot {
     pub active_clients: usize,
     pub protocol_version: u32,
     pub revision: u64,
+    pub tls_active: bool,
+    pub host_public_key_sha256: String,
+    pub fingerprint_short: String,
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PairingInfoSnapshot {
     pub pin: String,
+    pub qr_token: String,
     pub pairing_url: String,
+    pub pairing_uri: String,
     pub qr_svg: String,
+    pub expires_at_epoch_ms: u64,
+    pub remaining_secs: u64,
+    pub host_public_key_sha256: String,
+    pub fingerprint_short: String,
     pub tip: String,
 }
 
@@ -141,6 +159,9 @@ pub struct ServerRuntime {
     error: RwLock<Option<String>>,
     lan_ip: RwLock<String>,
     host_identity: HostIdentity,
+    tls_manager: Arc<HostTlsIdentityManager>,
+    discord_mixer: Arc<DiscordMixerManager>,
+    approval_relay: Arc<ApprovalRelayManager>,
     active_clients: AtomicUsize,
     unpaired_clients: AtomicUsize,
     config_store: Arc<ConfigStore>,
@@ -152,6 +173,7 @@ pub struct ServerRuntime {
     toggle_indices: RwLock<HashMap<String, usize>>,
     current_theme: RwLock<Option<ActiveAppThemePayload>>,
     latest_telemetry: RwLock<Option<SystemTelemetryPayload>>,
+    latest_mic_level: RwLock<Option<MicLevelPayload>>,
     latest_mixer: RwLock<Option<AudioMixerStatePayload>>,
     mixer_subscribers: AtomicUsize,
     mixer_notify: Arc<Notify>,
@@ -184,6 +206,7 @@ impl Drop for StopSignalGuard<'_> {
 }
 
 impl ServerRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config_store: Arc<ConfigStore>,
         device_store: Arc<PairedDeviceStore>,
@@ -191,6 +214,9 @@ impl ServerRuntime {
         theme_cache: Arc<AppThemeCache>,
         settings_store: Arc<StudioSettingsStore>,
         host_identity: HostIdentity,
+        tls_manager: Arc<HostTlsIdentityManager>,
+        discord_mixer: Arc<DiscordMixerManager>,
+        approval_relay: Arc<ApprovalRelayManager>,
     ) -> Result<Arc<Self>, String> {
         let (shutdown_tx, _) = watch::channel(false);
         let (server_stopped_tx, _) = watch::channel(true);
@@ -204,6 +230,9 @@ impl ServerRuntime {
             error: RwLock::new(None),
             lan_ip: RwLock::new(detect_lan_ipv4()),
             host_identity,
+            tls_manager,
+            discord_mixer,
+            approval_relay,
             active_clients: AtomicUsize::new(0),
             unpaired_clients: AtomicUsize::new(0),
             config_store,
@@ -215,6 +244,7 @@ impl ServerRuntime {
             toggle_indices: RwLock::new(HashMap::new()),
             current_theme: RwLock::new(None),
             latest_telemetry: RwLock::new(None),
+            latest_mic_level: RwLock::new(None),
             latest_mixer: RwLock::new(None),
             mixer_subscribers: AtomicUsize::new(0),
             mixer_notify: Arc::new(Notify::new()),
@@ -237,6 +267,47 @@ impl ServerRuntime {
             mdns_advertiser: Mutex::new(None),
             app_handle: RwLock::new(None),
         }))
+    }
+
+    pub fn tls_manager(&self) -> &Arc<HostTlsIdentityManager> {
+        &self.tls_manager
+    }
+
+    pub fn discord_mixer(&self) -> &Arc<DiscordMixerManager> {
+        &self.discord_mixer
+    }
+
+    pub fn approval_relay(&self) -> &Arc<ApprovalRelayManager> {
+        &self.approval_relay
+    }
+
+    pub async fn broadcast_approval_request(&self, payload: &ApprovalRequestPayload) {
+        let rev = self.config_store.revision().await;
+        let _ = self
+            .broadcast_tx
+            .send(ProtocolEnvelope::approval_request(rev, payload));
+        if let Some(app_handle) = self.app_handle.read().await.as_ref() {
+            let _ = app_handle.emit("approval-request-created", payload);
+        }
+    }
+
+    pub async fn broadcast_approval_resolved(&self, payload: &ApprovalResolvedPayload) {
+        let rev = self.config_store.revision().await;
+        let _ = self
+            .broadcast_tx
+            .send(ProtocolEnvelope::approval_resolved(rev, payload));
+        if let Some(app_handle) = self.app_handle.read().await.as_ref() {
+            let _ = app_handle.emit("approval-request-resolved", payload);
+        }
+    }
+
+    pub async fn broadcast_discord_mixer_now(&self) -> DiscordMixerStatePayload {
+        let payload = self.discord_mixer.snapshot().await;
+        let rev = self.config_store.revision().await;
+        let _ = self
+            .broadcast_tx
+            .send(ProtocolEnvelope::discord_mixer_state(rev, &payload));
+        payload
     }
 
     pub fn config_store(&self) -> &Arc<ConfigStore> {
@@ -342,13 +413,27 @@ impl ServerRuntime {
 
     pub async fn pairing_info(&self) -> Result<PairingInfoSnapshot, String> {
         let lan_ip = self.lan_ip.read().await.clone();
-        let pin = self.pin_manager.lock().await.current_pin().to_string();
-        let pairing_url = format!("http://{lan_ip}:{SERVER_PORT}/deck?pin={pin}");
-        let qr_svg = render_qr_svg(&pairing_url)?;
+        let fp = self.tls_manager.public_key_sha256().await;
+        let fingerprint_short = format_short_fingerprint(&fp);
+        let (pin, qr_token, expires_at_epoch_ms, remaining_secs) =
+            self.pin_manager.lock().await.current_credentials();
+        let pairing_url = format!("https://{lan_ip}:{SERVER_PORT}/deck?fp={fp}&qr={qr_token}");
+        let encoded_name = percent_encode_component(&self.host_identity.pc_name);
+        let pairing_uri = format!(
+            "pocketdeck://pair?v=2&pc_id={}&pc_name={encoded_name}&fp={fp}&host={lan_ip}:{SERVER_PORT}&token={qr_token}",
+            self.host_identity.pc_id
+        );
+        let qr_svg = render_qr_svg(&pairing_uri)?;
         Ok(PairingInfoSnapshot {
             pin,
+            qr_token,
             pairing_url,
+            pairing_uri,
             qr_svg,
+            expires_at_epoch_ms,
+            remaining_secs,
+            host_public_key_sha256: fp,
+            fingerprint_short,
             tip: MOBILE_PAIRING_TIP.to_string(),
         })
     }
@@ -381,14 +466,18 @@ impl ServerRuntime {
         let error = self.error.read().await.clone();
         let lan_ip = self.lan_ip.read().await.clone();
         let revision = self.config_store.revision().await;
+        let fp = self.tls_manager.public_key_sha256().await;
         ServerStatusSnapshot {
             status,
             bind_address: BIND_ADDRESS.to_string(),
-            lan_url: format!("http://{lan_ip}:{SERVER_PORT}/deck"),
+            lan_url: format!("https://{lan_ip}:{SERVER_PORT}/deck"),
             lan_ip,
             active_clients: self.active_clients.load(Ordering::Acquire),
             protocol_version: PROTOCOL_VERSION,
             revision,
+            tls_active: true,
+            fingerprint_short: format_short_fingerprint(&fp),
+            host_public_key_sha256: fp,
             error,
         }
     }
@@ -498,7 +587,7 @@ impl ServerRuntime {
         *self.app_handle.write().await = Some(app_handle);
 
         let lan_ip = detect_lan_ipv4();
-        *self.lan_ip.write().await = lan_ip;
+        *self.lan_ip.write().await = lan_ip.clone();
 
         // Spawn OBS WebSocket v5 background client & state change broadcaster.
         let obs = Arc::clone(&self.obs_client);
@@ -552,11 +641,20 @@ impl ServerRuntime {
             rt_telemetry.run_telemetry_loop().await;
         });
 
+        // Spawn lightweight reactive microphone peak level loop (zero audio recording; ~0% idle CPU).
+        let rt_mic = Arc::clone(self);
+        tokio::spawn(async move {
+            rt_mic.run_mic_level_loop().await;
+        });
+
         // Spawn on-demand audio mixer + SMTC task (polls every 1s only while a mixer view is open).
         let rt_mixer = Arc::clone(self);
         tokio::spawn(async move {
             rt_mixer.run_audio_mixer_loop().await;
         });
+
+        // Ensure TLS certificate SANs include current LAN IP (preserves SPKI keypair & fingerprint).
+        let _ = self.tls_manager.ensure_fresh_for_ip(&lan_ip).await;
 
         let listener = match TcpListener::bind(BIND_ADDRESS).await {
             Ok(listener) => listener,
@@ -588,12 +686,20 @@ impl ServerRuntime {
 
             let disc_identity = self.host_identity.clone();
             let disc_lan_ip = self.lan_ip.read().await.clone();
+            let disc_fp = self.tls_manager.public_key_sha256().await;
             let disc_shutdown = self.shutdown_tx.subscribe();
             let disc_rt = Arc::clone(self);
             disc_rt.discovery_active.store(true, Ordering::Release);
             let _ = disc_rt.discovery_stopped_tx.send(false);
             tokio::spawn(async move {
-                run_discovery_loop(disc_identity, SERVER_PORT, disc_lan_ip, disc_shutdown).await;
+                run_discovery_loop(
+                    disc_identity,
+                    SERVER_PORT,
+                    disc_lan_ip,
+                    Some(disc_fp),
+                    disc_shutdown,
+                )
+                .await;
                 disc_rt.discovery_active.store(false, Ordering::Release);
                 let _ = disc_rt.discovery_stopped_tx.send(true);
             });
@@ -604,20 +710,17 @@ impl ServerRuntime {
         self.emit_status().await;
         self.emit_pairing_info().await;
 
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let shutdown_rx = self.shutdown_tx.subscribe();
         let router = build_router(Arc::clone(self));
 
-        let serve_result = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.wait_for(|shutting_down| *shutting_down).await;
-            })
-            .await;
+        let serve_result =
+            serve_tls_listener(Arc::clone(self), listener, router, shutdown_rx).await;
 
         self.stop_mdns().await;
 
         if let Err(err) = serve_result {
             *self.status.write().await = ServerLifecycleStatus::Error;
-            *self.error.write().await = Some(format!("Axum server terminated with error: {err}"));
+            *self.error.write().await = Some(format!("TLS server terminated with error: {err}"));
         } else {
             *self.status.write().await = ServerLifecycleStatus::Stopped;
         }
@@ -936,6 +1039,49 @@ impl ServerRuntime {
         }
     }
 
+    async fn run_mic_level_loop(&self) {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let mut smoother = MicLevelSmoother::default();
+        let mut last_sent_level: f32 = -1.0;
+        let mut last_muted: Option<bool> = None;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if self.active_clients.load(Ordering::Acquire) == 0 {
+                last_sent_level = -1.0;
+                last_muted = None;
+                tokio::select! {
+                    _ = shutdown_rx.wait_for(|v| *v) => break,
+                    _ = self.client_connected_notify.notified() => continue,
+                }
+            }
+
+            let sample = tokio::task::spawn_blocking(read_default_mic_raw_peak)
+                .await
+                .unwrap_or((0.0, false, None));
+            let payload = smoother.update(sample.0, sample.1, sample.2);
+            let changed = last_muted != Some(payload.muted)
+                || (payload.level - last_sent_level).abs() >= 0.015
+                || (payload.level == 0.0 && last_sent_level > 0.0);
+            if changed {
+                last_sent_level = payload.level;
+                last_muted = Some(payload.muted);
+                *self.latest_mic_level.write().await = Some(payload.clone());
+                let rev = self.config_store.revision().await;
+                let _ = self
+                    .broadcast_tx
+                    .send(ProtocolEnvelope::mic_level(rev, &payload));
+            }
+
+            tokio::select! {
+                _ = shutdown_rx.wait_for(|v| *v) => break,
+                _ = tokio::time::sleep(Duration::from_millis(85)) => {}
+            }
+        }
+    }
+
     async fn run_audio_mixer_loop(&self) {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
@@ -995,6 +1141,75 @@ impl Drop for ClientGuard {
     }
 }
 
+async fn serve_tls_listener(
+    runtime: Arc<ServerRuntime>,
+    listener: TcpListener,
+    router: Router,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    use hyper_util::rt::TokioIo;
+    use hyper_util::service::TowerToHyperService;
+    use tokio_rustls::TlsAcceptor;
+
+    let mut active_config = runtime.tls_manager.server_config().await;
+    let mut acceptor = TlsAcceptor::from(Arc::clone(&active_config));
+    let mut config_refresh_interval = tokio::time::interval(Duration::from_secs(60));
+    config_refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = async { let _ = shutdown_rx.wait_for(|shutting_down| *shutting_down).await; } => {
+                break;
+            }
+            _ = config_refresh_interval.tick() => {
+                let latest = runtime.tls_manager.server_config().await;
+                if !Arc::ptr_eq(&latest, &active_config) {
+                    active_config = latest;
+                    acceptor = TlsAcceptor::from(Arc::clone(&active_config));
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((tcp_stream, _remote_addr)) = accepted else {
+                    continue;
+                };
+                let _ = tcp_stream.set_nodelay(true);
+                let conn_acceptor = acceptor.clone();
+                let conn_router = router.clone();
+                tokio::spawn(async move {
+                    let tls_res = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        conn_acceptor.accept(tcp_stream),
+                    )
+                    .await;
+                    let Ok(Ok(tls_stream)) = tls_res else {
+                        // Never downgrade to plaintext HTTP/WS or TLS < 1.3.
+                        return;
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    let service = TowerToHyperService::new(conn_router);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn build_router(runtime: Arc<ServerRuntime>) -> Router {
     Router::new()
         .route("/", get(|| async { Redirect::temporary("/deck/") }))
@@ -1003,8 +1218,36 @@ fn build_router(runtime: Arc<ServerRuntime>) -> Router {
         .route("/deck/{*path}", get(serve_deck_asset))
         .route("/ws", get(ws_handler))
         .route("/api/health", get(health_handler))
+        .route("/api/trust-info", get(trust_info_handler))
+        .route("/api/host-cert.pem", get(host_cert_pem_handler))
         .layer(middleware::from_fn(permissive_cors_layer))
         .with_state(runtime)
+}
+
+async fn trust_info_handler(State(runtime): State<Arc<ServerRuntime>>) -> impl IntoResponse {
+    let meta = runtime.tls_manager.metadata().await;
+    Json(serde_json::json!({
+        "tlsVersion": "1.3",
+        "pcId": meta.pc_id,
+        "publicKeySha256": meta.public_key_sha256,
+        "fingerprintShort": meta.fingerprint_short,
+        "certSha256": meta.cert_sha256,
+        "guidance": "Install this PC's local PocketDeck certificate only on devices you own to remove browser HTTPS warnings on your LAN. Native Android clients pin the public key automatically."
+    }))
+}
+
+async fn host_cert_pem_handler(State(runtime): State<Arc<ServerRuntime>>) -> Response {
+    let pem = runtime.tls_manager.cert_pem().await;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-pem-file")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"pocketdeck-host.pem\"",
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from(pem))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn permissive_cors_layer(req: Request, next: Next) -> Response {
@@ -1444,7 +1687,12 @@ async fn handle_socket(mut socket: WebSocket, runtime: Arc<ServerRuntime>) {
                             }
                         };
 
-                        if envelope.message_type == MessageType::PairRequest {
+                        if matches!(
+                            envelope.message_type,
+                            MessageType::PairRequest
+                                | MessageType::Spake2Init
+                                | MessageType::Spake2Finish
+                        ) {
                             let now = std::time::Instant::now();
                             while let Some(front) = pair_attempts.front() {
                                 if now.duration_since(*front) > PAIR_ATTEMPT_WINDOW {
@@ -1630,19 +1878,32 @@ async fn handle_client_envelope(
     envelope: ProtocolEnvelope,
 ) -> Vec<ProtocolEnvelope> {
     if !session.authorized {
-        if envelope.message_type != MessageType::PairRequest {
-            let rev = runtime.config_store.revision().await;
-            return vec![ProtocolEnvelope::error(
-                rev,
-                Some(envelope.message_id),
-                "pairing_required",
-                "Unpaired WebSocket clients can only send PAIR_REQUEST",
-            )];
-        }
-        return handle_pair_request(runtime, session, &envelope.message_id, envelope.payload).await;
+        return match envelope.message_type {
+            MessageType::PairRequest => {
+                handle_pair_request(runtime, session, &envelope.message_id, envelope.payload).await
+            }
+            MessageType::Spake2Init => {
+                handle_spake2_init(runtime, &envelope.message_id, envelope.payload).await
+            }
+            MessageType::Spake2Finish => {
+                handle_spake2_finish(runtime, session, &envelope.message_id, envelope.payload).await
+            }
+            _ => {
+                let rev = runtime.config_store.revision().await;
+                vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "pairing_required",
+                    "Unpaired WebSocket clients can only send pairing handshake messages",
+                )]
+            }
+        };
     }
 
-    if envelope.message_type != MessageType::PairRequest {
+    if !matches!(
+        envelope.message_type,
+        MessageType::PairRequest | MessageType::Spake2Init | MessageType::Spake2Finish
+    ) {
         let still_active = match session.token_hash.as_deref() {
             Some(hash) => {
                 runtime
@@ -1667,6 +1928,12 @@ async fn handle_client_envelope(
     match envelope.message_type {
         MessageType::PairRequest => {
             handle_pair_request(runtime, session, &envelope.message_id, envelope.payload).await
+        }
+        MessageType::Spake2Init => {
+            handle_spake2_init(runtime, &envelope.message_id, envelope.payload).await
+        }
+        MessageType::Spake2Finish => {
+            handle_spake2_finish(runtime, session, &envelope.message_id, envelope.payload).await
         }
         MessageType::SyncCheck => {
             let Ok(req) = serde_json::from_value::<SyncCheckRequestPayload>(envelope.payload)
@@ -1703,6 +1970,15 @@ async fn handle_client_envelope(
                 responses.push(ProtocolEnvelope::system_telemetry(
                     config.revision,
                     &telemetry,
+                ));
+            }
+            if let Some(mic_lvl) = runtime.latest_mic_level.read().await.clone() {
+                responses.push(ProtocolEnvelope::mic_level(config.revision, &mic_lvl));
+            }
+            for pending in runtime.approval_relay.list_pending().await {
+                responses.push(ProtocolEnvelope::approval_request(
+                    config.revision,
+                    &pending,
                 ));
             }
             responses
@@ -1946,6 +2222,119 @@ async fn handle_client_envelope(
             let rev = runtime.config_store.revision().await;
             vec![ProtocolEnvelope::audio_mixer_state(rev, &snapshot)]
         }
+        MessageType::RequestDiscordMixer => {
+            let Ok(req) = serde_json::from_value::<RequestDiscordMixerPayload>(envelope.payload)
+            else {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid REQUEST_DISCORD_MIXER payload",
+                )];
+            };
+            if req.open {
+                let snap = runtime.broadcast_discord_mixer_now().await;
+                let rev = runtime.config_store.revision().await;
+                vec![ProtocolEnvelope::discord_mixer_state(rev, &snap)]
+            } else {
+                Vec::new()
+            }
+        }
+        MessageType::SetDiscordUserVolume => {
+            let Ok(req) = serde_json::from_value::<SetDiscordUserVolumePayload>(envelope.payload)
+            else {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid SET_DISCORD_USER_VOLUME payload",
+                )];
+            };
+            match runtime
+                .discord_mixer
+                .set_user_volume(&req.provider, &req.user_id, req.volume_percent)
+                .await
+            {
+                Ok(snap) => {
+                    let rev = runtime.config_store.revision().await;
+                    vec![ProtocolEnvelope::discord_mixer_state(rev, &snap)]
+                }
+                Err(err) => {
+                    let rev = runtime.config_store.revision().await;
+                    vec![ProtocolEnvelope::error(
+                        rev,
+                        Some(envelope.message_id),
+                        "discord_mixer_error",
+                        err,
+                    )]
+                }
+            }
+        }
+        MessageType::SetDiscordUserMute => {
+            let Ok(req) = serde_json::from_value::<SetDiscordUserMutePayload>(envelope.payload)
+            else {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid SET_DISCORD_USER_MUTE payload",
+                )];
+            };
+            match runtime
+                .discord_mixer
+                .set_user_mute(&req.provider, &req.user_id, req.muted, req.deafened)
+                .await
+            {
+                Ok(snap) => {
+                    let rev = runtime.config_store.revision().await;
+                    vec![ProtocolEnvelope::discord_mixer_state(rev, &snap)]
+                }
+                Err(err) => {
+                    let rev = runtime.config_store.revision().await;
+                    vec![ProtocolEnvelope::error(
+                        rev,
+                        Some(envelope.message_id),
+                        "discord_mixer_error",
+                        err,
+                    )]
+                }
+            }
+        }
+        MessageType::ApprovalResponse => {
+            let Ok(req) = serde_json::from_value::<ApprovalResponsePayload>(envelope.payload)
+            else {
+                let rev = runtime.config_store.revision().await;
+                return vec![ProtocolEnvelope::error(
+                    rev,
+                    Some(envelope.message_id),
+                    "invalid_payload",
+                    "Invalid APPROVAL_RESPONSE payload",
+                )];
+            };
+            match runtime
+                .approval_relay
+                .resolve_from_client(&req.request_id, req.decision)
+                .await
+            {
+                Ok(resolved) => {
+                    runtime.broadcast_approval_resolved(&resolved).await;
+                    let rev = runtime.config_store.revision().await;
+                    vec![ProtocolEnvelope::approval_resolved(rev, &resolved)]
+                }
+                Err(err) => {
+                    let rev = runtime.config_store.revision().await;
+                    vec![ProtocolEnvelope::error(
+                        rev,
+                        Some(envelope.message_id),
+                        "approval_rejected",
+                        err,
+                    )]
+                }
+            }
+        }
         MessageType::Ping => {
             let rev = runtime.config_store.revision().await;
             let pong = ProtocolEnvelope::new(
@@ -1966,6 +2355,167 @@ async fn handle_client_envelope(
                 format!("Unexpected client message type: {other:?}"),
             )]
         }
+    }
+}
+
+async fn handle_spake2_init(
+    runtime: &Arc<ServerRuntime>,
+    message_id: &str,
+    payload: serde_json::Value,
+) -> Vec<ProtocolEnvelope> {
+    let rev = runtime.config_store.revision().await;
+    let Ok(req) = serde_json::from_value::<Spake2InitPayload>(payload) else {
+        return vec![ProtocolEnvelope::error(
+            rev,
+            Some(message_id.to_string()),
+            "invalid_payload",
+            "Invalid SPAKE2_INIT payload",
+        )];
+    };
+    let fp = runtime.tls_manager.public_key_sha256().await;
+    let result = runtime
+        .pin_manager
+        .lock()
+        .await
+        .start_spake2(&req.msg_a_b64, req.device_name, &fp);
+    match result {
+        Ok(challenge) => vec![ProtocolEnvelope::spake2_challenge(
+            rev,
+            Some(message_id.to_string()),
+            &Spake2ChallengePayload {
+                session_id: challenge.session_id,
+                msg_b_b64: challenge.msg_b_b64,
+                host_mac_b64: challenge.host_mac_b64,
+                pc_id: runtime.host_identity.pc_id.clone(),
+                pc_name: runtime.host_identity.pc_name.clone(),
+                host_public_key_sha256: fp,
+            },
+        )],
+        Err(PinVerifyOutcome::RateLimited { retry_after_secs }) => vec![ProtocolEnvelope::error(
+            rev,
+            Some(message_id.to_string()),
+            "rate_limited",
+            format!("Too many failed PIN attempts. Try again in {retry_after_secs}s."),
+        )],
+        Err(PinVerifyOutcome::Invalid | PinVerifyOutcome::Matched) => vec![ProtocolEnvelope::error(
+            rev,
+            Some(message_id.to_string()),
+            "invalid_pin",
+            "Invalid SPAKE2 pairing initiation",
+        )],
+    }
+}
+
+async fn handle_spake2_finish(
+    runtime: &Arc<ServerRuntime>,
+    session: &mut DeviceSession,
+    message_id: &str,
+    payload: serde_json::Value,
+) -> Vec<ProtocolEnvelope> {
+    let rev = runtime.config_store.revision().await;
+    let reply = |result: PairResultPayload| {
+        vec![ProtocolEnvelope::pair_result(
+            rev,
+            Some(message_id.to_string()),
+            &result,
+        )]
+    };
+
+    let Ok(req) = serde_json::from_value::<Spake2FinishPayload>(payload) else {
+        return reply(PairResultPayload {
+            paired: false,
+            device_id: None,
+            device_token: None,
+            device_name: None,
+            pc_id: None,
+            pc_name: None,
+            host_public_key_sha256: None,
+            security_version: None,
+            code: Some("invalid_payload".to_string()),
+            message: "Invalid SPAKE2_FINISH payload".to_string(),
+        });
+    };
+
+    let outcome = {
+        let mut mgr = runtime.pin_manager.lock().await;
+        match mgr.finish_spake2(&req.session_id, &req.client_mac_b64) {
+            Ok(name_opt) => {
+                // Single-use PIN: rotate immediately after successful SPAKE2 pairing!
+                let _ = mgr.consume_and_rotate();
+                Ok(name_opt)
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    match outcome {
+        Ok(session_name) => {
+            let fp = runtime.tls_manager.public_key_sha256().await;
+            let final_name = req.device_name.or(session_name);
+            match runtime
+                .device_store
+                .register_device_with_identity(final_name.as_deref(), Some(fp.clone()))
+                .await
+            {
+                Ok((info, raw_token)) => {
+                    *session = DeviceSession::paired(
+                        info.device_id.clone(),
+                        info.device_name.clone(),
+                        &raw_token,
+                    );
+                    runtime.emit_paired_devices().await;
+                    runtime.emit_pairing_info().await;
+                    reply(PairResultPayload {
+                        paired: true,
+                        device_id: Some(info.device_id),
+                        device_token: Some(raw_token),
+                        device_name: Some(info.device_name),
+                        pc_id: Some(runtime.host_identity.pc_id.clone()),
+                        pc_name: Some(runtime.host_identity.pc_name.clone()),
+                        host_public_key_sha256: Some(fp),
+                        security_version: Some(SECURITY_VERSION_V140),
+                        code: None,
+                        message: "Device paired with SPAKE2 over TLS 1.3".to_string(),
+                    })
+                }
+                Err(err) => reply(PairResultPayload {
+                    paired: false,
+                    device_id: None,
+                    device_token: None,
+                    device_name: None,
+                    pc_id: None,
+                    pc_name: None,
+                    host_public_key_sha256: None,
+                    security_version: None,
+                    code: Some("pairing_store_error".to_string()),
+                    message: err,
+                }),
+            }
+        }
+        Err(PinVerifyOutcome::Invalid | PinVerifyOutcome::Matched) => reply(PairResultPayload {
+            paired: false,
+            device_id: None,
+            device_token: None,
+            device_name: None,
+            pc_id: None,
+            pc_name: None,
+            host_public_key_sha256: None,
+            security_version: None,
+            code: Some("invalid_pin".to_string()),
+            message: "Incorrect 6-digit pairing PIN or expired session".to_string(),
+        }),
+        Err(PinVerifyOutcome::RateLimited { retry_after_secs }) => reply(PairResultPayload {
+            paired: false,
+            device_id: None,
+            device_token: None,
+            device_name: None,
+            pc_id: None,
+            pc_name: None,
+            host_public_key_sha256: None,
+            security_version: None,
+            code: Some("rate_limited".to_string()),
+            message: format!("Too many failed PIN attempts. Try again in {retry_after_secs}s."),
+        }),
     }
 }
 
@@ -1992,18 +2542,34 @@ async fn handle_pair_request(
             device_name: None,
             pc_id: None,
             pc_name: None,
+            host_public_key_sha256: None,
+            security_version: None,
             code: Some("invalid_payload".to_string()),
             message: "Invalid PAIR_REQUEST payload".to_string(),
         });
     };
 
-    if let Some(pin) = req.pin.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        let outcome = runtime.pin_manager.lock().await.verify_pin(pin);
+    // Single-use QR credential flow (TLS 1.3 peer key already pinned by client).
+    if let Some(qr_token) = req
+        .qr_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let outcome = {
+            let mut mgr = runtime.pin_manager.lock().await;
+            let res = mgr.verify_qr_token(qr_token);
+            if res == PinVerifyOutcome::Matched {
+                let _ = mgr.consume_and_rotate();
+            }
+            res
+        };
         return match outcome {
             PinVerifyOutcome::Matched => {
+                let fp = runtime.tls_manager.public_key_sha256().await;
                 match runtime
                     .device_store
-                    .register_device(req.device_name.as_deref())
+                    .register_device_with_identity(req.device_name.as_deref(), Some(fp.clone()))
                     .await
                 {
                     Ok((info, raw_token)) => {
@@ -2013,6 +2579,7 @@ async fn handle_pair_request(
                             &raw_token,
                         );
                         runtime.emit_paired_devices().await;
+                        runtime.emit_pairing_info().await;
                         reply(PairResultPayload {
                             paired: true,
                             device_id: Some(info.device_id),
@@ -2020,8 +2587,11 @@ async fn handle_pair_request(
                             device_name: Some(info.device_name),
                             pc_id: Some(runtime.host_identity.pc_id.clone()),
                             pc_name: Some(runtime.host_identity.pc_name.clone()),
+                            host_public_key_sha256: Some(fp),
+                            security_version: Some(SECURITY_VERSION_V140),
                             code: None,
-                            message: "Device paired successfully".to_string(),
+                            message: "Device paired via verified QR credential over TLS 1.3"
+                                .to_string(),
                         })
                     }
                     Err(err) => reply(PairResultPayload {
@@ -2031,6 +2601,8 @@ async fn handle_pair_request(
                         device_name: None,
                         pc_id: None,
                         pc_name: None,
+                        host_public_key_sha256: None,
+                        security_version: None,
                         code: Some("pairing_store_error".to_string()),
                         message: err,
                     }),
@@ -2043,8 +2615,11 @@ async fn handle_pair_request(
                 device_name: None,
                 pc_id: None,
                 pc_name: None,
-                code: Some("invalid_pin".to_string()),
-                message: "Invalid 6-digit pairing PIN".to_string(),
+                host_public_key_sha256: None,
+                security_version: None,
+                code: Some("invalid_qr".to_string()),
+                message: "QR pairing code is invalid or expired. Scan the new code in Studio."
+                    .to_string(),
             }),
             PinVerifyOutcome::RateLimited { retry_after_secs } => reply(PairResultPayload {
                 paired: false,
@@ -2053,6 +2628,89 @@ async fn handle_pair_request(
                 device_name: None,
                 pc_id: None,
                 pc_name: None,
+                host_public_key_sha256: None,
+                security_version: None,
+                code: Some("rate_limited".to_string()),
+                message: format!("Too many failed pairing attempts. Try again in {retry_after_secs}s."),
+            }),
+        };
+    }
+
+    if let Some(pin) = req.pin.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        // Note: plaintext PIN over TLS 1.3 is kept ONLY for unit/legacy compatibility when using
+        // browser PWA; wait — rotate PIN on success (single-use!).
+        let outcome = {
+            let mut mgr = runtime.pin_manager.lock().await;
+            let res = mgr.verify_pin(pin);
+            if res == PinVerifyOutcome::Matched {
+                let _ = mgr.consume_and_rotate();
+            }
+            res
+        };
+        return match outcome {
+            PinVerifyOutcome::Matched => {
+                let fp = runtime.tls_manager.public_key_sha256().await;
+                match runtime
+                    .device_store
+                    .register_device_with_identity(req.device_name.as_deref(), Some(fp.clone()))
+                    .await
+                {
+                    Ok((info, raw_token)) => {
+                        *session = DeviceSession::paired(
+                            info.device_id.clone(),
+                            info.device_name.clone(),
+                            &raw_token,
+                        );
+                        runtime.emit_paired_devices().await;
+                        runtime.emit_pairing_info().await;
+                        reply(PairResultPayload {
+                            paired: true,
+                            device_id: Some(info.device_id),
+                            device_token: Some(raw_token),
+                            device_name: Some(info.device_name),
+                            pc_id: Some(runtime.host_identity.pc_id.clone()),
+                            pc_name: Some(runtime.host_identity.pc_name.clone()),
+                            host_public_key_sha256: Some(fp),
+                            security_version: Some(SECURITY_VERSION_V140),
+                            code: None,
+                            message: "Device paired successfully over TLS 1.3".to_string(),
+                        })
+                    }
+                    Err(err) => reply(PairResultPayload {
+                        paired: false,
+                        device_id: None,
+                        device_token: None,
+                        device_name: None,
+                        pc_id: None,
+                        pc_name: None,
+                        host_public_key_sha256: None,
+                        security_version: None,
+                        code: Some("pairing_store_error".to_string()),
+                        message: err,
+                    }),
+                }
+            }
+            PinVerifyOutcome::Invalid => reply(PairResultPayload {
+                paired: false,
+                device_id: None,
+                device_token: None,
+                device_name: None,
+                pc_id: None,
+                pc_name: None,
+                host_public_key_sha256: None,
+                security_version: None,
+                code: Some("invalid_pin".to_string()),
+                message: "Invalid or expired 6-digit pairing PIN".to_string(),
+            }),
+            PinVerifyOutcome::RateLimited { retry_after_secs } => reply(PairResultPayload {
+                paired: false,
+                device_id: None,
+                device_token: None,
+                device_name: None,
+                pc_id: None,
+                pc_name: None,
+                host_public_key_sha256: None,
+                security_version: None,
                 code: Some("rate_limited".to_string()),
                 message: format!("Too many failed PIN attempts. Try again in {retry_after_secs}s."),
             }),
@@ -2077,11 +2735,29 @@ async fn handle_pair_request(
                             device_name: None,
                             pc_id: None,
                             pc_name: None,
+                            host_public_key_sha256: None,
+                            security_version: None,
                             code: Some("invalid_token".to_string()),
                             message: "Device token does not match device_id".to_string(),
                         });
                     }
                 }
+                if info.needs_repair {
+                    session.revoke();
+                    return reply(PairResultPayload {
+                        paired: false,
+                        device_id: Some(info.device_id),
+                        device_token: None,
+                        device_name: Some(info.device_name),
+                        pc_id: Some(runtime.host_identity.pc_id.clone()),
+                        pc_name: Some(runtime.host_identity.pc_name.clone()),
+                        host_public_key_sha256: Some(runtime.tls_manager.public_key_sha256().await),
+                        security_version: Some(SECURITY_VERSION_V140),
+                        code: Some("re_pair_required".to_string()),
+                        message: "PocketDeck v1.4.0 upgraded to TLS 1.3 encrypted pairing. Please re-pair this device with the new QR code or 6-digit PIN.".to_string(),
+                    });
+                }
+                let fp = runtime.tls_manager.public_key_sha256().await;
                 *session =
                     DeviceSession::paired(info.device_id.clone(), info.device_name.clone(), token);
                 runtime.emit_paired_devices().await;
@@ -2092,6 +2768,8 @@ async fn handle_pair_request(
                     device_name: Some(info.device_name),
                     pc_id: Some(runtime.host_identity.pc_id.clone()),
                     pc_name: Some(runtime.host_identity.pc_name.clone()),
+                    host_public_key_sha256: Some(fp),
+                    security_version: Some(SECURITY_VERSION_V140),
                     code: None,
                     message: "Authenticated paired device".to_string(),
                 })
@@ -2105,6 +2783,8 @@ async fn handle_pair_request(
                     device_name: None,
                     pc_id: None,
                     pc_name: None,
+                    host_public_key_sha256: None,
+                    security_version: None,
                     code: Some("invalid_token".to_string()),
                     message: "Device token is invalid or has been revoked".to_string(),
                 })
@@ -2116,6 +2796,8 @@ async fn handle_pair_request(
                 device_name: None,
                 pc_id: None,
                 pc_name: None,
+                host_public_key_sha256: None,
+                security_version: None,
                 code: Some("pairing_store_error".to_string()),
                 message: err,
             }),
@@ -2129,8 +2811,10 @@ async fn handle_pair_request(
         device_name: None,
         pc_id: None,
         pc_name: None,
+        host_public_key_sha256: None,
+        security_version: None,
         code: Some("invalid_payload".to_string()),
-        message: "PAIR_REQUEST requires either pin or device_token".to_string(),
+        message: "PAIR_REQUEST requires qr_token, pin, or device_token".to_string(),
     })
 }
 
@@ -2427,6 +3111,20 @@ pub fn compute_button_states(
                     playing: None,
                 })
             }
+            ActionType::ReactiveMic => {
+                let state = match mic_muted {
+                    Some(true) => ButtonVisualState::Muted,
+                    Some(false) => ButtonVisualState::Active,
+                    None => ButtonVisualState::Idle,
+                };
+                Some(ButtonStateEntry {
+                    button_id: btn.id.clone(),
+                    state,
+                    detail: None,
+                    toggle_index: None,
+                    playing: None,
+                })
+            }
             ActionType::SystemControl
                 if action.parameters.control == Some(SystemControlKind::MicMute) =>
             {
@@ -2561,6 +3259,16 @@ mod tests {
             pc_id: Uuid::new_v4().to_string(),
             pc_name: "Test-PC".to_string(),
         };
+        let tls_manager = HostTlsIdentityManager::load_or_init(
+            base.join(format!("{name}-tls-{id}.json")),
+            &host_identity.pc_id,
+            &host_identity.pc_name,
+            "127.0.0.1",
+        )
+        .expect("init tls");
+        let discord_mixer =
+            DiscordMixerManager::load_or_init(base.join(format!("{name}-discord-{id}.json")));
+        let approval_relay = ApprovalRelayManager::new();
         let runtime = ServerRuntime::new(
             store,
             device_store,
@@ -2568,6 +3276,9 @@ mod tests {
             theme_cache,
             settings_store,
             host_identity,
+            tls_manager,
+            discord_mixer,
+            approval_relay,
         )
         .expect("runtime");
         (runtime, config_path, devices_path, obs_path)
@@ -2621,15 +3332,19 @@ mod tests {
         let snapshot = runtime.snapshot().await;
         assert_eq!(snapshot.status, ServerLifecycleStatus::Starting);
         assert_eq!(snapshot.bind_address, "0.0.0.0:9420");
+        assert!(snapshot.lan_url.starts_with("https://"));
         assert!(snapshot.lan_url.ends_with(":9420/deck"));
+        assert!(snapshot.tls_active);
+        assert_eq!(snapshot.host_public_key_sha256.len(), 64);
         assert_eq!(snapshot.active_clients, 0);
         assert_eq!(snapshot.revision, 1);
 
         let info = runtime.pairing_info().await.expect("pairing info");
         assert_eq!(info.pin.len(), 6);
-        assert!(info
-            .pairing_url
-            .ends_with(&format!(":9420/deck?pin={}", info.pin)));
+        assert_eq!(info.qr_token.len(), 64);
+        assert!(info.pairing_url.starts_with("https://"));
+        assert!(info.pairing_url.contains(&format!(":9420/deck?fp={}&qr={}", info.host_public_key_sha256, info.qr_token)));
+        assert!(info.pairing_uri.starts_with("pocketdeck://pair?v=2&"));
         assert!(info.qr_svg.contains("<svg "));
 
         let _ = std::fs::remove_file(cfg_path);
@@ -2871,6 +3586,96 @@ mod tests {
         let _ = std::fs::remove_file(cfg_path);
         let _ = std::fs::remove_file(dev_path);
         let _ = std::fs::remove_file(obs_path);
+    }
+
+    #[derive(Debug)]
+    struct TestCertPinVerifier {
+        expected_cert_sha256: String,
+    }
+
+    impl rustls::client::danger::ServerCertVerifier for TestCertPinVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            let actual = crate::tls::sha256_hex(end_entity.as_ref());
+            if actual == self.expected_cert_sha256 {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("pinned cert mismatch".to_string()))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("TLS 1.2 disabled".to_string()))
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &provider.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            #[allow(deprecated)]
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    async fn connect_pinned_wss<R>(
+        addr: std::net::SocketAddr,
+        request: R,
+        expected_cert_sha256: &str,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+        axum::http::Response<Option<Vec<u8>>>,
+    )
+    where
+        R: tokio_tungstenite::tungstenite::client::IntoClientRequest + Unpin,
+    {
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("tcp connect");
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls 1.3 client")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TestCertPinVerifier {
+                expected_cert_sha256: expected_cert_sha256.to_string(),
+            }))
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("sni");
+        let tls_stream = connector
+            .connect(server_name, tcp)
+            .await
+            .expect("tls 1.3 handshake");
+        tokio_tungstenite::client_async(request, tls_stream)
+            .await
+            .expect("wss upgrade")
     }
 
     #[tokio::test]
@@ -3170,17 +3975,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        let pin = runtime.pairing_info().await.expect("pairing info").pin;
         for origin in ["http://tauri.localhost", "tauri://localhost"] {
-            let mut req = format!("ws://{bound_addr}/ws")
+            let pin = runtime.pairing_info().await.expect("pairing info").pin;
+            let mut req = format!("wss://{bound_addr}/ws")
                 .into_client_request()
-                .expect("ws request");
+                .expect("wss request");
             req.headers_mut()
                 .insert("Origin", origin.parse().expect("origin header"));
 
-            let (mut ws_stream, resp) = tokio_tungstenite::connect_async(req)
-                .await
-                .expect("ws connect from tauri origin");
+            let (mut ws_stream, resp) =
+                connect_pinned_wss(bound_addr, req, &runtime.tls_manager.cert_sha256().await).await;
             assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
 
             let pair_req = serde_json::json!({
@@ -3384,10 +4188,21 @@ mod tests {
         }
 
         let pin = runtime.pairing_info().await.expect("pairing info").pin;
-        let ws_url = format!("ws://{bound_addr}/ws");
-        let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
-            .await
-            .expect("connect");
+        let cert_sha = runtime.tls_manager.cert_sha256().await;
+        // Verify plaintext ws:// is strictly rejected (never downgrades).
+        let plain_ws_url = format!("ws://{bound_addr}/ws");
+        assert!(
+            tokio_tungstenite::connect_async(&plain_ws_url).await.is_err(),
+            "plaintext ws:// must be rejected on TLS 1.3 port"
+        );
+
+        let wss_url = format!("wss://{bound_addr}/ws");
+        let (mut ws_stream, _) = connect_pinned_wss(
+            bound_addr,
+            wss_url.as_str(),
+            &cert_sha,
+        )
+        .await;
 
         let pair_req = serde_json::json!({
             "protocol_version": PROTOCOL_VERSION,
@@ -3432,9 +4247,7 @@ mod tests {
         assert!(matches!(close_frame, None | Some(Ok(WsMessage::Close(_)))));
 
         // Attempting to reconnect using the revoked token must fail with invalid_token.
-        let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url)
-            .await
-            .expect("reconnect socket");
+        let (mut ws2, _) = connect_pinned_wss(bound_addr, wss_url.as_str(), &cert_sha).await;
         let reauth_req = serde_json::json!({
             "protocol_version": PROTOCOL_VERSION,
             "revision": 0,

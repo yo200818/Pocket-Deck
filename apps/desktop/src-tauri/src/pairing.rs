@@ -1,21 +1,35 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use qrcode::{Color, QrCode};
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::config::write_atomic_json_value;
 
 pub const PAIRED_DEVICES_FILE_NAME: &str = "paired-devices.json";
+pub const SECURITY_VERSION_V140: u32 = 2;
 const PAIRED_DEVICES_SCHEMA_VERSION: u32 = 1;
 const MAX_FAILED_PIN_ATTEMPTS: u32 = 5;
 const PIN_COOLDOWN: Duration = Duration::from_secs(30);
+pub const PIN_TTL: Duration = Duration::from_secs(60);
+const SPAKE2_SESSION_TTL: Duration = Duration::from_secs(30);
 const LAST_SEEN_PERSIST_INTERVAL_MS: u64 = 60_000;
+const SPAKE2_ID_CLIENT: &[u8] = b"pocketdeck-client-v1.4";
+const SPAKE2_ID_HOST: &[u8] = b"pocketdeck-host-v1.4";
+
+fn default_legacy_security_version() -> u32 {
+    1
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairedDeviceRecord {
@@ -24,6 +38,10 @@ pub struct PairedDeviceRecord {
     pub token_hash: String,
     pub paired_at_epoch_ms: u64,
     pub last_seen_epoch_ms: u64,
+    #[serde(default = "default_legacy_security_version")]
+    pub security_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -32,6 +50,8 @@ pub struct PairedDeviceInfo {
     pub device_name: String,
     pub paired_at_epoch_ms: u64,
     pub last_seen_epoch_ms: u64,
+    pub security_version: u32,
+    pub needs_repair: bool,
 }
 
 impl From<&PairedDeviceRecord> for PairedDeviceInfo {
@@ -41,6 +61,8 @@ impl From<&PairedDeviceRecord> for PairedDeviceInfo {
             device_name: record.device_name.clone(),
             paired_at_epoch_ms: record.paired_at_epoch_ms,
             last_seen_epoch_ms: record.last_seen_epoch_ms,
+            security_version: record.security_version,
+            needs_repair: record.security_version < SECURITY_VERSION_V140,
         }
     }
 }
@@ -58,45 +80,136 @@ pub enum PinVerifyOutcome {
     RateLimited { retry_after_secs: u64 },
 }
 
-/// Manages the ephemeral 6-digit pairing PIN with brute-force cooldown.
+struct PendingSpake2Session {
+    confirm_client_key: Vec<u8>,
+    device_name: Option<String>,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spake2Challenge {
+    pub session_id: String,
+    pub msg_b_b64: String,
+    pub host_mac_b64: String,
+}
+
+/// Manages the ephemeral 6-digit pairing PIN (60s expiry, single-use, auto-rotated),
+/// single-use QR credential, SPAKE2 handshakes, and 5-attempt / 30s brute-force cooldown.
 pub struct PairingPinManager {
     pin: String,
+    qr_token: String,
+    issued_at: Instant,
+    issued_at_epoch_ms: u64,
     failed_attempts: u32,
     locked_until: Option<Instant>,
+    spake_sessions: HashMap<String, PendingSpake2Session>,
 }
 
 impl PairingPinManager {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
             pin: generate_pairing_pin()?,
+            qr_token: generate_device_token()?,
+            issued_at: Instant::now(),
+            issued_at_epoch_ms: current_epoch_ms(),
             failed_attempts: 0,
             locked_until: None,
+            spake_sessions: HashMap::new(),
         })
     }
 
-    pub fn current_pin(&self) -> &str {
+    fn rotate_if_expired(&mut self) -> Result<(), String> {
+        if self.issued_at.elapsed() >= PIN_TTL {
+            self.pin = generate_pairing_pin()?;
+            self.qr_token = generate_device_token()?;
+            self.issued_at = Instant::now();
+            self.issued_at_epoch_ms = current_epoch_ms();
+            self.spake_sessions.clear();
+        }
+        let now = Instant::now();
+        self.spake_sessions.retain(|_, s| s.expires_at > now);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn current_pin(&mut self) -> &str {
+        let _ = self.rotate_if_expired();
         &self.pin
+    }
+
+    pub fn current_credentials(&mut self) -> (String, String, u64, u64) {
+        let _ = self.rotate_if_expired();
+        let elapsed = self.issued_at.elapsed();
+        let remaining_secs = PIN_TTL.saturating_sub(elapsed).as_secs();
+        let expires_at_epoch_ms = self
+            .issued_at_epoch_ms
+            .saturating_add(PIN_TTL.as_millis() as u64);
+        (
+            self.pin.clone(),
+            self.qr_token.clone(),
+            expires_at_epoch_ms,
+            remaining_secs,
+        )
     }
 
     pub fn regenerate(&mut self) -> Result<String, String> {
         self.pin = generate_pairing_pin()?;
+        self.qr_token = generate_device_token()?;
+        self.issued_at = Instant::now();
+        self.issued_at_epoch_ms = current_epoch_ms();
         self.failed_attempts = 0;
         self.locked_until = None;
+        self.spake_sessions.clear();
         Ok(self.pin.clone())
     }
 
-    pub fn verify_pin(&mut self, candidate: &str) -> PinVerifyOutcome {
+    /// Consumes the current PIN and QR token after a successful pairing (single-use).
+    pub fn consume_and_rotate(&mut self) -> Result<String, String> {
+        self.regenerate()
+    }
+
+    fn check_rate_limit(&mut self) -> Option<u64> {
         let now = Instant::now();
         if let Some(until) = self.locked_until {
             if now < until {
-                let remaining = until.saturating_duration_since(now).as_secs().max(1);
-                return PinVerifyOutcome::RateLimited {
-                    retry_after_secs: remaining,
-                };
+                return Some(until.saturating_duration_since(now).as_secs().max(1));
             }
             self.locked_until = None;
             self.failed_attempts = 0;
         }
+        None
+    }
+
+    fn record_failure(&mut self) -> PinVerifyOutcome {
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        if self.failed_attempts >= MAX_FAILED_PIN_ATTEMPTS {
+            self.locked_until = Some(Instant::now() + PIN_COOLDOWN);
+            return PinVerifyOutcome::RateLimited {
+                retry_after_secs: PIN_COOLDOWN.as_secs(),
+            };
+        }
+        PinVerifyOutcome::Invalid
+    }
+
+    pub fn verify_qr_token(&mut self, candidate: &str) -> PinVerifyOutcome {
+        if let Some(retry_after_secs) = self.check_rate_limit() {
+            return PinVerifyOutcome::RateLimited { retry_after_secs };
+        }
+        let _ = self.rotate_if_expired();
+        let trimmed = candidate.trim();
+        if trimmed.len() == 64 && constant_time_eq(self.qr_token.as_bytes(), trimmed.as_bytes()) {
+            self.failed_attempts = 0;
+            self.locked_until = None;
+            return PinVerifyOutcome::Matched;
+        }
+        self.record_failure()
+    }
+
+    pub fn verify_pin(&mut self, candidate: &str) -> PinVerifyOutcome {
+        if let Some(retry_after_secs) = self.check_rate_limit() {
+            return PinVerifyOutcome::RateLimited { retry_after_secs };
+        }
+        let _ = self.rotate_if_expired();
 
         let trimmed = candidate.trim();
         let valid_format = trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_digit());
@@ -106,15 +219,125 @@ impl PairingPinManager {
             return PinVerifyOutcome::Matched;
         }
 
-        self.failed_attempts = self.failed_attempts.saturating_add(1);
-        if self.failed_attempts >= MAX_FAILED_PIN_ATTEMPTS {
-            self.locked_until = Some(now + PIN_COOLDOWN);
-            return PinVerifyOutcome::RateLimited {
-                retry_after_secs: PIN_COOLDOWN.as_secs(),
-            };
-        }
-        PinVerifyOutcome::Invalid
+        self.record_failure()
     }
+
+    /// Starts server-side SPAKE2 (Ed25519Group) using the active 6-digit PIN.
+    /// Directional confirmation keys are bound to `host_spki_sha256` and the transcript.
+    pub fn start_spake2(
+        &mut self,
+        msg_a_b64: &str,
+        device_name: Option<String>,
+        host_spki_sha256: &str,
+    ) -> Result<Spake2Challenge, PinVerifyOutcome> {
+        if let Some(retry_after_secs) = self.check_rate_limit() {
+            return Err(PinVerifyOutcome::RateLimited { retry_after_secs });
+        }
+        let _ = self.rotate_if_expired();
+
+        let msg_a = BASE64
+            .decode(msg_a_b64.trim())
+            .map_err(|_| PinVerifyOutcome::Invalid)?;
+        if msg_a.len() != 33 {
+            return Err(self.record_failure());
+        }
+
+        let (spake_b, msg_b) = Spake2::<Ed25519Group>::start_b(
+            &Password::new(self.pin.as_bytes()),
+            &Identity::new(SPAKE2_ID_CLIENT),
+            &Identity::new(SPAKE2_ID_HOST),
+        );
+        let shared_key = spake_b.finish(&msg_a).map_err(|_| self.record_failure())?;
+
+        let (confirm_host_key, confirm_client_key) =
+            derive_spake2_confirm_keys(&shared_key, host_spki_sha256, &msg_a, &msg_b);
+        let host_mac = compute_hmac(&confirm_host_key, b"pocketdeck-host-confirm");
+        let session_id = Uuid::new_v4().to_string();
+
+        // Cap pending SPAKE2 handshakes to prevent unbounded memory growth.
+        if self.spake_sessions.len() >= 16 {
+            let oldest_key = self
+                .spake_sessions
+                .iter()
+                .min_by_key(|(_, s)| s.expires_at)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                self.spake_sessions.remove(&k);
+            }
+        }
+        self.spake_sessions.insert(
+            session_id.clone(),
+            PendingSpake2Session {
+                confirm_client_key,
+                device_name,
+                expires_at: Instant::now() + SPAKE2_SESSION_TTL,
+            },
+        );
+
+        Ok(Spake2Challenge {
+            session_id,
+            msg_b_b64: BASE64.encode(&msg_b),
+            host_mac_b64: BASE64.encode(&host_mac),
+        })
+    }
+
+    /// Completes server-side SPAKE2 by verifying the client's HMAC confirmation tag.
+    /// Single-use: removes the pending handshake regardless of outcome.
+    pub fn finish_spake2(
+        &mut self,
+        session_id: &str,
+        client_mac_b64: &str,
+    ) -> Result<Option<String>, PinVerifyOutcome> {
+        if let Some(retry_after_secs) = self.check_rate_limit() {
+            return Err(PinVerifyOutcome::RateLimited { retry_after_secs });
+        }
+        let Some(pending) = self.spake_sessions.remove(session_id.trim()) else {
+            return Err(self.record_failure());
+        };
+        if Instant::now() > pending.expires_at {
+            return Err(PinVerifyOutcome::Invalid);
+        }
+        let Ok(candidate_mac) = BASE64.decode(client_mac_b64.trim()) else {
+            return Err(self.record_failure());
+        };
+        let expected_mac = compute_hmac(&pending.confirm_client_key, b"pocketdeck-client-confirm");
+        if !constant_time_eq(&expected_mac, &candidate_mac) {
+            return Err(self.record_failure());
+        }
+        self.failed_attempts = 0;
+        self.locked_until = None;
+        Ok(pending.device_name)
+    }
+}
+
+pub fn derive_spake2_confirm_keys(
+    shared_key: &[u8],
+    host_spki_sha256: &str,
+    msg_a: &[u8],
+    msg_b: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut host_h = Sha256::new();
+    host_h.update(b"pocketdeck-spake2-host-v1.4");
+    host_h.update(shared_key);
+    host_h.update(host_spki_sha256.trim().to_ascii_lowercase().as_bytes());
+    host_h.update(msg_a);
+    host_h.update(msg_b);
+    let host_key = host_h.finalize().to_vec();
+
+    let mut client_h = Sha256::new();
+    client_h.update(b"pocketdeck-spake2-client-v1.4");
+    client_h.update(shared_key);
+    client_h.update(host_spki_sha256.trim().to_ascii_lowercase().as_bytes());
+    client_h.update(msg_a);
+    client_h.update(msg_b);
+    let client_key = client_h.finalize().to_vec();
+
+    (host_key, client_key)
+}
+
+pub fn compute_hmac(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let signing_key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::sign(&signing_key, message).as_ref().to_vec()
 }
 
 /// Atomic disk-backed registry of paired devices (stores SHA-256 token digests only).
@@ -168,9 +391,18 @@ impl PairedDeviceStore {
             .collect()
     }
 
+    #[cfg(test)]
     pub async fn register_device(
         &self,
         raw_name: Option<&str>,
+    ) -> Result<(PairedDeviceInfo, String), String> {
+        self.register_device_with_identity(raw_name, None).await
+    }
+
+    pub async fn register_device_with_identity(
+        &self,
+        raw_name: Option<&str>,
+        host_key_fingerprint: Option<String>,
     ) -> Result<(PairedDeviceInfo, String), String> {
         let _guard = self.write_lock.lock().await;
         let now_ms = current_epoch_ms();
@@ -185,6 +417,8 @@ impl PairedDeviceStore {
             token_hash,
             paired_at_epoch_ms: now_ms,
             last_seen_epoch_ms: now_ms,
+            security_version: SECURITY_VERSION_V140,
+            host_key_fingerprint,
         };
         let info = PairedDeviceInfo::from(&record);
 
@@ -458,5 +692,71 @@ mod tests {
             .is_none());
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn spake2_exchange_succeeds_and_rejects_wrong_pin() {
+        let mut mgr = PairingPinManager::new().expect("pin manager");
+        let pin = mgr.current_pin().to_string();
+        let fp = "a".repeat(64);
+
+        let (spake_a, msg_a) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(pin.as_bytes()),
+            &Identity::new(SPAKE2_ID_CLIENT),
+            &Identity::new(SPAKE2_ID_HOST),
+        );
+        let challenge = mgr
+            .start_spake2(&BASE64.encode(&msg_a), Some("Pixel 9".to_string()), &fp)
+            .expect("start spake2");
+        let msg_b = BASE64.decode(&challenge.msg_b_b64).expect("decode msg_b");
+        let client_shared = spake_a.finish(&msg_b).expect("finish client");
+        let (host_key, client_key) = derive_spake2_confirm_keys(&client_shared, &fp, &msg_a, &msg_b);
+        let expected_host_mac = compute_hmac(&host_key, b"pocketdeck-host-confirm");
+        assert_eq!(
+            BASE64.decode(&challenge.host_mac_b64).expect("decode host mac"),
+            expected_host_mac
+        );
+        let client_mac = compute_hmac(&client_key, b"pocketdeck-client-confirm");
+        let device_name = mgr
+            .finish_spake2(&challenge.session_id, &BASE64.encode(&client_mac))
+            .expect("finish spake2");
+        assert_eq!(device_name.as_deref(), Some("Pixel 9"));
+
+        // Replay of the same SPAKE2 session must fail.
+        assert!(mgr
+            .finish_spake2(&challenge.session_id, &BASE64.encode(&client_mac))
+            .is_err());
+
+        // Wrong PIN fails confirmation.
+        let wrong_pin = if pin == "000000" { "111111" } else { "000000" };
+        let (bad_a, bad_msg_a) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(wrong_pin.as_bytes()),
+            &Identity::new(SPAKE2_ID_CLIENT),
+            &Identity::new(SPAKE2_ID_HOST),
+        );
+        let bad_challenge = mgr
+            .start_spake2(&BASE64.encode(&bad_msg_a), None, &fp)
+            .expect("start bad spake2");
+        let bad_msg_b = BASE64.decode(&bad_challenge.msg_b_b64).expect("decode bad msg_b");
+        let bad_shared = bad_a.finish(&bad_msg_b).expect("finish bad client");
+        let (_, bad_client_key) =
+            derive_spake2_confirm_keys(&bad_shared, &fp, &bad_msg_a, &bad_msg_b);
+        let bad_mac = compute_hmac(&bad_client_key, b"pocketdeck-client-confirm");
+        assert_eq!(
+            mgr.finish_spake2(&bad_challenge.session_id, &BASE64.encode(&bad_mac)),
+            Err(PinVerifyOutcome::Invalid)
+        );
+    }
+
+    #[test]
+    fn qr_token_matches_and_rotates_on_consume() {
+        let mut mgr = PairingPinManager::new().expect("pin manager");
+        let (_, qr1, _, _) = mgr.current_credentials();
+        assert_eq!(qr1.len(), 64);
+        assert_eq!(mgr.verify_qr_token(&qr1), PinVerifyOutcome::Matched);
+        let _ = mgr.consume_and_rotate().expect("rotate");
+        let (_, qr2, _, _) = mgr.current_credentials();
+        assert_ne!(qr1, qr2);
+        assert_eq!(mgr.verify_qr_token(&qr1), PinVerifyOutcome::Invalid);
     }
 }

@@ -325,11 +325,14 @@ fn validate_action_request_preamble<'a>(
         ));
     }
 
-    if action.action_type == ActionType::SystemMonitor {
+    if action.action_type == ActionType::SystemMonitor
+        || action.action_type == ActionType::DiscordMixer
+        || action.action_type == ActionType::ApprovalRelay
+    {
         return Err(reject(
-            "monitor_not_executable",
+            "client_local_tile",
             format!(
-                "System monitor '{}' renders live telemetry on the client",
+                "Action '{}' is rendered/handled directly on the client",
                 action.id
             ),
         ));
@@ -469,8 +472,11 @@ pub async fn test_allowlisted_action_async(
     if action.action_type == ActionType::Folder {
         return Err("Folder keys navigate locally on the mobile deck".to_string());
     }
-    if action.action_type == ActionType::SystemMonitor {
-        return Err("System monitor tiles display live host telemetry on the deck".to_string());
+    if action.action_type == ActionType::SystemMonitor
+        || action.action_type == ActionType::DiscordMixer
+        || action.action_type == ActionType::ApprovalRelay
+    {
+        return Err("This tile is rendered and controlled directly on the mobile deck".to_string());
     }
     if action.target != ActionTarget::WindowsHost {
         return Err(format!(
@@ -520,6 +526,9 @@ fn sequence_step_label(action_type: ActionType) -> &'static str {
         ActionType::ObsSetScene => "obs_set_scene",
         ActionType::ObsToggleMute => "obs_toggle_mute",
         ActionType::SystemMonitor => "system_monitor",
+        ActionType::ReactiveMic => "reactive_mic",
+        ActionType::DiscordMixer => "discord_mixer",
+        ActionType::ApprovalRelay => "approval_relay",
         ActionType::Webhook => "webhook",
         ActionType::RunScript => "run_script",
     }
@@ -807,6 +816,13 @@ fn execute_leaf_action(
         }
         ActionType::SystemMonitor => {
             Err("System monitor tiles render live telemetry on the client".to_string())
+        }
+        ActionType::ReactiveMic => platform::send_system_control(SystemControlKind::MicMute),
+        ActionType::DiscordMixer => {
+            Err("Discord mixer tiles open the dedicated mixer page on the client".to_string())
+        }
+        ActionType::ApprovalRelay => {
+            Err("Approval relay tiles open the approval queue on the client".to_string())
         }
         ActionType::Webhook => {
             let url = parameters

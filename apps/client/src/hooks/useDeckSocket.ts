@@ -5,6 +5,9 @@ import {
   type ActionRequestPayload,
   type ActionResultPayload,
   type ActiveAppThemePayload,
+  type ApprovalDecision,
+  type ApprovalRequestPayload,
+  type ApprovalResolvedPayload,
   type AudioDataFlow,
   type AudioMixerStatePayload,
   type ButtonStateEntry,
@@ -12,11 +15,13 @@ import {
   type ConfigPatchPayload,
   type ConfigSnapshotPayload,
   type DeckConfig,
+  type DiscordMixerStatePayload,
   type DiscoveredDesktop,
   type ErrorPayload,
   type HostStatePayload,
   type MediaControlCommand,
   type MessageType,
+  type MicLevelPayload,
   type ObsLiveState,
   type PairRequestPayload,
   type PairResultPayload,
@@ -226,10 +231,43 @@ function createMessageId(): string {
 function resolveWebSocketUrl(storedHost: string | null): string | null {
   if (isTauriShell()) {
     if (!storedHost) return null;
-    return `ws://${storedHost}/ws`;
+    // v1.4.0: Always enforce TLS 1.3 WSS. Never downgrade to plaintext ws://.
+    return `wss://${storedHost}/ws`;
   }
-  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const protocol = window.location.protocol === "https:" ? "wss:" : "wss:";
   return `${protocol}//${window.location.host}/ws`;
+}
+
+export type PairingNoticeKind = "revoked" | "re_pair" | "http_mismatch" | "error";
+
+export function getPairingNoticeKind(rawError: string | null): PairingNoticeKind | null {
+  if (!rawError) return null;
+  const lower = rawError.toLowerCase();
+  if (lower.includes("revoked") || lower.includes("invalid_token")) return "revoked";
+  if (lower.includes("re-pair") || lower.includes("re_pair") || lower.includes("v1.4")) {
+    return "re_pair";
+  }
+  if (
+    typeof window !== "undefined" &&
+    !isTauriShell() &&
+    window.location.protocol === "http:" &&
+    (lower.includes("1006") || lower.includes("websocket"))
+  ) {
+    return "http_mismatch";
+  }
+  return "error";
+}
+
+export function formatPairingError(rawError: string | null): string | null {
+  if (!rawError) return null;
+  const kind = getPairingNoticeKind(rawError);
+  if (kind === "http_mismatch") {
+    return "This page was opened over HTTP. Open the HTTPS address shown in PocketDeck Studio to connect securely.";
+  }
+  if (rawError.includes("WebSocket") || rawError.includes("1006")) {
+    return "Can’t reach this PC. Check your Wi-Fi, accept the local HTTPS certificate if prompted, and verify the address in Studio.";
+  }
+  return rawError;
 }
 
 export function detectDefaultDeviceName(): string {
@@ -397,6 +435,12 @@ export function useDeckSocket() {
     useState<ActiveAppThemePayload | null>(null);
   const [systemTelemetry, setSystemTelemetry] =
     useState<SystemTelemetryPayload | null>(null);
+  const [micLevel, setMicLevel] = useState<MicLevelPayload | null>(null);
+  const [discordMixerState, setDiscordMixerState] =
+    useState<DiscordMixerStatePayload | null>(null);
+  const [approvalRequests, setApprovalRequests] = useState<
+    ApprovalRequestPayload[]
+  >([]);
   const [audioMixerState, setAudioMixerState] =
     useState<AudioMixerStatePayload | null>(null);
   const [audioMixerError, setAudioMixerError] = useState<string | null>(null);
@@ -775,7 +819,8 @@ export function useDeckSocket() {
               serverPairingErrorRef.current = reason;
               if (
                 res?.code === "invalid_token" ||
-                res?.code === "device_revoked"
+                res?.code === "device_revoked" ||
+                res?.code === "re_pair_required"
               ) {
                 resetAuthToNeedsPin(reason);
               } else {
@@ -910,6 +955,41 @@ export function useDeckSocket() {
             const payload = parsed.payload as SystemTelemetryPayload;
             if (typeof payload?.cpuPercent === "number") {
               setSystemTelemetry(payload);
+            }
+            break;
+          }
+          case "MIC_LEVEL": {
+            const payload = parsed.payload as MicLevelPayload;
+            if (typeof payload?.level === "number") {
+              setMicLevel(payload);
+            }
+            break;
+          }
+          case "DISCORD_MIXER_STATE": {
+            const payload = parsed.payload as DiscordMixerStatePayload;
+            if (payload && Array.isArray(payload.participants)) {
+              setDiscordMixerState(payload);
+            }
+            break;
+          }
+          case "APPROVAL_REQUEST": {
+            const payload = parsed.payload as ApprovalRequestPayload;
+            if (payload?.requestId) {
+              setApprovalRequests((prev) => {
+                if (prev.some((r) => r.requestId === payload.requestId)) {
+                  return prev;
+                }
+                return [...prev, payload];
+              });
+            }
+            break;
+          }
+          case "APPROVAL_RESOLVED": {
+            const payload = parsed.payload as ApprovalResolvedPayload;
+            if (payload?.requestId) {
+              setApprovalRequests((prev) =>
+                prev.filter((r) => r.requestId !== payload.requestId),
+              );
             }
             break;
           }
@@ -1391,6 +1471,72 @@ export function useDeckSocket() {
     [sendEnvelope],
   );
 
+  const requestDiscordMixer = useCallback(
+    (open: boolean) => {
+      if (!pairedOnSocketRef.current) return null;
+      return sendEnvelope("REQUEST_DISCORD_MIXER", { open });
+    },
+    [sendEnvelope],
+  );
+
+  const setDiscordUserVolume = useCallback(
+    (provider: string, userId: string, volumePercent: number) => {
+      const clamped = Math.max(0, Math.min(200, volumePercent));
+      setDiscordMixerState((prev) =>
+        prev
+          ? {
+              ...prev,
+              participants: prev.participants.map((p) =>
+                p.provider === provider && p.userId === userId
+                  ? { ...p, volumePercent: clamped }
+                  : p,
+              ),
+            }
+          : prev,
+      );
+      return sendEnvelope("SET_DISCORD_USER_VOLUME", {
+        provider,
+        userId,
+        volumePercent: clamped,
+      });
+    },
+    [sendEnvelope],
+  );
+
+  const setDiscordUserMute = useCallback(
+    (provider: string, userId: string, muted: boolean, deafened?: boolean) => {
+      setDiscordMixerState((prev) =>
+        prev
+          ? {
+              ...prev,
+              participants: prev.participants.map((p) =>
+                p.provider === provider && p.userId === userId
+                  ? { ...p, muted, ...(deafened !== undefined ? { deafened } : {}) }
+                  : p,
+              ),
+            }
+          : prev,
+      );
+      return sendEnvelope("SET_DISCORD_USER_MUTE", {
+        provider,
+        userId,
+        muted,
+        ...(deafened !== undefined ? { deafened } : {}),
+      });
+    },
+    [sendEnvelope],
+  );
+
+  const respondApproval = useCallback(
+    (requestId: string, decision: ApprovalDecision) => {
+      setApprovalRequests((prev) =>
+        prev.filter((r) => r.requestId !== requestId),
+      );
+      return sendEnvelope("APPROVAL_RESPONSE", { requestId, decision });
+    },
+    [sendEnvelope],
+  );
+
   const reconnectNow = useCallback(() => {
     attemptRef.current = 0;
     connect();
@@ -1420,6 +1566,9 @@ export function useDeckSocket() {
     buttonStates,
     activeAppTheme,
     systemTelemetry,
+    micLevel,
+    discordMixerState,
+    approvalRequests,
     audioMixerState,
     audioMixerError,
     submitPinPairing,
@@ -1435,6 +1584,10 @@ export function useDeckSocket() {
     setDefaultAudioDevice,
     clearAudioMixerError,
     sendMediaControl,
+    requestDiscordMixer,
+    setDiscordUserVolume,
+    setDiscordUserMute,
+    respondApproval,
     reconnectNow,
   };
 }

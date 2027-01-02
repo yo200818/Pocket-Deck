@@ -51,6 +51,9 @@ pub enum ActionType {
     ObsSetScene,
     ObsToggleMute,
     SystemMonitor,
+    ReactiveMic,
+    DiscordMixer,
+    ApprovalRelay,
     Webhook,
     RunScript,
 }
@@ -63,6 +66,8 @@ pub enum MonitorMetricKind {
     Gpu,
     Disk,
     Network,
+    Battery,
+    System,
     Clock,
 }
 
@@ -1320,6 +1325,18 @@ fn validate_leaf_action(
                 "Action '{context}' (system_monitor) is a live display tile and cannot run as a step"
             ));
         }
+        ActionType::ReactiveMic => {
+            if target != ActionTarget::WindowsHost {
+                return Err(format!(
+                    "Action '{context}' (reactive_mic) must target windows_host"
+                ));
+            }
+        }
+        ActionType::DiscordMixer | ActionType::ApprovalRelay => {
+            return Err(format!(
+                "Action '{context}' is an interactive client view and cannot run as a step"
+            ));
+        }
         ActionType::Webhook => {
             if target != ActionTarget::WindowsHost {
                 return Err(format!(
@@ -1643,6 +1660,22 @@ pub fn validate_action(action: &ActionConfig) -> Result<(), String> {
             {
                 return Err(format!(
                     "Action '{}' (system_monitor) contains unsupported parameters",
+                    action.id
+                ));
+            }
+        }
+        ActionType::ReactiveMic => {
+            if action.target != ActionTarget::WindowsHost {
+                return Err(format!(
+                    "Action '{}' (reactive_mic) must target windows_host",
+                    action.id
+                ));
+            }
+        }
+        ActionType::DiscordMixer | ActionType::ApprovalRelay => {
+            if action.target != ActionTarget::ClientLocal {
+                return Err(format!(
+                    "Action '{}' must target client_local",
                     action.id
                 ));
             }
@@ -2239,6 +2272,7 @@ pub fn collect_referenced_action_ids(config: &DeckConfig) -> HashSet<String> {
 /// Returns true if an action (or any step/state in a sequence/toggle action) toggles the microphone mute state.
 pub fn action_contains_mic_mute(action: &ActionConfig) -> bool {
     match action.action_type {
+        ActionType::ReactiveMic => true,
         ActionType::SystemControl => action.parameters.control == Some(SystemControlKind::MicMute),
         ActionType::Sequence => action
             .parameters
@@ -2247,8 +2281,9 @@ pub fn action_contains_mic_mute(action: &ActionConfig) -> bool {
             .unwrap_or(&[])
             .iter()
             .any(|step| {
-                step.action.action_type == ActionType::SystemControl
-                    && step.action.parameters.control == Some(SystemControlKind::MicMute)
+                step.action.action_type == ActionType::ReactiveMic
+                    || (step.action.action_type == ActionType::SystemControl
+                        && step.action.parameters.control == Some(SystemControlKind::MicMute))
             }),
         ActionType::Toggle => action
             .parameters
@@ -2258,8 +2293,9 @@ pub fn action_contains_mic_mute(action: &ActionConfig) -> bool {
             .iter()
             .flat_map(|st| st.actions.iter())
             .any(|sub| {
-                sub.action_type == ActionType::SystemControl
-                    && sub.parameters.control == Some(SystemControlKind::MicMute)
+                sub.action_type == ActionType::ReactiveMic
+                    || (sub.action_type == ActionType::SystemControl
+                        && sub.parameters.control == Some(SystemControlKind::MicMute))
             }),
         _ => false,
     }

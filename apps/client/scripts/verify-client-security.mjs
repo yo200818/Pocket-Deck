@@ -8,19 +8,19 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const clientRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(clientRoot, "../..");
 
-test("client and desktop package/tauri/cargo versions match 1.3.1", () => {
+test("client and desktop package/tauri/cargo versions match 1.4.0", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   const clientPkg = JSON.parse(fs.readFileSync(path.join(clientRoot, "package.json"), "utf8"));
   const desktopPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "apps/desktop/package.json"), "utf8"));
   const clientConf = JSON.parse(fs.readFileSync(path.join(clientRoot, "src-tauri/tauri.conf.json"), "utf8"));
   const desktopConf = JSON.parse(fs.readFileSync(path.join(repoRoot, "apps/desktop/src-tauri/tauri.conf.json"), "utf8"));
 
-  assert.equal(pkg.version, "1.3.1");
-  assert.equal(clientPkg.version, "1.3.1");
-  assert.equal(desktopPkg.version, "1.3.1");
-  assert.equal(clientConf.version, "1.3.1");
-  assert.equal(desktopConf.version, "1.3.1");
-  assert.equal(clientConf.bundle.android.versionCode, 1003001);
+  assert.equal(pkg.version, "1.4.0");
+  assert.equal(clientPkg.version, "1.4.0");
+  assert.equal(desktopPkg.version, "1.4.0");
+  assert.equal(clientConf.version, "1.4.0");
+  assert.equal(desktopConf.version, "1.4.0");
+  assert.equal(clientConf.bundle.android.versionCode, 1004000);
 });
 
 test("useDeckSocket stops automatic reconnect and clears auth on revocation", () => {
@@ -47,7 +47,7 @@ test("prepare-android.mjs restricts update downloads to HTTPS GitHub repo and re
   assert.ok(src.includes('!location.startsWith("https://")'));
   assert.ok(src.includes('android:exported="false"'));
   assert.ok(!src.includes('info.versionName ?: "1.2.6"'), "Stale fallback version 1.2.6 must not remain");
-  assert.ok(src.includes('info.versionName ?: "1.3.1"'));
+  assert.ok(src.includes('info.versionName ?: "1.4.0"'));
 });
 
 test("client and desktop CSPs exclude data:/blob: from script-src and include hardening directives", () => {
