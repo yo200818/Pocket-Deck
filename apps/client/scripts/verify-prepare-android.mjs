@@ -25,6 +25,10 @@ function checkBalanced(source, label) {
         i += 1;
         continue;
       }
+      assert.ok(
+        ch !== "\n" && ch !== "\r",
+        `${label}: raw newline inside single-line Kotlin string literal at index ${i}`,
+      );
       if (ch === '"') inString = false;
       continue;
     }
@@ -143,6 +147,8 @@ class MainActivity : TauriActivity() {
   assert.ok(wssClientKt.includes("TLSv1.3"), "Native WSS client must enforce TLS 1.3");
   assert.ok(wssClientKt.includes("SPKI pin rejected"), "Native WSS client must enforce SPKI pinning");
   assert.ok(wssClientKt.includes('payload.remove("device_token")'), "Native WSS client must strip device_token before JS");
+  assert.ok(wssClientKt.includes("GET /ws HTTP/1.1\\r\\n"), "Native WSS client must emit escaped \\r\\n in HTTP upgrade request");
+  assert.ok(wssClientKt.includes("Sec-WebSocket-Version: 13\\r\\n\\r\\n"), "Native WSS client must terminate HTTP upgrade request with \\r\\n\\r\\n");
   checkBalanced(wssClientKt, "PocketDeckWssClient.kt");
 
   // Validate PocketDeckAndroidBridge.kt imports, escapes, and syntax balance.

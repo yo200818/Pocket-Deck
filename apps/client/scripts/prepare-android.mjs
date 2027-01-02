@@ -420,13 +420,13 @@ class PocketDeckWssClient(
 
         val wsKeyBytes = ByteArray(16).also { random.nextBytes(it) }
         val wsKey = Base64.encodeToString(wsKeyBytes, Base64.NO_WRAP)
-        val req = "GET /ws HTTP/1.1\r\n" +
-          "Host: " + host + ":" + port + "\r\n" +
-          "Upgrade: websocket\r\n" +
-          "Connection: Upgrade\r\n" +
-          "Origin: https://tauri.localhost\r\n" +
-          "Sec-WebSocket-Key: " + wsKey + "\r\n" +
-          "Sec-WebSocket-Version: 13\r\n\r\n"
+        val req = "GET /ws HTTP/1.1\\r\\n" +
+          "Host: " + host + ":" + port + "\\r\\n" +
+          "Upgrade: websocket\\r\\n" +
+          "Connection: Upgrade\\r\\n" +
+          "Origin: https://tauri.localhost\\r\\n" +
+          "Sec-WebSocket-Key: " + wsKey + "\\r\\n" +
+          "Sec-WebSocket-Version: 13\\r\\n\\r\\n"
         outStream.write(req.toByteArray(Charsets.UTF_8))
         outStream.flush()
 
