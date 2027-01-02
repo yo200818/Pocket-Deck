@@ -21,7 +21,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 mdns-sd = { version = "0.23", default-features = false }
 mime_guess = "2"
 png = "0.18"
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "zeroize"] }
 ring = "0.17"
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "vorbis", "wav"] }
